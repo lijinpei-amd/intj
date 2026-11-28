@@ -140,7 +140,9 @@ listed (today's rule). Assuming both
 Annotation sources:
 
 - intj annotations come only from `annotations=`. An `Arg` written in the
-  kernel signature raises `UnsupportedKernel` pointing at `annotations=`.
+  kernel signature raises `UnsupportedKernel` pointing at `annotations=`, and
+  so does an inline `x: None` (formerly intj's shorthand for a per-call
+  `None`).
 - Triton's own signature annotations keep Triton's meaning: `tl.constexpr`,
   and Triton types (`n: int`, `"tl.int64"`, `x: tl.pointer_type(...)`), with
   Triton's launcher conversions.
@@ -151,7 +153,7 @@ A Triton-typed parameter (`n: tl.int64`, `n: int`, `x: tl.pointer_type(...)`)
 gets its signature type from the annotation, not from the value. The type
 decides what the kernel computes, so for such a parameter:
 
-- `Arg(type=...)` is refused.
+- `Arg(type=...)` is refused (`ValueError` at `check()`).
 - `ONE` is `NEVER`, and a `spec` entry setting it to `RUNTIME` or `ASSUME` is
   refused. Triton's binder never folds a typed 1 (`jit.py:414-421` keeps the
   annotated type and drops the constexpr): folded, `n` would become a constant
@@ -164,7 +166,9 @@ decides what the kernel computes, so for such a parameter:
 - A typed float or bool gets no specialization from Triton, and no fact
   applies to it.
 
-The key layout and the rendered C do not change; only the mode names do.
+The key layout does not change. The rendered C changes only where a typed
+parameter loses dead blocks for facts its type cannot hold, and where a tensor
+hint no longer selects a tensor-only decoder.
 
 ## Commits
 
