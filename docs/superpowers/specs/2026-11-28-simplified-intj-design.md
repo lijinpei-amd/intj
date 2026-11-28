@@ -208,10 +208,14 @@ Every commit:
 2. `PYTHONPATH=$PWD VIRTUAL_ENV=../workspace/intj/venv uv run --active --no-sync
    python -m pytest tests -q` passes on gfx942, holding a GPU lock.
 3. `ninja -C ci lint typecheck test-cpu` passes.
-4. Same rendered C: wrap `intj.render.build.build` to dump each rendered
-   source by test id and kernel, on the parent and on the commit. For commits
-   1-6, every surviving kernel renders identically with blank lines dropped.
-   For commit 7, an old annotation and its new spelling render the same C.
+4. Same rendered C: a test plugin dumps the render of every module a test
+   resolves, by test id and kernel, on the parent and on the commit. Every
+   surviving kernel renders identically or with deletions only (blank lines
+   dropped, driver paths normalized). A commit whose removal must edit lines
+   every module renders (dead state, a removed C entry point) lists those
+   exact changes in its plan task and checks them mechanically. For commit 7,
+   an old annotation and its new spelling render the same C, except dead
+   blocks for facts that cannot apply to a typed parameter.
 5. `test_spec_key_is_never_coarser_than_triton`, `test_invariant_host.py` and
    its `test_host_invariant_catches_*` mutation proofs pass. The tuned
    invariant tests leave with commit 2.
