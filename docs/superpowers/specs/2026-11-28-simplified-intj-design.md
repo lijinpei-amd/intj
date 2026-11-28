@@ -95,11 +95,18 @@ be one:
 
 Behaviors, one per (argument, fact):
 
-| Behavior | Compiled in | Keyed | Internal mode |
-|---|---|---|---|
-| `RUNTIME` | when the call's value has it | yes | `"auto"` |
-| `ASSUME` | always; a promise unless `verify_annotation=True` | no | `"assume"` |
-| `NEVER` | never | no | `"never"` |
+| Behavior | Compiled in | Keyed |
+|---|---|---|
+| `RUNTIME` | when the call's value has it | yes |
+| `ASSUME` | always; a promise unless `verify_annotation=True` | no |
+| `NEVER` | never | no |
+
+The behaviors are one type used everywhere: `class Spec(str, enum.Enum)` with
+members `RUNTIME`, `ASSUME`, `NEVER` (values `"runtime"`, `"assume"`,
+`"never"`), exported as the three constants. `CanonicalAnnotation`'s per-fact
+fields hold a `Spec`, replacing the strings `"auto"`, `"assume"`, `"never"`;
+being a `str` enum, it keeps `RenderKey` serializable, and the template
+compares against the new names.
 
 `Arg` fields, all optional:
 
@@ -116,17 +123,15 @@ given for the other kind raises `ValueError` at `check()`.
 
 Resolution, per (argument, fact):
 
-1. the fact's entry in that argument's `spec`;
-2. Triton's `do_not_specialize` (`NEVER` for all three facts) and
-   `do_not_specialize_on_alignment` (`NEVER` for `DIV16`);
-3. `spec_default`, which is `RUNTIME` (the default) or `NEVER`. `ASSUME` is
-   refused: it would compile every integer as the constant 1.
+1. Triton's `do_not_specialize` fixes all three facts at `NEVER`, and
+   `do_not_specialize_on_alignment` fixes `DIV16` at `NEVER`. A `spec` entry
+   setting such a fact to `RUNTIME` or `ASSUME` raises `ValueError` at
+   `check()`; an entry of `NEVER` agrees and is accepted.
+2. Otherwise, the fact's entry in that argument's `spec`.
+3. Otherwise, `spec_default`, which is `RUNTIME` (the default) or `NEVER`.
+   `ASSUME` is refused: it would compile every integer as the constant 1.
 
-An entry overrides `do_not_specialize`; this is safe because a fact holds for
-the value, so specializing on it never changes what the kernel computes, and
-the key and the compiler input both come from the resolved modes. The cost is
-a compile-cache entry not shared with Triton's own launch. The default fills
-only facts that apply to the argument's type; a fact listed in `spec` for a
+The default fills only facts that apply to the argument's type; a fact listed in `spec` for a
 type it does not apply to raises `ValueError` at `check()`; with no declared
 or Triton type, an argument may be an integer or a pointer, so any fact may be
 listed (today's rule). Assuming both
@@ -142,15 +147,24 @@ Annotation sources:
 - `torch.Tensor`, `tl.tensor` and `Optional[...]` hints are ignored, as Triton
   ignores them.
 
-A Triton-typed parameter's type is semantics, not a hint, so for it:
+A Triton-typed parameter (`n: tl.int64`, `n: int`, `x: tl.pointer_type(...)`)
+gets its signature type from the annotation, not from the value. The type
+decides what the kernel computes, so for such a parameter:
 
-- `Arg(type=...)` is refused;
-- `ONE` must be `NEVER` (Triton never folds a typed 1: an `int64` 1 folded to
-  a constant would make `x * n` compute in `int32`);
-- `DIV16` and `RANGE32` follow the resolution above.
+- `Arg(type=...)` is refused.
+- `ONE` is `NEVER`, and a `spec` entry setting it to `RUNTIME` or `ASSUME` is
+  refused. Triton's binder never folds a typed 1 (`jit.py:414-421` keeps the
+  annotated type and drops the constexpr): folded, `n` would become a constant
+  that Triton types as `int32`, so `tl.program_id(0) * n` compiles as `int32`
+  instead of `int64` (checked by compiling both signatures on gfx942), and
+  arithmetic declared 64-bit could overflow.
+- `DIV16` and `RANGE32` follow the resolution above: they are attributes
+  (`tt.divisibility`, `tt.pointer_range`) that change no type, and Triton
+  keeps them for typed parameters.
+- A typed float or bool gets no specialization from Triton, and no fact
+  applies to it.
 
-`CanonicalAnnotation` keeps its per-fact modes, so the key layout and the
-renderer do not change.
+The key layout and the rendered C do not change; only the mode names do.
 
 ## Commits
 
@@ -197,18 +211,20 @@ Every commit:
 4. Same rendered C: wrap `intj.render.build.build` to dump each rendered
    source by test id and kernel, on the parent and on the commit. For commits
    1-6, every surviving kernel renders identically with blank lines dropped.
-   For commit 7, an old annotation and its new spelling resolve to the same
-   `CanonicalAnnotation` and render the same C.
+   For commit 7, an old annotation and its new spelling render the same C.
 5. `test_spec_key_is_never_coarser_than_triton`, `test_invariant_host.py` and
    its `test_host_invariant_catches_*` mutation proofs pass. The tuned
    invariant tests leave with commit 2.
 
-Commit 7 adds tests for: an entry overriding `do_not_specialize` with
-`RUNTIME` and with `ASSUME`; `spec_default=NEVER`; refusing
+Commit 7 adds tests for: `spec_default=NEVER`; a `NEVER` entry on a
+`do_not_specialize` parameter; refusing a `RUNTIME` or `ASSUME` entry on a
+fact `do_not_specialize` or `do_not_specialize_on_alignment` fixes,
 `spec_default=ASSUME`, `Arg(type=)` on a Triton-typed parameter, `ONE` other
 than `NEVER` on one, a fact listed for a type it does not apply to, and an
-`Arg` in the kernel signature. Its mutation proof: reverse the resolution order
-and check that the invariant test fails.
+`Arg` in the kernel signature. Its mutation proof: let `spec_default` win over
+`do_not_specialize`, and check that a test comparing intj's compiler input
+with Triton's own launch of a `do_not_specialize` kernel fails (add that test
+if none covers it).
 
 Once at the end: `benchmarks/bench_launch.py` on `develop` and on the branch;
 the hit path is unchanged, so results match within noise (about +-2 ns).
