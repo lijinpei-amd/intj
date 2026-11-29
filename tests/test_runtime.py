@@ -6,10 +6,8 @@ driver that records each launch, so it runs on any CPython intj supports, with
 nothing but torch installed.  That is what makes the python-version matrix
 testable: triton 3.8 has no wheel below 3.10.  See `tests/run_python_matrix.sh`.
 
-Every Torch access mode this torch supports is built: STATIC_COMPILE when torch
-ships its headers and a C++ compiler is found, RUNTIME_SHIM when torch has a
-verified layout.  `INTJ_TEST_TORCH_MODES=interpreter,runtime_shim,...` names the
-modes instead, and fails on one that is unavailable rather than dropping it.
+The module is C++ against torch's headers, so this needs a C++ compiler (`$CXX`,
+else `c++`) and torch's headers; the `built` fixture fails without them.
 """
 
 from __future__ import annotations
@@ -45,12 +43,7 @@ from intj.render.context import render
 from intj.render.key import RenderKey
 from intj.specialization import call_layout, key_layout
 from intj.python_intf import cpython_abi
-from intj.torch_intf.torch_abi import (
-    NDTYPES,
-    TorchAccessMode,
-    layout_for,
-    torch_version,
-)
+from intj.scalar_types import NDTYPES
 
 _STUB = r"""
 #include <stdint.h>
@@ -76,153 +69,6 @@ int32_t stub_launch(void *f, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
 
 const char *stub_error(int32_t status) { return "stub failure"; }
 """
-
-_ABI_ENTRY = """["2.9"]
-cdata = 8
-storage = 16
-storage_offset = 152
-numel = 160
-data_type = 168
-s_data = 16
-s_nbytes = 48
-dtypes = [["uint8", 1], ["int8", 1]]
-"""
-
-
-def test_versioned_abi_files_are_loaded_together(tmp_path):
-    from intj.torch_intf.torch_abi import _load_abi
-
-    (tmp_path / "2.9.toml").write_text(_ABI_ENTRY)
-    (tmp_path / "2.10.toml").write_text(_ABI_ENTRY.replace('"2.9"', '"2.10"'))
-    offsets = {
-        "cdata": 8,
-        "storage": 16,
-        "storage_offset": 152,
-        "numel": 160,
-        "data_type": 168,
-        "s_data": 16,
-        "s_nbytes": 48,
-    }
-    assert _load_abi(tmp_path) == {
-        "2.9": (offsets, {0: ("uint8", 1), 1: ("int8", 1)}),
-        "2.10": (offsets, {0: ("uint8", 1), 1: ("int8", 1)}),
-    }
-
-
-@pytest.mark.parametrize(
-    "files",
-    [
-        {},
-        {"2.9.toml": ""},
-        {"2.9.toml": "["},
-        {"2.10.toml": _ABI_ENTRY},
-        {"02.9.toml": _ABI_ENTRY},
-        {"2.9.toml": _ABI_ENTRY.replace('"2.9"', '"02.9"')},
-        {"2.9.toml": _ABI_ENTRY + _ABI_ENTRY.replace('"2.9"', '"2.10"')},
-        # a release is recorded once, by major.minor
-        {"2.9.toml": _ABI_ENTRY.replace('"2.9"', '"2.9.0"')},
-        {"2.9.toml": _ABI_ENTRY.replace('"2.9"', '"2.9.0+cpu"')},
-        # a pre-release of another minor, or not a version at all
-        {"2.9.toml": _ABI_ENTRY.replace('"2.9"', '"2.10.0rc1"')},
-        {"2.9.toml": _ABI_ENTRY.replace('"2.9"', '"2.9.0 rc1"')},
-    ],
-)
-def test_versioned_abi_files_refuse_bad_layout_data(tmp_path, files):
-    from intj.torch_intf.torch_abi import _load_abi
-
-    for name, content in files.items():
-        (tmp_path / name).write_text(content)
-    with pytest.raises(ValueError, match=str(tmp_path)):
-        _load_abi(tmp_path)
-
-
-def test_pre_release_tables_share_their_minor_file(tmp_path):
-    from intj.torch_intf.torch_abi import _load_abi
-
-    nightly = "2.9.0.dev20250801+cpu"
-    (tmp_path / "2.9.toml").write_text(
-        _ABI_ENTRY + _ABI_ENTRY.replace('"2.9"', f'"{nightly}"')
-    )
-    assert set(_load_abi(tmp_path)) == {"2.9", nightly}
-
-
-@pytest.mark.parametrize(
-    "version, table",
-    [
-        ("2.14.0+rocm7.2", "2.14"),
-        ("2.14.1+cu130", "2.14"),
-        ("2.14.0.dev20260804+rocm7.1", "2.14.0.dev20260804+rocm7.1"),
-        ("2.14.0a0+gitdeadbee", "2.14.0a0+gitdeadbee"),
-        ("2.14.0rc1", "2.14.0rc1"),
-    ],
-)
-def test_abi_table_name(version, table):
-    from intj.torch_intf.torch_abi import abi_table_name
-
-    assert abi_table_name(version) == table
-
-
-@contextlib.contextmanager
-def _running_torch(monkeypatch, version, dtypes_of):
-    # as if torch were `version`, with the dtypes of table `dtypes_of`
-    from intj.torch_intf import torch_abi as abi
-
-    monkeypatch.setattr(torch, "__version__", version)
-    monkeypatch.setattr(abi, "live_dtypes", lambda: abi._DTYPES[dtypes_of])
-    caches = (abi.torch_version, abi.itemsize_table, abi.layout_for)
-    for cache in caches:
-        cache.cache_clear()
-    try:
-        yield abi
-    finally:  # the caches outlive the monkeypatch; every later test reads them
-        for cache in caches:
-            cache.cache_clear()
-
-
-@pytest.mark.parametrize(
-    "version, release, found",
-    [
-        ("2.14.1+cu130", "2.14", True),
-        ("2.14.0rc1", "2.14", False),
-        ("2.14.0a0+gitdeadbee", "2.14", False),
-        ("2.13.0.dev20260301+cpu", "2.13", False),
-    ],
-)
-def test_pre_release_torch_gets_no_release_layout(monkeypatch, version, release, found):
-    """A nightly, a source build or a candidate reads only a table for its exact build.
-
-    Its dtypes matching the release's is no proof its offsets do.
-    """
-    with _running_torch(monkeypatch, version, release) as abi:
-        assert abi.torch_version() == version
-        assert (abi.layout_for() is not None) == found
-
-
-def test_pre_release_torch_gets_its_exact_table(monkeypatch):
-    nightly = "2.14.0.dev20260804+rocm7.1"
-    with _running_torch(monkeypatch, nightly, nightly) as abi:
-        assert abi.layout_for() is not None
-
-
-@pytest.mark.parametrize("version", ["2.14.0rc1", "2.14.1+cu130"])
-def test_abi_detect_names_the_table_the_torch_is_looked_up_by(
-    monkeypatch, capsys, version
-):
-    from intj.tools import abi_detect
-    from intj.torch_intf import torch_abi as abi
-
-    measured = abi.TensorABI(itemsize=b"", **dict.fromkeys(abi.OFFSETS, 0))
-    monkeypatch.setattr(abi_detect, "probe_layout", lambda _: measured)
-    monkeypatch.setattr(abi_detect, "live_dtypes", lambda: {0: ("uint8", 1)})
-    monkeypatch.setattr(torch, "__version__", version)
-    abi.torch_version.cache_clear()
-    try:
-        abi_detect._main()
-    finally:
-        abi.torch_version.cache_clear()
-    out = capsys.readouterr().out.splitlines()
-    assert out[1] == f'["{abi.abi_table_name(version)}"]'
-
 
 #: x: tensor, n: int, m: do_not_specialize int, f: float, flag: bool, BLOCK: constexpr
 _AUTO = CanonicalAnnotation("argument", None, "auto", "auto", "auto", (), False, ())
@@ -265,23 +111,6 @@ def _test_compiler():
             build.cxx_lib_dirs.cache_clear()
 
 
-def _available(mode: TorchAccessMode) -> bool:
-    if mode is TorchAccessMode.RUNTIME_SHIM:
-        return layout_for() is not None
-    if mode is TorchAccessMode.STATIC_COMPILE:
-        with _test_compiler():
-            return build.cxx_toolchain() is not None
-    return True
-
-
-_REQUIRED = os.environ.get("INTJ_TEST_TORCH_MODES")
-_MODES = (
-    [TorchAccessMode(m) for m in _REQUIRED.split(",")]
-    if _REQUIRED
-    else [m for m in TorchAccessMode if _available(m)]
-)
-
-
 @pytest.fixture(scope="module")
 def stub(tmp_path_factory):
     out = tmp_path_factory.mktemp("stub")
@@ -309,11 +138,10 @@ class Stub:
         return tuple(launch[:3]), launch[3], launch[4], params[:nparams]
 
 
-def _key(mode: TorchAccessMode, driver_path: str = "") -> RenderKey:
-    """Returns the key the `built` fixture renders and builds for `mode`."""
-    static = mode is TorchAccessMode.STATIC_COMPILE
+def _key(driver_path: str = "") -> RenderKey:
+    """Returns the key the `built` fixture renders and builds."""
     return RenderKey(
-        module_name=f"rt_{mode.value}",
+        module_name="rt_kernel",
         kernel_repr="test_runtime.kernel",
         params=_PARAMS,
         nwords=_NWORDS,
@@ -325,9 +153,8 @@ def _key(mode: TorchAccessMode, driver_path: str = "") -> RenderKey:
         launch_symbol="stub_launch",
         error_symbol="stub_error",
         error_style="return",
-        torch_access_mode=mode.value,
-        torch_version=torch_version() if static else None,
-        cxx_abi=render_module._cxx_abi() if static else None,
+        torch_version=render_module._torch_version(),
+        cxx_abi=render_module._cxx_abi(),
         python_version=cpython_abi.python_version(),
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         cpython_static_compile_header=cpython_abi.header_for() or "",
@@ -346,26 +173,22 @@ def _key(mode: TorchAccessMode, driver_path: str = "") -> RenderKey:
     )
 
 
-@pytest.fixture(scope="module", params=_MODES, ids=lambda m: m.value)
-def built(request, stub, stub_module, tmp_path_factory):
-    """Builds the entry module for one access mode against the stub driver.
+@pytest.fixture(scope="module")
+def built(stub, stub_module, tmp_path_factory):
+    """Builds the entry module against the stub driver.
 
     Returns:
         The loaded module, a `Stub` over the driver, and the list of values the
         compile callback was called with.
     """
     lib, lib_path = stub
-    mode = request.param
-    if not _available(mode):
-        pytest.fail(
-            f"INTJ_TEST_TORCH_MODES names {mode.value}, unavailable on torch "
-            f"{torch.__version__}"
-        )
-    key = _key(mode, lib_path)
+    key = _key(lib_path)
     with _test_compiler():
+        if build.cxx_toolchain() is None:
+            pytest.fail("no C++ compiler or no torch headers: every module needs both")
         flags = build.build_flags(key)
-    out = tmp_path_factory.mktemp(mode.value)
-    src = out / "entry.c"
+    out = tmp_path_factory.mktemp("entry")
+    src = out / "entry.cpp"
     so = out / f"{key.module_name}{sysconfig.get_config_var('EXT_SUFFIX')}"
     src.write_text(render(key))
     subprocess.run(
@@ -398,86 +221,13 @@ def built(request, stub, stub_module, tmp_path_factory):
     module._set_launcher_type(stub_module.Launcher)
 
     compiles = []
-
-    layout = layout_for().as_args() if mode is TorchAccessMode.RUNTIME_SHIM else None  # pyright: ignore[reportOptionalMemberAccess]
     # every torch code its own 5-bit index; the real one comes from triton
-    module._set_torch_abi(layout, bytes(c if c < 32 else 0xFF for c in range(NDTYPES)))
+    module._set_torch_abi(bytes(c if c < 32 else 0xFF for c in range(NDTYPES)))
     return module, Stub(lib), compiles
 
 
 def _f32(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", v))[0]
-
-
-@pytest.mark.parametrize(
-    "head, version, expected",
-    [
-        (16, "2.9", 8),
-        (32, "2.9", 8),
-        (16, "2.10", 0),
-        (32, "2.10", 0),
-        (65535, "2.9", None),
-        (65535, "2.10", 0),
-        (65536, "2.10", None),
-    ],
-)
-def test_runtime_shim_cdata_is_header_relative(monkeypatch, head, version, expected):
-    from intj.torch_intf import torch_abi as abi
-
-    monkeypatch.setattr(abi, "pyobject_size", lambda: head)
-    monkeypatch.setattr(abi, "itemsize_table", lambda _version: b"\x01" * NDTYPES)
-    abi.layout_for.cache_clear()
-    try:
-        layout = abi.layout_for(version)
-        assert (layout.cdata if layout else None) == expected
-    finally:
-        abi.layout_for.cache_clear()
-
-
-def test_runtime_shim_refuses_32_bit_pointer_layout(monkeypatch):
-    from intj.torch_intf import torch_abi as abi
-
-    monkeypatch.setattr(abi, "pyobject_size", lambda: 8)
-    monkeypatch.setattr(abi.ctypes, "sizeof", lambda _: 4)
-    monkeypatch.setattr(abi, "itemsize_table", lambda _version: b"\x01" * NDTYPES)
-    abi.layout_for.cache_clear()
-    try:
-        assert abi.layout_for("2.10") is None
-    finally:
-        abi.layout_for.cache_clear()
-
-
-def test_runtime_shim_layout_matches_live_torch(monkeypatch):
-    from intj.tools import abi_detect
-
-    layout = layout_for()
-    if sysconfig.get_config_var("Py_GIL_DISABLED"):
-        assert layout is not None, "free-threaded matrix must exercise RUNTIME_SHIM"
-    elif layout is None:
-        pytest.skip("no verified layout for this torch")
-    assert layout is not None
-
-    probes = abi_detect._probes()
-    limits = {id(t): type(t).__basicsize__ for t in probes}
-    window = abi_detect._window
-
-    def checked_window(address, size):
-        if address in limits:
-            assert size <= limits[address], "probe read past the tensor object"
-        return window(address, size)
-
-    monkeypatch.setattr(abi_detect, "_probes", lambda: probes)
-    monkeypatch.setattr(abi_detect, "_window", checked_window)
-    assert abi_detect.probe_layout(cpython_abi.pyobject_size()) == layout
-    tensor = torch.arange(8, dtype=torch.float32)
-    absolute = cpython_abi.pyobject_size() + layout.cdata
-    assert ctypes.c_void_p.from_address(id(tensor) + absolute).value == tensor._cdata
-
-
-def test_runtime_shim_probe_refuses_slot_before_header():
-    from intj.tools.abi_detect import probe_layout
-
-    assert probe_layout(torch.Tensor.__basicsize__ + 1) is None
 
 
 @pytest.fixture
@@ -488,9 +238,9 @@ def fresh_lib_dirs():
 
 
 def test_cxx_lib_dirs_agree_with_cpp_extension(monkeypatch):
-    """Found without cpp_extension, the c++ mode's lib dirs are the ones it gives.
+    """Found without cpp_extension, the lib dirs are the ones it gives.
 
-    They decide the access mode and enter the digest as an rpath.
+    They decide `check()`'s toolchain refusal and enter the digest as an rpath.
     """
     with _test_compiler():
         toolchain = build.cxx_toolchain()  # imports cpp_extension
@@ -567,32 +317,22 @@ def test_cxx_lib_dirs_need_a_cxx_compiler(monkeypatch, fresh_lib_dirs):
 
 
 @pytest.mark.parametrize(
-    "toolchain, error, match",
-    [
-        (None, build.CppExtensionUnavailable, "fails to import"),
-        ((["/i"], ["/elsewhere"]), launcher.UnsupportedKernel, "disagrees"),
-    ],
+    "toolchain, match",
+    [(None, "fails to import"), ((["/i"], ["/elsewhere"]), "disagrees")],
     ids=["unavailable", "disagrees"],
 )
-def test_build_refuses_where_cpp_extension_disagrees(
-    monkeypatch, toolchain, error, match
-):
-    """The mode and digest were decided without cpp_extension: a build checks them.
-
-    Unavailable is the one case the launcher recovers from, by choosing again.
-    """
+def test_build_refuses_where_cpp_extension_disagrees(monkeypatch, toolchain, match):
+    """The digest was decided without cpp_extension: a build checks it."""
     monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
     monkeypatch.setattr(build, "cxx_toolchain", lambda: toolchain)
-    with pytest.raises(error, match=match) as raised:
-        build.build_flags(_key(TorchAccessMode.STATIC_COMPILE))
-    if toolchain is not None:  # the launcher must not recover from this one
-        assert not isinstance(raised.value, build.CppExtensionUnavailable)
+    with pytest.raises(launcher.UnsupportedKernel, match=match):
+        build.build_flags(_key())
 
 
 def test_build_flags_add_cpp_extension_includes_to_digest_flags(monkeypatch):
     monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
     monkeypatch.setattr(build, "cxx_toolchain", lambda: (["/i"], ["/l"]))
-    key = _key(TorchAccessMode.STATIC_COMPILE)
+    key = _key()
     flags, digest = build.build_flags(key), build.digest_flags(key)
     assert flags["include_dirs"] == [*digest["include_dirs"], "/i"]
     assert {k: v for k, v in flags.items() if k != "include_dirs"} == {
@@ -627,9 +367,7 @@ def test_triton_compile_cache_keys_on_the_headers_a_build_reads(monkeypatch, cha
 
     monkeypatch.setattr(build, "_compile_so_bytes", compile_so_bytes)
     monkeypatch.setattr(build, "_install", lambda *_: None)
-    key = dataclasses.replace(
-        _key(TorchAccessMode.STATIC_COMPILE), torch_version="2.14.0+rocm7.2"
-    )
+    key = dataclasses.replace(_key(), torch_version="2.14.0+rocm7.2")
     for k in (key, dataclasses.replace(key, **changed)):
         build.build(pathlib.Path("unused.so"), k)
     assert compiled[0][0] == compiled[1][0]  # the same source...
@@ -637,20 +375,12 @@ def test_triton_compile_cache_keys_on_the_headers_a_build_reads(monkeypatch, cha
 
 
 @pytest.mark.parametrize(
-    "old, new",
-    [
-        ("2.14.0+rocm7.2", "2.14.1+rocm7.2"),
-        ("2.14.0.dev20260804+rocm7.1", "2.14.0.dev20260805+rocm7.1"),
-        ("2.14.0+rocm7.2", "2.14.0+cu130"),
-    ],
+    "version", ["2.14.0+rocm7.2", "2.14.0.dev20260804+rocm7.1", "2.14.0+cu130"]
 )
-def test_static_compile_keys_on_the_full_torch_version(monkeypatch, old, new):
-    """What STATIC_COMPILE's key records tells every pair of torch builds apart."""
-    seen = []
-    for version in (old, new):
-        with _running_torch(monkeypatch, version, "2.14") as abi:
-            seen.append(abi.torch_version())
-    assert seen == [old, new]
+def test_module_keys_on_the_full_torch_version(monkeypatch, version):
+    """The key records torch's whole version: a patch, nightly or local build moves it."""
+    monkeypatch.setattr(torch, "__version__", version)
+    assert render_module._torch_version() == version
 
 
 def test_render_code_edits_move_the_module_digest(tmp_path):
@@ -666,47 +396,11 @@ def test_render_code_edits_move_the_module_digest(tmp_path):
     assert render_module.sources_digest(package) != before
 
 
-def test_runtime_shim_rejects_rebased_cdata_overflow(built, launch):
-    module, stub, _ = built
-    if module.__name__ != "rt_runtime_shim":
-        pytest.skip("only RUNTIME_SHIM installs cdata")
-    layout = layout_for()
-    assert layout is not None
-    x = torch.arange(8, dtype=torch.float32)
-    args = (0, 0, 1, x, 5, 0, 0.0, False, 64)
-    launch(*args)
-    assert stub.last(5)[3][0] == x.data_ptr()
-
-    relative = (1 << 16) - cpython_abi.pyobject_size()
-    assert 0 <= relative <= 65535
-    bad = (relative, *layout.as_args()[1:])
-    index = bytes(c if c < 32 else 0xFF for c in range(NDTYPES))
-    with pytest.raises(ValueError, match="16-bit"):
-        module._set_torch_abi(bad, index)
-
-    launch(*args)
-    assert stub.last(5)[3][0] == x.data_ptr()
-
-
 def test_torch_abi_is_installed_once(built):
     module, _, _ = built
-    layout = layout_for() if module.__name__ == "rt_runtime_shim" else None
     index = bytes(c if c < 32 else 0xFF for c in range(NDTYPES))
     with pytest.raises(RuntimeError, match="already installed"):
-        module._set_torch_abi(layout.as_args() if layout else None, index)
-
-
-@pytest.mark.parametrize("oversized_offset", [65536, 2**32])
-def test_runtime_shim_rejects_offset_truncation(built, oversized_offset):
-    module, _, _ = built
-    if module.__name__ != "rt_runtime_shim":
-        pytest.skip("only RUNTIME_SHIM reads the offsets")
-    layout = layout_for()
-    assert layout is not None
-    oversized = (oversized_offset, *layout.as_args()[1:])
-    index = bytes(c if c < 32 else 0xFF for c in range(NDTYPES))
-    with pytest.raises(ValueError, match="16-bit"):
-        module._set_torch_abi(oversized, index)
+        module._set_torch_abi(index)
 
 
 def test_gil_stays_off_on_a_free_threaded_build(built):
@@ -813,7 +507,6 @@ def test_bad_arguments(built, launch):
 def test_list_grid_survives_concurrent_resize(built, stub_module):
     """A list resize must not invalidate the grid parser's borrowed item array."""
     module, _, _ = built
-    layout = layout_for() if module.__name__ == "rt_runtime_shim" else None
     # Isolate a potential native crash from the rest of the suite.
     code = f"""
 import importlib.util
@@ -823,8 +516,7 @@ import torch
 spec = importlib.util.spec_from_file_location({module.__name__!r}, {module.__file__!r})
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-module._set_torch_abi({layout.as_args() if layout else None!r},
-                         {bytes(c if c < 32 else 0xFF for c in range(NDTYPES))!r})
+module._set_torch_abi({bytes(c if c < 32 else 0xFF for c in range(NDTYPES))!r})
 spec = importlib.util.spec_from_file_location("_intj_launcher_base", {stub_module.__file__!r})
 launcher_base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher_base)
@@ -875,12 +567,28 @@ def test_unreadable_tensor_names_the_argument(built, launch):
     Goes through `PyErr_GetRaisedException`, which is a shim below 3.12.
     """
     module, _, _ = built
-    if module.__name__ != "rt_interpreter":
-        pytest.skip("only the interpreter tensor reader calls into torch")
     sparse = torch.zeros(4).to_sparse()
     with pytest.raises(RuntimeError, match="tensor argument 'x'") as info:
         launch(0, 0, 1, sparse, 5, 0, 0.0, False, 64)
     assert info.value.__cause__ is not None
+
+
+def test_custom_sizes_policy_tensors_are_a_known_limitation(built, launch):
+    """A nested tensor reads as empty: a null pointer.  Documented, not fixed.
+
+    It stores `numel_ == 0` and reports `numel() == 8` through a virtual
+    override; reading the field cannot see the policy bit that says so.  See
+    `docs/Usage.md`.  This pins the behaviour, so that a torch change or a
+    decision to start detecting these shows up here instead of silently.
+    """
+    _, stub, _ = built
+    nested = torch.nested.nested_tensor([torch.randn(3), torch.randn(5)])
+    assert nested.numel() == 8 and nested.data_ptr() != 0
+    launch(0, 0, 1, nested, 5, 0, 0.0, False, 64)
+    assert stub.last(5)[3][0] == 0, "expected the known-wrong null pointer"
+    # mkldnn has no storage at all, and that *is* detected
+    with pytest.raises(RuntimeError, match="tensor argument 'x'"):
+        launch(0, 0, 1, torch.randn(4, 4).to_mkldnn(), 5, 0, 0.0, False, 64)
 
 
 def test_concurrent_launches(built, launch):

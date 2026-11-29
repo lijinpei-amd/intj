@@ -34,6 +34,9 @@ those builds, `python -m pip install .` installs the base package. Torch may
 bring in an older Triton as a dependency; that does not satisfy the launcher's
 Triton 3.7 requirement.
 
+Building a launcher needs a C++ compiler and torch's C++ headers, which torch's
+wheels ship; without either, `check()` raises `UnsupportedKernel`.
+
 ### Development environment
 
 `uv` builds one in `.venv` (git-ignored). On a CUDA machine the default PyPI
@@ -189,35 +192,12 @@ differ mainly because `cuLaunchKernel` is cheaper here than
 `hipModuleLaunchKernel` was on the MI308X, and triton's own host path is
 cheaper on a desktop CPU.
 
-Argument decoding depends on how the module reads a tensor (`torch_access_mode`), for a
-kernel with three tensor arguments. On the MI308X, median of the same five
-fresh-cache runs:
-
-| `TorchAccessMode` | decode + spec key | first build |
-|---|---|---|
-| `RUNTIME_SHIM` — torch's structs, at recorded offsets selected at load | 93 ns | 1.3 s |
-| `STATIC_COMPILE` — compiled against torch's headers | 94 ns | 2.3 s |
-| `INTERPRETER` — pointer and storage size through the interpreter | 888 ns | 0.8 s |
-
-and on the RTX 4080 SUPER, median of its five fresh-cache runs:
-
-| `TorchAccessMode` | decode + spec key | first build |
-|---|---|---|
-| `RUNTIME_SHIM` | 86 ns | 1.1 s |
-| `STATIC_COMPILE` | 84 ns | 1.4 s |
-| `INTERPRETER` | 321 ns | 0.6 s |
-
-Omitting `torch_access_mode` selects `STATIC_COMPILE` when its toolchain is
-available, else `RUNTIME_SHIM` when a verified layout exists, else `INTERPRETER`.
-
-`RUNTIME_SHIM` can reuse its `.so` across supported PyTorch versions, but not
-across CPython ABIs: the module is compiled and cached for the exact CPython
-version and GIL/free-threaded build.
-
-`RUNTIME_SHIM` and `STATIC_COMPILE` make the same loads and land within ~1 ns of
-each other; `STATIC_COMPILE` has the compiler supply the field offsets that
-`RUNTIME_SHIM` gets from the verified table. It pays a little build time for
-that and is the only mode whose `.so` must be rebuilt when torch is upgraded.
+For a kernel with three tensor arguments, argument decoding plus the spec key
+takes 94 ns on the MI308X and 84 ns on the RTX 4080 SUPER (median of five
+fresh-cache runs). Every module is C++ compiled against torch's headers, which
+supply the tensor field offsets; a first build takes 2.3 s on the MI308X and
+1.4 s on the RTX 4080 SUPER, and upgrading torch rebuilds it. The module is
+compiled and cached for the exact CPython version and GIL/free-threaded build.
 
 The zero-volume row flatters INTJ a little: it returns before decoding arguments,
 which is the third row's 0.09 us. Host overhead is therefore ~0.1 us against

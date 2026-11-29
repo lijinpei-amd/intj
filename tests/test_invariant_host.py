@@ -43,7 +43,6 @@ from intj import (  # noqa: E402
     Assume,
     Constexpr,
     Exactly,
-    TorchAccessMode,
     make_launcher,
 )
 from intj import backend as backends  # noqa: E402
@@ -115,7 +114,6 @@ def check(jit, extra, cases, truth, compiled_extra=None):
         extra_annotation=extra,
         no_gpu=True,
         verify_annotation=True,
-        torch_access_mode=TorchAccessMode.RUNTIME_SHIM,
     )
     resolved = _merge_annotations(
         jit, extra if compiled_extra is None else compiled_extra
@@ -257,7 +255,6 @@ def _vanish():
     raise AttributeError("ptr_range")
 
 
-@pytest.mark.parametrize("mode", list(TorchAccessMode))
 @pytest.mark.parametrize(
     "lookups",
     [
@@ -266,7 +263,7 @@ def _vanish():
         pytest.param((lambda: 0, _vanish), id="vanishes"),
     ],
 )
-def test_ptr_range_looks_up_twice_as_triton(lookups, mode, monkeypatch):
+def test_ptr_range_looks_up_twice_as_triton(lookups, monkeypatch):
     """`hasattr(x, "ptr_range")`, then `x.ptr_range()`: a descriptor sees both.
 
     Triton's own specialization is the truth, for the C key and for the
@@ -280,7 +277,6 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, mode, monkeypatch):
         one_pointer,
         extra_annotation={"p": annotation},
         no_gpu=True,
-        torch_access_mode=mode,
     )
     params = call_layout(_merge_annotations(one_pointer, {"p": annotation}))
     x = torch.empty(4, dtype=torch.uint8)
@@ -322,7 +318,6 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, mode, monkeypatch):
         assert ("tt.pointer_range" in source) == ("S" in truth)
 
 
-@pytest.mark.parametrize("mode", list(TorchAccessMode))
 @pytest.mark.parametrize(
     "case",
     [
@@ -332,7 +327,7 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, mode, monkeypatch):
         "assumed skips storage",
     ],
 )
-def test_ptr_range_reads_only_what_it_keys(case, mode, monkeypatch):
+def test_ptr_range_reads_only_what_it_keys(case, monkeypatch):
     """Neither the C key nor the compiler input touches a tensor's unused range.
 
     On, a `ptr_range` attribute decides before the storage is read; off, the
@@ -346,7 +341,6 @@ def test_ptr_range_reads_only_what_it_keys(case, mode, monkeypatch):
     if case == "override skips storage":
         annotation = Argument(ptr_range=True)
         x.ptr_range = lambda: 0  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as Triton reads it
-        x.untyped_storage = _unreadable  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as INTERPRETER calls it
     elif case == "off skips ptr_range":
         annotation = Argument()
         monkeypatch.setattr(torch.Tensor, "ptr_range", property(_unreadable), False)
@@ -357,12 +351,10 @@ def test_ptr_range_reads_only_what_it_keys(case, mode, monkeypatch):
             else Assume(PointerRange(32))
         )
         x.ptr_range = lambda: 0  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as Triton reads it
-        x.untyped_storage = _unreadable  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as INTERPRETER calls it
     launch = make_launcher(
         one_pointer,
         extra_annotation={"p": annotation},
         no_gpu=True,
-        torch_access_mode=mode,
     )
     key = launch.__self__.spec_key(0, x)
     assert key == launch.__self__.spec_key(0, torch.empty(4))
@@ -717,7 +709,6 @@ def check_binder(jit, extra, reference, cases, truth):
         jit,
         extra_annotation=extra,
         no_gpu=True,
-        torch_access_mode=TorchAccessMode.RUNTIME_SHIM,
     )
     params = call_layout(_merge_annotations(jit, extra))
     specialize = tritons_binder(reference, truth)
@@ -757,7 +748,6 @@ def test_pointer_refuses_what_tritons_launcher_refuses(case, verify, typed):
         extra_annotation=extra,
         no_gpu=True,
         verify_annotation=verify,
-        torch_access_mode=TorchAccessMode.RUNTIME_SHIM,
     )
     with pytest.raises(TypeError, match="not float"):
         launch.__self__.spec_key(0, 1.5)
@@ -775,7 +765,6 @@ def test_verify_adds_no_check_to_a_triton_typed_pointer(typed, tensors):
             typed.typed_pointer,
             no_gpu=True,
             verify_annotation=verify,
-            torch_access_mode=TorchAccessMode.RUNTIME_SHIM,
         )
         out = []
         for value in values:

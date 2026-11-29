@@ -1,6 +1,6 @@
 # Conventions
 
-Access-mode terminology is defined in [CONCETPS.md](CONCETPS.md).
+Terminology is defined in [CONCETPS.md](CONCETPS.md).
 
 ## Shared C/C++ and python definitions
 
@@ -17,10 +17,10 @@ first thing that actually needs sharing.
 `intj/runtime/` also holds the launcher runtime itself: `intj_runtime.h`, the helpers
 included by every rendered module.
 
-ABI checking and generation tools live in `intj/tools/`: `check.py` checks the
-CPython layer, `abi_detect.py` probes Torch layouts, and `cpp_detect.py` checks
-them against Torch's C++ headers. ABI definitions and measured version data
-stay in `python_intf/` and `torch_intf/`. Run tools with `python -m intj.tools.<name>`.
+ABI checking tools live in `intj/tools/`: `check.py` checks the CPython layer, and
+`cpp_detect.py` checks `runtime/intj_thpvariable.h` against Torch's C++ headers.
+CPython ABI definitions stay in `python_intf/`. Run tools with
+`python -m intj.tools.<name>`.
 
 ## Rendering lives in `intj/render/`
 
@@ -40,7 +40,8 @@ cache miss into the record C launches (`KernelCompiler`), and is the one place
 Triton compiles (`triton_load`, the port tests replace). Both sides of the
 invariant (key fields, call and key layout, compiler input) live in
 `specialization.py`, and every question asked of a scalar type name (its kind,
-key width, narrowness order, whether a value fits it, a torch dtype's name) in
+key width, narrowness order, whether a value fits it, a torch dtype's name, code
+and key index) in
 `scalar_types.py`. Compile options live in `compile_options.py`: the knob
 table (`KNOBS`, read by every launcher), parameter-fed
 and forbidden options, the Triton compile hooks intj refuses (`COMPILE_HOOKS`),
@@ -169,9 +170,8 @@ Gluon's runtime and `torch.utils.cpp_extension` cost tens of ms, and
 `triton.backends.amd` is absent from a triton built without it.
 `test_importing_intj_imports_neither_triton_nor_torch` guards the rule. Only a
 build and `tools/cpp_detect.py` import `cpp_extension`: `cxx_lib_dirs` decides
-the access mode and the digest without it wherever it can be certain. Where it
-then cannot import, the build raises `CppExtensionUnavailable` and the launcher
-chooses again from `cxx_toolchain`, as `check()` would have.
+`check()`'s toolchain refusal and the digest without it wherever it can be
+certain. Where it then cannot import, the build raises `UnsupportedKernel`.
 `triton.runtime.interpreter` (~4 ms) is never imported: only code that imported
 it can hold an `InterpretedFunction`, so `_imports.interpreted_function()` reads
 it from `sys.modules`. `test_warm_first_call_skips_unneeded_imports` guards both.

@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from intj import Argument, Constexpr, NEVER, TorchAccessMode, make_launcher
+from intj import Argument, Constexpr, NEVER, make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
 
 
@@ -359,19 +359,16 @@ def test_cuda_grid_modes_compile_without_cuda_gpu(tmp_path):
             write_programs,
             grid_arg_num=2,
             no_gpu=True,
-            torch_access_mode=TorchAccessMode.INTERPRETER,
         ),
         "grid_cpp": make_launcher(
             write_programs,
             grid_cpp=compiled_grid,
             no_gpu=True,
-            torch_access_mode=TorchAccessMode.INTERPRETER,
         ),
         "grid_py": make_launcher(
             write_programs,
             grid_py=lambda meta: (1,),
             no_gpu=True,
-            torch_access_mode=TorchAccessMode.INTERPRETER,
         ),
     }
     backend = BACKENDS["cuda"]

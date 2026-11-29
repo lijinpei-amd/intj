@@ -120,7 +120,7 @@ static INTJ_ALWAYS_INLINE int intj_as_int(PyObject *o, uint64_t *out) {
 }
 
 /* Reads `ob_fval` rather than calling `PyFloat_AS_DOUBLE`: that is a static
- * inline in CPython's headers, and in the c++ mode's much larger translation
+ * inline in CPython's headers, and in a module's much larger C++ translation
  * unit g++ leaves it out of line -- a real call per float argument.  The two
  * are the same field read, in every CPython. */
 #define INTJ_FLOAT_VALUE(o) (((PyFloatObject *)(o))->ob_fval)

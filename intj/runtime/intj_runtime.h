@@ -28,7 +28,7 @@
   extern "C" __attribute__((visibility("default"))) PyObject *
 #endif
 
-/* CPYTHON_ACCESS_MODE.STATIC_COMPILE selects its layout by PY_VERSION_HEX. */
+/* The CPython layer selects its layout by PY_VERSION_HEX. */
 #ifndef INTJ_CPYTHON_STATIC_COMPILE_HEADER
 #error                                                                         \
     "define INTJ_CPYTHON_STATIC_COMPILE_HEADER to a header from intj/python_intf"
@@ -133,37 +133,22 @@ static INTJ_ALWAYS_INLINE int intj_grid_output(int64_t value, uint32_t *out) {
 
 /* intj reads three things off a tensor: the data pointer, the dtype (as an
  * opaque int32 discriminator) and, where the backend specializes on pointer
- * range, the storage size.  Exactly one of three strategies is compiled in.
- *
- *   INTJ_TORCH_ACCESS_RUNTIME_SHIM    read structs at load-time offsets
- *   INTJ_TORCH_ACCESS_INTERPRETER     call through the interpreter
- *   INTJ_TORCH_ACCESS_STATIC_COMPILE C++, against torch's own headers
- *
- * No mode calls libtorch's aoti_torch_* shims, and no mode dlopens libtorch.
+ * range, the storage size.  The module is C++, compiled against torch's own
+ * headers, and reads them from TensorImpl and StorageImpl fields.  It calls
+ * no aoti_torch_* shim and never dlopens libtorch.
  */
 
 #define INTJ_NDTYPES 64
 
 typedef struct {
-  /* RUNTIME_SHIM: byte offsets into THPVariable / TensorImpl / StorageImpl. Unused, and
-   * left zero, in the other two modes. */
-  uint16_t cdata;          /* PyObject*   -> TensorImpl**   */
-  uint16_t storage;        /* TensorImpl* -> StorageImpl**  */
-  uint16_t storage_offset; /* TensorImpl* -> int64_t        */
-  uint16_t numel;          /* TensorImpl* -> int64_t        */
-  uint16_t data_type;      /* TensorImpl* -> TypeMeta index (low byte)  */
-  uint16_t s_data;         /* StorageImpl* -> void*         */
-  uint16_t s_nbytes;       /* StorageImpl* -> int64_t       */
-  uint8_t itemsize[INTJ_NDTYPES]; /* dtype code -> element size */
   /* dtype code -> the spec key's 5-bit index, 0xFF where triton takes no such
-   * dtype.  Unlike itemsize, every access mode reads this: it is what the key
-   * encodes, not how a pointer is computed. */
+   * dtype: what the key encodes. */
   uint8_t dtype_index[INTJ_NDTYPES];
   int ready; /* _set_torch_abi has run */
 } intj_torch_abi;
 
 /* What reading a tensor argument needs: the two exact types one may have,
- * and the torch ABI.  Written once, while the module loads. */
+ * and the dtype index table.  Written once, while the module loads. */
 typedef struct {
   PyTypeObject *tensor_type; /* torch.Tensor */
   PyTypeObject *param_type;  /* torch.nn.Parameter */
@@ -174,124 +159,19 @@ static INTJ_ALWAYS_INLINE int intj_is_tensor(const intj_torch *t, PyObject *o) {
   return Py_TYPE(o) == t->tensor_type || Py_TYPE(o) == t->param_type;
 }
 
-#ifdef INTJ_TORCH_ACCESS_STATIC_COMPILE
 #include <c10/core/StorageImpl.h>
 #include <c10/core/TensorImpl.h>
 
 #include "intj_thpvariable.h"
-#endif
 
-/* Interned method names for INTERPRETER tensor reads and bound data_ptr().
- * Filled by intj_intern_names; kept for the module's lifetime. */
-static PyObject *intj_str_dtype;
-static PyObject *intj_str_data_ptr;
-static PyObject *intj_str_untyped_storage;
-static PyObject *intj_str_nbytes;
+/* Interned names: tl.dtype's `name` for the object table, and `ptr_range` for
+ * Triton's pointer-range test.  Filled by intj_intern_names; kept for the
+ * module's lifetime. */
 static PyObject *intj_str_name; /* tl.dtype's, for the object table */
 static PyObject *intj_str_ptr_range;
 static PyObject *intj_int32_max; /* 2**31 - 1, what ptr_range() compares to */
 
-#if defined(INTJ_TORCH_ACCESS_RUNTIME_SHIM)
-
-/* Reads torch's structs directly. `want_size` is a compile-time-ish flag: the
- * storage size is only needed where the backend specializes on pointer range.
- */
-static inline int intj_read_tensor(const intj_torch_abi *abi, PyObject *o,
-                                   void **p, int32_t *dt, int want_size,
-                                   int64_t *sz) {
-  char *ti = *(char **)((char *)o + abi->cdata);
-  char *si = *(char **)(ti + abi->storage);
-  int64_t numel = *(const int64_t *)(ti + abi->numel);
-  uint8_t code = *(const uint8_t *)(ti + abi->data_type);
-  *dt = (int32_t)code;
-  /* A null storage means the tensor has none at all -- sparse, and anything
-   * else with a non-dense impl.  torch raises there, and so must this: handing
-   * the kernel a null pointer instead would be a silent wrong launch.  Every
-   * dense tensor has a storage, including a zero-element one.
-   */
-  if (INTJ_UNLIKELY(!si)) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    "intj: cannot access data pointer of a tensor with no "
-                    "storage (a sparse tensor?)");
-    return -1;
-  }
-  /* torch's Tensor::data_ptr() returns null for every zero-element tensor, even
-   * one whose storage is live and whose storage_offset is not zero (an empty
-   * slice at the end of a buffer).  Reproduce that: the pointer feeds the
-   * alignment bit of the spec key, so a past-the-end pointer here would key
-   * differently from the other two modes for the same arguments. */
-  if (INTJ_UNLIKELY(numel == 0)) {
-    *p = NULL;
-    if (want_size)
-      *sz = *(const int64_t *)(si + abi->s_nbytes);
-    return 0;
-  }
-  if (INTJ_UNLIKELY(code >= INTJ_NDTYPES || !abi->itemsize[code])) {
-    /* A dtype intj has no element size for means the offsets are wrong, or
-     * torch grew a dtype after the table was built.  Either way, refuse rather
-     * than compute a pointer from a guess.
-     */
-    PyErr_Format(PyExc_RuntimeError,
-                 "intj: unknown torch dtype code %d; this build's tensor "
-                 "layout does not match the running torch",
-                 (int)code);
-    return -1;
-  }
-  char *data = *(char **)(si + abi->s_data);
-  int64_t off = *(const int64_t *)(ti + abi->storage_offset);
-  *p = data + off * (int64_t)abi->itemsize[code];
-  if (want_size)
-    *sz = *(const int64_t *)(si + abi->s_nbytes);
-  return 0;
-}
-
-#elif defined(INTJ_TORCH_ACCESS_INTERPRETER)
-
-/* Calls through the interpreter.  Slowest, but assumes nothing about torch's
- * layout beyond THPDtype, which self-checks at load. */
-static inline int intj_read_tensor(const intj_torch_abi *abi, PyObject *o,
-                                   void **p, int32_t *dt, int want_size,
-                                   int64_t *sz) {
-  (void)abi;
-  PyObject *d = PyObject_GetAttr(o, intj_str_dtype);
-  if (!d)
-    return -1;
-  /* struct THPDtype { PyObject_HEAD at::ScalarType scalar_type; char name[65];
-   * } ScalarType is `enum class : int8_t`, so this is the first byte of
-   * payload. Only reached after an exact-type test, so `o` really is
-   * a tensor and `d` really is a THPDtype.
-   */
-  *dt = (int32_t)*(const int8_t *)((char *)d + sizeof(PyObject));
-  Py_DECREF(d);
-
-  PyObject *v = PyObject_CallMethodNoArgs(o, intj_str_data_ptr);
-  if (!v)
-    return -1;
-  *p = PyLong_AsVoidPtr(v);
-  Py_DECREF(v);
-  if (!*p && PyErr_Occurred()) /* a real 0 is legal: any zero-element tensor */
-    return -1;
-
-  if (want_size) {
-    PyObject *st = PyObject_CallMethodNoArgs(o, intj_str_untyped_storage);
-    if (!st)
-      return -1;
-    PyObject *n = PyObject_CallMethodNoArgs(st, intj_str_nbytes);
-    Py_DECREF(st);
-    if (!n)
-      return -1;
-    *sz = PyLong_AsLongLong(n);
-    Py_DECREF(n);
-    if (*sz == -1 && PyErr_Occurred())
-      return -1;
-  }
-  return 0;
-}
-
-#elif defined(INTJ_TORCH_ACCESS_STATIC_COMPILE)
-
-/* Exactly the loads RUNTIME_SHIM makes, with the compiler supplying the field
- * offsets instead of a probe.
+/* Reads torch's fields directly, with the compiler supplying their offsets.
  *
  * The fields are private, so they are reached through the
  * explicit-instantiation trick: [temp.spec]/6 says access checking does not
@@ -315,8 +195,7 @@ static inline int intj_read_tensor(const intj_torch_abi *abi, PyObject *o,
  *    cost ~129 instructions for a value never heap-allocated here.
  *
  * The cost is that a torch release renaming any of these fields breaks the
- * build.  That is the right failure: a compile error, not a wrong pointer --
- * which is what RUNTIME_SHIM would get, since it cannot see names at all.
+ * build.  That is the right failure: a compile error, not a wrong pointer.
  */
 namespace intj_rob {
 template <typename Tag, typename Tag::type M> struct Rob {
@@ -338,12 +217,10 @@ INTJ_ROB(si_data_ptr, c10::StorageImpl, data_ptr_, c10::DataPtr)
 #undef INTJ_ROB
 } // namespace intj_rob
 
-static INTJ_ALWAYS_INLINE int intj_read_cxx_tensor(const intj_torch_abi *abi,
-                                                   const at::Tensor &t,
+static INTJ_ALWAYS_INLINE int intj_read_cxx_tensor(const at::Tensor &t,
                                                    void **p, int32_t *dt,
                                                    int want_size, int64_t *sz) {
   using namespace intj_rob;
-  (void)abi;
   c10::TensorImpl *ti = t.unsafeGetTensorImpl();
 
   /* No storage means no dense data pointer -- sparse, mkldnn.  torch raises
@@ -368,10 +245,12 @@ static INTJ_ALWAYS_INLINE int intj_read_cxx_tensor(const intj_torch_abi *abi,
   if (want_size)
     *sz = (si->*get(si_size_bytes())).as_int_unchecked();
 
-  /* torch returns null for every zero-element tensor, even one whose storage is
-   * live and whose storage_offset is not zero; see RUNTIME_SHIM. Reading
-   * `numel_` rather than calling `numel()` also matches RUNTIME_SHIM on a
-   * tensor whose impl overrides it -- see docs/Usage.md. */
+  /* torch returns null for every zero-element tensor, even one whose storage
+   * is live and whose storage_offset is not zero (an empty slice at the end of
+   * a buffer); so does this, since the pointer feeds the key's alignment bit.
+   * Reading `numel_` rather than calling `numel()` keeps this throw-free; a
+   * tensor whose impl overrides `numel()` is a known limitation -- see
+   * docs/Usage.md. */
   const int64_t itemsize = (int64_t)meta.itemsize();
   *p = (ti->*get(ti_numel())) == 0
            ? NULL
@@ -380,17 +259,15 @@ static INTJ_ALWAYS_INLINE int intj_read_cxx_tensor(const intj_torch_abi *abi,
   return 0;
 }
 
+/* `abi` is unused; the template's auto-argument decode passes it, and its
+ * render stays as it was. */
 static INTJ_ALWAYS_INLINE int intj_read_tensor(const intj_torch_abi *abi,
                                                PyObject *o, void **p,
                                                int32_t *dt, int want_size,
                                                int64_t *sz) {
-  return intj_read_cxx_tensor(abi, intj_cdata(o), p, dt, want_size, sz);
+  (void)abi;
+  return intj_read_cxx_tensor(intj_cdata(o), p, dt, want_size, sz);
 }
-
-#else
-#error                                                                         \
-    "intj: define one INTJ_TORCH_ACCESS_{INTERPRETER,RUNTIME_SHIM,STATIC_COMPILE}"
-#endif
 
 /* Re-raise the reader's error as "which argument", keeping torch's own message
  * as __cause__.  The reader knows what went wrong; only the caller knows which
@@ -407,49 +284,13 @@ static inline void intj_note_param(const char *pname) {
   }
 }
 
-/* Intern the method names used by tensor reads and bound data_ptr().
+/* Intern the names the object table and the pointer-range test look up.
  * Returns -1 with a python error set. */
 static inline int intj_intern_names(void) {
-  intj_str_dtype = PyUnicode_InternFromString("dtype");
-  intj_str_data_ptr = PyUnicode_InternFromString("data_ptr");
-  intj_str_untyped_storage = PyUnicode_InternFromString("untyped_storage");
-  intj_str_nbytes = PyUnicode_InternFromString("nbytes");
   intj_str_name = PyUnicode_InternFromString("name");
   intj_str_ptr_range = PyUnicode_InternFromString("ptr_range");
   intj_int32_max = PyLong_FromLong(2147483647L);
-  return (intj_str_dtype && intj_str_data_ptr && intj_str_untyped_storage &&
-          intj_str_nbytes && intj_str_name && intj_str_ptr_range &&
-          intj_int32_max)
-             ? 0
-             : -1;
-}
-
-/* Confirm that `torch.dtype` still starts with the ScalarType byte.
- *
- * This is the one layout bet in the design that can check itself: THPDtype is
- * `{ PyObject_HEAD at::ScalarType scalar_type; char name[65]; }`, so the object
- * carries the name of the dtype it claims to be.  The object is at least 82
- * bytes, so the read cannot fault even if the layout moved.  Returns -1 with a
- * python error set.
- */
-static inline int intj_dtype_selfcheck(PyObject *torch) {
-  PyObject *f32 = PyObject_GetAttrString(torch, "float32");
-  if (!f32)
-    return -1;
-  const char *payload = (const char *)f32 + sizeof(PyObject);
-  int code = (int)*(const int8_t *)payload;
-  int ok = code >= 0 && code < INTJ_NDTYPES &&
-           strncmp(payload + 1, "float32", 8) == 0;
-  Py_DECREF(f32);
-  if (!ok) {
-    PyErr_SetString(
-        PyExc_RuntimeError,
-        "intj: torch.dtype is not laid out as intj expects "
-        "(THPDtype { PyObject_HEAD ScalarType; char name[] }); "
-        "this torch is too new or too old for INTERPRETER tensor access");
-    return -1;
-  }
-  return 0;
+  return (intj_str_name && intj_str_ptr_range && intj_int32_max) ? 0 : -1;
 }
 
 /* hipModuleLaunchKernel and cuLaunchKernel take the same arguments in the same
@@ -599,7 +440,7 @@ static INTJ_ALWAYS_INLINE int intj_finish_tensor(const intj_torch_abi *abi,
                                                  int32_t dtype,
                                                  const char *pname,
                                                  intj_decoded *out) {
-  /* All three readers, including zero-element tensors, share this gate. */
+  /* Every tensor read, a zero-element tensor's included, passes this gate. */
   uint32_t index =
       (dtype >= 0 && dtype < INTJ_NDTYPES) ? abi->dtype_index[dtype] : 0xFFu;
   if (INTJ_UNLIKELY(index == 0xFFu)) {

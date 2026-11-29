@@ -3,7 +3,6 @@
 Exports:
     make_launcher: builds a launcher for a kernel.
     MakeLauncherOption: every make_launcher keyword, as one value.
-    TorchAccessMode: how generated code reads torch tensors.
     ClassGlobalWarning: the warning for class-valued globals.
     Annotation, Argument, Constexpr, SpecializationPolicy, AUTO, NEVER, Assume,
         Exactly, Fact, EqualTo, Aligned, PointerRange: per-argument annotations.
@@ -33,7 +32,6 @@ from .annotation import (
 from .launcher import make_launcher
 from .plan import ClassGlobalWarning
 from .options import MakeLauncherOption
-from .torch_intf.torch_abi import TorchAccessMode
 
 if TYPE_CHECKING:
     from .annotation import FLOAT_TYPES, INT_TYPES
@@ -53,7 +51,6 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
-    "TorchAccessMode",
     "make_launcher",
     "MakeLauncherOption",
     "ClassGlobalWarning",

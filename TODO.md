@@ -4,10 +4,8 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
 
 ## Correctness
 
-- **Support non-x86-64 hosts.** `torch_abi/` contains x86-64 tensor offsets,
-  but `layout_for()` selects them by torch version and `PyObject` size on every
-  host. Refuse RUNTIME_SHIM on other host ABIs until their offsets are measured and
-  independently checked; add ARM64 layouts and run launcher tests there.
+- **Support non-x86-64 hosts.** Nothing has run on ARM64: run the launcher tests
+  there. Tensor offsets come from torch's headers, so no layout needs measuring.
 - **Fork safety.** The C kernel cache keeps parent handles across `fork(2)`; a child
   that launches uses a dead context. Triton guards this by pid. Fix with a
   `pthread_atfork` child handler that repoints the cache at an empty sentinel.
@@ -20,8 +18,7 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   `ml_meth` with a plain load; the build publishes `state` before a release store
   of `ml_meth`, which x86-64 orders. Recheck (or have the entry fall back to an
   acquire reload of `state`) when ARM64 is supported.
-- **`noexcept` at the CPython boundary in C++ builds.** STATIC_COMPILE tensor
-  access compiles the extension as C++. An
+- **`noexcept` at the CPython boundary.** Every module compiles as C++. An
   exception escaping `entry` into CPython's C frames is UB; `INTJ_NOEXCEPT` on the
   functions CPython calls turns that into a deterministic `std::terminate`. This is
   *not* a performance item:

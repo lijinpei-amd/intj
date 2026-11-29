@@ -17,8 +17,7 @@ The `--readme` rows report host time per launch for a trivial kernel:
 - `grid=(0,)` skips the driver call. intj also returns before decoding arguments,
   so this row measures its early-out path, not its full host cost.
 - `spec_key` measures intj's argument decoding plus key computation, the work
-  the zero-volume row skips. Its tensor access modes only change how tensor
-  arguments are read.
+  the zero-volume row skips, and the first build's time.
 """
 
 import argparse
@@ -40,7 +39,6 @@ from intj import (
     Constexpr,
     NEVER,
     PointerRange,
-    TorchAccessMode,
     make_launcher,
 )
 from intj.launcher import module_of
@@ -107,8 +105,8 @@ def bench_pair(fn, first, second, iters, batches):
 def bench_readme(iters, batches):
     """Prints the README comparison of Triton and INTJ launches.
 
-    Times `grid=(1,)` and `grid=(0,)` launches through both, then each torch
-    access mode's `spec_key` and build time.
+    Times `grid=(1,)` and `grid=(0,)` launches through both, then intj's
+    `spec_key` and its first build.
     """
     n = 4096
     x = torch.randn(n, device="cuda")
@@ -117,21 +115,12 @@ def bench_readme(iters, batches):
     args = (x, y, o, n, 1.5, 128)
     sync = torch.cuda.synchronize
 
-    access_rows = []
-    for mode in (
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.INTERPRETER,
-    ):
-        start = time.perf_counter_ns()
-        keyed = make_launcher(noop, torch_access_mode=mode)
-        module_of(keyed)  # builds: make_launcher alone no longer does
-        build_s = (time.perf_counter_ns() - start) / 1e9
-        # _C_spec_key: the public spec_key adds a Python frame (~140 ns)
-        decode_ns = bench(keyed.__self__._C_spec_key, (0, *args), iters, batches, sync)
-        access_rows.append((mode.name.lower(), decode_ns, build_s))
-
+    start = time.perf_counter_ns()
     launcher = make_launcher(noop)
+    module_of(launcher)  # builds: make_launcher alone no longer does
+    build_s = (time.perf_counter_ns() - start) / 1e9
+    # _C_spec_key: the public spec_key adds a Python frame (~140 ns)
+    decode_ns = bench(launcher.__self__._C_spec_key, (0, *args), iters, batches, sync)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
     print(f"mode=readme; {iters} calls × {batches} batches; median")
@@ -146,9 +135,8 @@ def bench_readme(iters, batches):
         )
 
     print()
-    print(f"{'torch_access_mode':>17} {'decode ns':>11} {'build s':>10}")
-    for mode, decode_ns, build_s in access_rows:
-        print(f"{mode:>17} {decode_ns:11.1f} {build_s:10.2f}")
+    print(f"{'decode ns':>11} {'build s':>10}")
+    print(f"{decode_ns:11.1f} {build_s:10.2f}")
 
 
 def bench_sweep(iters, batches):

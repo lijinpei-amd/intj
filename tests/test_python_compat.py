@@ -21,8 +21,8 @@ def test_integer_decoder_matches_python_on_this_interpreter(tmp_path):
     source = tmp_path / "_intj_int_probe.c"
     source.write_text(r"""
 #define INTJ_NWORDS 1
-#define INTJ_TORCH_ACCESS_INTERPRETER 1
-#include "intj_runtime.h"
+#include "intj_map.h" /* INTJ_ALWAYS_INLINE and friends, as a module has them */
+#include INTJ_CPYTHON_STATIC_COMPILE_HEADER
 
 static PyObject *decode(PyObject *self, PyObject *value) {
   (void)self;
@@ -104,7 +104,7 @@ def test_host_launcher_builds_with_installed_triton(tmp_path):
     pytest.importorskip("triton")
     import torch
 
-    from intj import TorchAccessMode, make_launcher
+    from intj import make_launcher
 
     source = tmp_path / "compat_kernel.py"
     source.write_text("import triton\n\n@triton.jit\ndef kernel(x):\n    pass\n")
@@ -113,9 +113,7 @@ def test_host_launcher_builds_with_installed_triton(tmp_path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # Loader stubs lack exec_module
 
-    launch = make_launcher(
-        module.kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    launch = make_launcher(module.kernel, no_gpu=True)
     assert launch(0, 0, 1, 7) is None
     assert launch(0, 0, 1, torch.arange(4)) is None
     with pytest.raises(RuntimeError, match="cannot read tensor argument 'x'") as error:

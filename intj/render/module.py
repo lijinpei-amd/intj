@@ -22,20 +22,9 @@ from .. import backend as backends
 from ..compile_options import refuse_unknown_options, resolve
 from ..errors import UnsupportedKernel
 from ..python_intf import cpython_abi
-from ..scalar_types import is_pointer, triton_name
-from ..torch_intf.torch_abi import (
-    TorchAccessMode,
-    dtype_index_table,
-    layout_for,
-    live_dtypes,
-    supported_versions,
-    torch_version,
-)
+from ..scalar_types import dtype_index_table, is_pointer, live_dtypes, triton_name
 from .build import (
-    CppExtensionUnavailable,
     compiler_identity,
-    cxx_lib_dirs,
-    cxx_toolchain,
     digest_flags,
     load,
     runtime_headers,
@@ -52,15 +41,12 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
 
     Selects the backend and its target (`no_gpu`'s is `HOST`, with none), and
     loads, building if needed, the module for its `RenderKey`.
-    `b.option.torch_access_mode` is what `b.torch_access_mode` was resolved
-    from, for choosing again where a build finds STATIC_COMPILE unavailable
-    after all.
     `stub` supplies the exact C launcher type the module must accept.
 
     Raises:
         UnsupportedKernel: The target's backend is not registered, a
-            compile option name is unknown to it, or STATIC_COMPILE was
-            requested and the module needs a build cpp_extension cannot do.
+            compile option name is unknown to it, or a build finds
+            torch.utils.cpp_extension cannot give it torch's headers.
     """
     options = dict(b.compile_options)
     knob_values = b.knob_values
@@ -101,10 +87,9 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         launch_symbol=backend.launch_symbol,
         error_symbol=backend.error_symbol,
         error_style=backend.error_style,
-        # `loaded` fills in these and `compiler`, `build_flags`
-        torch_access_mode="",
-        torch_version=None,
-        cxx_abi=None,
+        # `compiler` and `build_flags` are filled in from `digest_flags` below
+        torch_version=_torch_version(),
+        cxx_abi=_cxx_abi(),
         python_version=cpython_abi.python_version(),
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         cpython_static_compile_header=_verified_cpython_header(),
@@ -133,67 +118,27 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         global_values=b.global_values,
     )
 
-    def loaded(mode: TorchAccessMode) -> types.ModuleType:
-        """Returns the initialized module for this access mode, cached once."""
-        # the c++ mode gets it too, not to read from but to check its own
-        # compiled-in offset against
-        layout = (
-            layout_for()
-            if mode in (TorchAccessMode.RUNTIME_SHIM, TorchAccessMode.STATIC_COMPILE)
-            else None
-        )
-        static = mode is TorchAccessMode.STATIC_COMPILE
-        access_key = dataclasses.replace(
-            key,
-            torch_access_mode=mode.value,
-            # Only the c++ mode compiles anything torch-specific in, so only it has
-            # to be rebuilt when torch changes.  Leaving these None for the other
-            # two is what keeps their digest -- and so their cached `.so` -- stable
-            # across torch versions.
-            torch_version=torch_version() if static else None,
-            cxx_abi=_cxx_abi() if static else None,
-        )
-        # `digest_flags` derives these from the fields above
-        flags = digest_flags(access_key)
-        access_key = dataclasses.replace(
-            access_key,
-            compiler=compiler_identity(flags["language"]),
-            build_flags=tuple(flags["ccflags"]),
-        )
-        # Without the lock two threads both compile and load, and the loser's
-        # module is silently dropped. Publish only after initialization succeeds.
-        with _LOAD_LOCK:
-            module = _LOADED.get(access_key)
-            if module is None:
-                module = load(access_key, b.jit_func.__module__)
-                if module._header_size() != stub._header_size():
-                    raise ImportError(
-                        f"intj: {module.__file__} disagrees with _intj_launcher_base on the launcher "
-                        "header; it was built by another intj -- delete it to rebuild"
-                    )
-                module._set_launcher_type(stub.Launcher)
-                # Pass relative cdata; the compiled setter saves the absolute offset
-                # for the torch running now before exposing the module.
-                module._set_torch_abi(
-                    layout.as_args() if layout else None,
-                    dtype_index_table(),
+    flags = digest_flags(key)
+    key = dataclasses.replace(
+        key,
+        compiler=compiler_identity(flags["language"]),
+        build_flags=tuple(flags["ccflags"]),
+    )
+    # Without the lock two threads both compile and load, and the loser's
+    # module is silently dropped. Publish only after initialization succeeds.
+    with _LOAD_LOCK:
+        module = _LOADED.get(key)
+        if module is None:
+            module = load(key, b.jit_func.__module__)
+            if module._header_size() != stub._header_size():
+                raise ImportError(
+                    f"intj: {module.__file__} disagrees with _intj_launcher_base on the launcher "
+                    "header; it was built by another intj -- delete it to rebuild"
                 )
-                _LOADED[access_key] = module
-            return module
-
-    try:
-        return loaded(b.torch_access_mode)
-    except CppExtensionUnavailable as error:
-        # `check()` chose STATIC_COMPILE without importing cpp_extension, and
-        # no `.so` was on disk: choose again, as `check()` used to, from
-        # cpp_extension itself.  An explicit request is refused.
-        try:
-            confirmed = _resolve_torch_access_mode(
-                b.option.torch_access_mode, confirmed=True
-            )
-        except UnsupportedKernel as refusal:
-            raise refusal from error
-        return loaded(confirmed)
+            module._set_launcher_type(stub.Launcher)
+            module._set_torch_abi(dtype_index_table())
+            _LOADED[key] = module
+        return module
 
 
 #: intj's own package directory, whose Python sources `intj_sources` hashes
@@ -239,8 +184,13 @@ def _cxx_abi() -> int:
     return int(_imports.torch._C._GLIBCXX_USE_CXX11_ABI)
 
 
+def _torch_version() -> str:
+    _imports.ensure_torch_imported()
+    return str(_imports.torch.__version__)
+
+
 def _pointer_types(params: Sequence[Param]) -> tuple[tuple[str, int], ...]:
-    """Resolves explicit pointer names through the same live dtypes as the ABI table."""
+    """Resolves explicit pointer names to the live torch dtype codes `dtype_index_table` maps."""
     _imports.ensure_triton_imported()
     wanted = {
         ty[1:]
@@ -253,8 +203,8 @@ def _pointer_types(params: Sequence[Param]) -> tuple[tuple[str, int], ...]:
     return tuple(
         sorted(
             ("*" + canonical, code)
-            for code, (name, _) in live_dtypes().items()
-            if (canonical := triton_name(name)) in wanted
+            for code, dtype in live_dtypes().items()
+            if (canonical := triton_name(dtype)) in wanted
         )
     )
 
@@ -281,52 +231,6 @@ def _verified_cpython_header() -> str:
             "run `python -m intj.tools.check` on it and add it to intj/python_intf/cpython_abi.py"
         )
     return header
-
-
-def _resolve_torch_access_mode(
-    requested: TorchAccessMode | None, *, confirmed: bool = False
-) -> TorchAccessMode:
-    """Selects a concrete mode from an automatic or explicit request.
-
-    Explicit modes are validated rather than silently downgraded: a caller who
-    asked for `RUNTIME_SHIM` because they measured it wants to hear that it is
-    unavailable, not to get `INTERPRETER` and wonder where the time went.
-
-    `check()` asks `cxx_lib_dirs`, which spares a first call whose `.so` is on
-    disk the cpp_extension import; `confirmed=True` asks `cxx_toolchain`, as a
-    build must (`render.module._build_module`). The two differ only where
-    cpp_extension is installed but cannot import.
-    """
-
-    def cxx() -> bool:
-        return (cxx_toolchain() if confirmed else cxx_lib_dirs()) is not None
-
-    if requested is TorchAccessMode.RUNTIME_SHIM and layout_for() is None:
-        raise UnsupportedKernel(_unverified_torch_message())
-    if requested is TorchAccessMode.STATIC_COMPILE and not cxx():
-        raise UnsupportedKernel(
-            "intj: STATIC_COMPILE needs a C++ compiler and torch's headers; "
-            "set $CXX or pass torch_access_mode=TorchAccessMode.RUNTIME_SHIM"
-        )
-    if requested is not None:
-        return requested
-    if cxx():
-        return TorchAccessMode.STATIC_COMPILE
-    if layout_for() is not None:
-        return TorchAccessMode.RUNTIME_SHIM
-    return TorchAccessMode.INTERPRETER
-
-
-def _unverified_torch_message() -> str:
-    return (
-        f"intj: no verified tensor layout for torch {torch_version()} "
-        f"(have {', '.join(supported_versions())}; a pre-release or source build "
-        "needs a table for its exact version), or its "
-        "dtypes no longer match the recorded entry, or CPython's object header "
-        "makes the tensor offset unrepresentable; pass "
-        "torch_access_mode=TorchAccessMode.INTERPRETER, or add a table to intj/torch_intf/torch_abi/ "
-        "with `python -m intj.tools.abi_detect` on this torch version"
-    )
 
 
 _LOADED: dict[RenderKey, types.ModuleType] = {}

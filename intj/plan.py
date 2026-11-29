@@ -31,9 +31,9 @@ from .compile_options import (
 from .errors import UnsupportedKernel
 from .options import MakeLauncherOption
 from .render import module as render_module
+from .render.build import require_cxx_toolchain
 from .render.key import Param
 from .specialization import KeyLayout, call_layout, key_layout
-from .torch_intf.torch_abi import TorchAccessMode
 
 if TYPE_CHECKING:
     from .grid import GridCode
@@ -91,7 +91,6 @@ class BuildPlan:
     knob_values: Mapping[str, object] | None
     global_values: tuple[tuple[str, str, tuple[object, ...]], ...]
     grid: Grid
-    torch_access_mode: TorchAccessMode
     doc: bytes  # the launcher's `__text_signature__`
 
 
@@ -100,11 +99,12 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
 
     In order: the option's own values; `TRITON_INTERPRET=1`, tuner wrappers
     and the kernel; its annotations; `dynamic_options` and `options=`; the
-    grid; the Torch access mode; warnings.
+    grid; the C++ toolchain; warnings.
 
     Raises:
         UnsupportedKernel: The kernel or an option is outside intj's scope,
-            or a Triton compile hook is set.
+            a Triton compile hook is set, or there is no C++ compiler or
+            no torch C++ headers to build with.
         TypeError: A malformed option.
         ValueError: A malformed grid option.
 
@@ -127,7 +127,7 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
     options = {n: v for n, v in options.items() if n not in baked_options}
     numbered = call_layout(resolved)
     grid = _grid(option, resolved, numbered, dynamic)
-    access = render_module._resolve_torch_access_mode(option.torch_access_mode)  # pyright: ignore[reportPrivateUsage]  # shared access checks
+    require_cxx_toolchain()
     _warn_unverifiable(kernel, global_values)
     layout = key_layout(numbered, dynamic=dynamic)
     doc = _launch_doc(layout.params, grid, dynamic)
@@ -149,7 +149,6 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
         knob_values=knob_values,
         global_values=global_values,
         grid=grid,
-        torch_access_mode=access,
         doc=doc,
     )
 
@@ -182,12 +181,6 @@ def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
             isinstance(mapping, Mapping) and all(type(k) is str for k in mapping)
         ):
             raise TypeError(f"intj: {name} must be None or a mapping keyed by str")
-    torch_access_mode = option.torch_access_mode
-    if torch_access_mode is not None and type(torch_access_mode) is not TorchAccessMode:
-        raise TypeError(
-            "intj: torch_access_mode must be None or a TorchAccessMode, "
-            f"got {torch_access_mode!r}"
-        )
     if isinstance(dynamic_options, str):
         raise TypeError("intj: dynamic_options is a sequence of names, not one string")
     try:

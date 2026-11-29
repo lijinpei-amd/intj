@@ -352,8 +352,6 @@ def make_launcher(
             mutually exclusive.
         extra_annotation: Parameter name -> annotation or shorthand: fixes
             types or specialization facts, or bakes values.
-        torch_access_mode: How the module reads a tensor; None selects
-            automatically. See `TorchAccessMode`.
         no_gpu: Decode and cache on the host without compiling or launching a
             GPU kernel.
         verify_annotation: Check declared types, ranges and assumed facts;

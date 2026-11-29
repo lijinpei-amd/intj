@@ -1,16 +1,15 @@
 # python_intf
 
-Read [README.md](README.md) first for the binary layouts and access modes. The
+Read [README.md](README.md) first for the binary layouts. The
 rules and implementation notes below keep this interface correct.
 
 ## Scope and files
 
 `python_intf` isolates the CPython details that intj needs to read Python values
 on the launch path. It provides integer and float readers, the Python object
-header size, and compatibility helpers for generated extension modules. All
-tensor access modes use this layer, including `TorchAccessMode.INTERPRETER`.
-For the launcher API, see [Usage](../../docs/Usage.md). Tensor layouts and dtype
-codes belong to [torch_intf](../torch_intf/README.md).
+header size, and compatibility helpers for generated extension modules.
+For the launcher API, see [Usage](../../docs/Usage.md). Tensors are read through
+torch's C++ headers (`runtime/intj_thpvariable.h`).
 
 Intj decodes arguments on every launch. Reading an integer's digits or a
 float's stored value directly keeps those operations inline, including when
@@ -28,7 +27,7 @@ compares its results with the running interpreter.
 
 Any read past the public API -- a struct field, an `_Py` macro, a `PyUnstable_`
 call -- goes in `cpython_abi.h` (C) or `cpython_abi.py` (Python), never inline
-in `intj_runtime.h`, the entry template, or `torch_intf`. One place to audit
+in `intj_runtime.h` or the entry template. One place to audit
 when a new CPython changes a layout.
 
 Each generated extension is compiled against the running interpreter's
@@ -39,12 +38,8 @@ still decode an integer's sign incorrectly after a CPython change. The shared
 integer decoder requires 30-bit digits, enforced by a compile-time assertion.
 Python reads layout facts from the interpreter (`object.__basicsize__`), never
 from `ctypes` pointer sizes; the free-threaded header is not two pointers.
-The C side uses `sizeof(PyObject)` to locate `THPDtype::scalar_type` after
-`PyObject_HEAD`. `pyobject_size()` supplies the detecting interpreter's header
-size and lets `layout_for()` refuse an unrepresentable offset early. For
-`RUNTIME_SHIM`, the generated C setter adds its compiled `sizeof(PyObject)` to
-the table's post-header `cdata` offset and saves the absolute result before
-any launch.
+`scalar_types.dtype_code` reads `THPDtype::scalar_type` just past
+`PyObject_HEAD` that way.
 
 ## Scalar-reader contract
 
@@ -73,7 +68,7 @@ unstable APIs and internal fields, and ships no prebuilt extension. Every
 module it builds is compiled for, and loaded into, one interpreter only, so
 `abi3` would buy nothing. It would cost the launch path its inline reads: a
 function call per int and float argument and per refcount, roughly 10-45% of
-a `RUNTIME_SHIM` launch.
+a launch.
 
 ## Python compatibility and module identity
 
@@ -137,13 +132,6 @@ the shim then release-stores the entry. That order is untested on non-TSO hosts
 inserting its result because another thread may have filled the same key
 during compilation.
 
-For Torch's `RUNTIME_SHIM` mode, `pyobject_size()` supplies the detecting
-interpreter's header size and lets `layout_for()` refuse an unrepresentable
-offset early. The generated C setter adds its compiled `sizeof(PyObject)` to
-the table's post-header `cdata` offset and saves the absolute result before
-any launch, so free-threaded builds use a verified Torch layout without a
-per-launch CPython size query.
-
 ## Verification
 
 From the repository root, check the active interpreter:
@@ -153,8 +141,7 @@ python -m intj.tools.check
 ```
 
 The command needs a C compiler (`CC`, defaulting to `cc`) and the
-interpreter's headers. It needs no Torch, Triton, or GPU. On Python 3.8–3.10,
-importing intj also requires `tomli`.
+interpreter's headers. It needs no Torch, Triton, or GPU.
 
 The checker builds a temporary shared library and tests integer digit/width
 boundaries with both signs, float reads including signed zero and infinity,
@@ -175,9 +162,8 @@ and exercises argument decoding, error propagation, and concurrent launches
 against a stub driver. Each environment uses the newest CPU Torch it can
 install. The free-threaded runs also check that the GIL stays disabled.
 
-This matrix covers the `INTERPRETER` tensor reader and `RUNTIME_SHIM` where a
-verified Torch layout exists, including free-threaded builds. `STATIC_COMPILE`
-is covered separately in [test_launcher.py](../../tests/test_launcher.py).
+This matrix builds the module as C++ against each environment's torch headers,
+free-threaded builds included.
 The matrix does not exercise Triton compilation or GPU execution; the full
 launcher is not tested below Python 3.10 because no Triton intj accepts
 (`triton>=3.7`) has a wheel for those interpreters.

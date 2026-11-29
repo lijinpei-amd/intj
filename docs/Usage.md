@@ -3,7 +3,7 @@
 ## `make_launcher`
 
 ```python
-from intj import TorchAccessMode, make_launcher
+from intj import make_launcher
 
 launcher = make_launcher(
     jit_func,              # a @triton.jit function, positional; omit it for a decorator
@@ -14,7 +14,6 @@ launcher = make_launcher(
     grid_cpp=None,         # annotated def compiled into the extension
     grid_py=None,          # Python callback evaluated on each launch
     extra_annotation=None, # parameter name -> annotation or shorthand
-    torch_access_mode=None, # automatic; pass a TorchAccessMode to select one
     no_gpu=False,          # host decode/cache path, without GPU work
     verify_annotation=False,
     return_compiled=False, # return the cached Triton CompiledKernel
@@ -167,18 +166,6 @@ new, unbuilt launcher.
 Parameter name -> annotation or shorthand: fixes types or specialization
 facts, or bakes values. See [Argument annotations](#argument-annotations).
 
-#### `torch_access_mode`
-
-How the module reads a tensor's pointer, dtype and storage size, as an
-`intj.TorchAccessMode`: `RUNTIME_SHIM` (recorded field offsets for verified
-torch versions: any release of a recorded major.minor, but a nightly, source
-build or release candidate only where its exact version is recorded),
-`STATIC_COMPILE` (offsets from torch's C++ headers; rebuilt when the torch
-version changes, pre-release and local parts included) or `INTERPRETER`
-(through Python calls; slowest). None
-selects `STATIC_COMPILE` if a C++ compiler and torch's headers are present,
-else `RUNTIME_SHIM` if the running torch is verified, else `INTERPRETER`.
-
 #### `no_gpu`
 
 `no_gpu=True` renders and times host decoding and cache lookup without a GPU
@@ -247,8 +234,12 @@ triton and loads `_intj_launcher_base`, the kernel-free C base every launcher
 uses, compiling it with the host C compiler unless cached. The launcher is
 only built when first called: it calls `delayed`, validates arguments and
 annotations, lowers `grid_cpp`, renders
-the launcher source code from a Jinja template, and builds it. Then the launcher is used to cache and
-launch kernels.
+the launcher source code from a Jinja template, and builds it. The module is C++,
+compiled against torch's headers, so a build needs a C++ compiler (`$CXX`, else
+the `g++` or `clang++` Triton finds) and a torch that ships its C++ headers
+(every torch wheel does); without either, `check()` and the first call raise
+`UnsupportedKernel` naming what is missing. A torch upgrade rebuilds every
+module. Then the launcher is used to cache and launch kernels.
 
 To run the same checks the launcher build would, without building, call
 `launcher.__self__.check()`.
@@ -490,6 +481,8 @@ it raises at `check()`.
 Everything below is refused at `check()` (the first call runs it), or on the
 first launch that hits it:
 
+- A machine without a C++ compiler, or a torch without its C++ headers: every
+  module is C++ against them (see [Build on first call](#build-on-first-call)).
 - Backends with no registered `intj.backend.Backend`. `HipBackend` and
   `CudaBackend` ship; any triton backend whose driver exposes a
   `cuLaunchKernel`-shaped entry point is supported by subclassing `Backend` (dylib,
@@ -530,8 +523,7 @@ passes a null pointer to the kernel; the launch then faults on the GPU rather th
 raising. `.to_mkldnn()` has no storage at all and is refused cleanly.
 
 This is a deliberate limitation of reading the fields rather than calling the
-accessors. `RUNTIME_SHIM` and `STATIC_COMPILE` share it because `RUNTIME_SHIM`
-cannot see the policy bit. Neither kind of tensor is a usable triton kernel
+accessors, which can throw. Neither kind of tensor is a usable triton kernel
 argument in the first place.
 
 ## How a launch works
@@ -542,8 +534,9 @@ argument in the first place.
    where `JITFunction`'s launch overhead goes -- compute the selected grid, and
    return early on a zero-volume grid.
 2. Decode each public argument, checking annotations if requested, and
-   pack the dynamic key fields. How tensor fields are read is `torch_access_mode`'s
-   choice; no mode calls an `aoti_torch_*` shim. The direct `AUTO` path accumulates
+   pack the dynamic key fields. Tensor fields are read from torch's `TensorImpl`
+   and `StorageImpl`, at offsets the compiler takes from torch's headers; no
+   `aoti_torch_*` shim is called. The direct `AUTO` path accumulates
    descriptor bytes in 32-bit registers.
 3. Hash and look up the key in the launcher's own cache.
 4. On a miss, call back into Python: build the annotated `CompilerInput`, compare
@@ -624,7 +617,7 @@ These are measurements, not pytest performance limits.
 Artifacts land at
 
     $TRITON_HOME/.triton/intj/<digest>/<module>/<kernel><EXT_SUFFIX>
-    $TRITON_HOME/.triton/intj/<digest>/<module>/<kernel>.c or .cpp
+    $TRITON_HOME/.triton/intj/<digest>/<module>/<kernel>.cpp
 
 next to triton's own caches. The rendered source is kept beside the binary: it is what
 you read when a launch misbehaves. The symbol is the kernel's own name
@@ -645,7 +638,7 @@ are untested with per-launcher compiler construction.
 The digest covers the kernel source (`cache_key`), the parameter
 table (including `do_not_specialize*`, which `cache_key` does not cover), the target,
 the canonicalized options, intj's own Python sources and `runtime/` bytes, the triton
-build, the compiler, `EXT_SUFFIX`, and for `STATIC_COMPILE` the full torch version.
+build, the compiler, `EXT_SUFFIX`, and the full torch version.
 A build compiles through triton's own cache, which keys on the source and the flags
 as strings; a define hashing the runtime headers, the torch version and the triton
 build keeps an in-place upgrade of torch or triton from getting the old object back.

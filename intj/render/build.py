@@ -19,7 +19,6 @@ from typing import Any
 
 from .. import _imports, launcher_base
 from ..errors import UnsupportedKernel
-from ..torch_intf.torch_abi import TorchAccessMode
 from .context import render
 from .key import RenderKey
 
@@ -79,11 +78,11 @@ _TORCH_HEADER = "torch/csrc/autograd/python_variable.h"
 
 @functools.lru_cache(maxsize=1)
 def cxx_toolchain() -> tuple[list[str], list[str]] | None:
-    """Returns (include dirs, library dirs) for the c++ mode, or None.
+    """Returns (include dirs, library dirs) for a build, or None.
 
     Both come from the loaded torch rather than from `torch.__file__`, so a torch
     that reorganises its tree, or one built out of tree, keeps working.  Only a
-    build needs this; deciding the mode and keying the module need only
+    build needs this; `check()` and keying the module need only
     `cxx_lib_dirs`.
     """
     try:
@@ -108,7 +107,7 @@ def cxx_toolchain() -> tuple[list[str], list[str]] | None:
 def cxx_lib_dirs() -> tuple[str, ...] | None:
     """Returns `cxx_toolchain()`'s library dirs, or None.
 
-    The access mode, and the rpath the module's digest records, need only
+    `check()`, and the rpath the module's digest records, need only
     these, so a first call whose `.so` is already on disk should not pay ~55 ms
     for `torch.utils.cpp_extension`.  Where `_lib_dirs_without_cpp_extension`
     is certain of the answer it is used; anywhere else this asks
@@ -118,7 +117,7 @@ def cxx_lib_dirs() -> tuple[str, ...] | None:
     cpp_extension that is installed but fails to import (setuptools under
     `SETUPTOOLS_USE_DISTUTILS=stdlib` on 3.12, a torch without `filelock`).
     Never importing it, this says yes there; a build then raises
-    `CppExtensionUnavailable`, and the launcher chooses again.
+    `UnsupportedKernel`.
     """
     try:
         compiler_path("c++")
@@ -129,6 +128,37 @@ def cxx_lib_dirs() -> tuple[str, ...] | None:
         return libs
     toolchain = cxx_toolchain()
     return None if toolchain is None else tuple(toolchain[1])
+
+
+def require_cxx_toolchain() -> tuple[str, ...]:
+    """Returns `cxx_lib_dirs()`, refusing where no module could build.
+
+    `check()` asks this: every module is C++ against torch's headers.
+
+    Raises:
+        UnsupportedKernel: No C++ compiler (Triton's finder returns a configured
+            `CXX` unchanged, so the result is checked to be an executable), or
+            no torch C++ headers.
+    """
+    try:
+        compiler = compiler_path("c++")
+    except RuntimeError as error:
+        raise UnsupportedKernel(
+            f"intj: a launcher builds as C++ and needs a C++ compiler: {error}"
+        ) from error
+    if shutil.which(compiler) is None:
+        raise UnsupportedKernel(
+            "intj: a launcher builds as C++ and needs a C++ compiler: "
+            f"{compiler!r} is not an executable (check $CXX)"
+        )
+    libs = cxx_lib_dirs()
+    if libs is None:
+        raise UnsupportedKernel(
+            "intj: a launcher builds against torch and needs torch's C++ headers "
+            f"({_TORCH_HEADER}) and library directory; this torch ships none, or "
+            "torch.utils.cpp_extension fails to import"
+        )
+    return libs
 
 
 def _lib_dirs_without_cpp_extension() -> tuple[str, ...] | None:
@@ -253,12 +283,11 @@ def _headers_flag(key: RenderKey) -> str:
     `compile_so_from_src` keys on the source bytes, the platform and the flags
     as strings: the *names* of the include directories, not the headers found
     there.  So when a header changes in place -- an edit to intj's runtime,
-    `pip install -U torch` under STATIC_COMPILE, a reinstalled triton with its
-    driver headers -- intj's `RenderKey` digest moves, intj re-renders the same
-    source, and triton serves the object it compiled against the old headers:
-    for STATIC_COMPILE, the old torch's `TensorImpl` offsets, read without a
-    crash.  Hashing what identifies those headers into a define puts it in
-    triton's key too.
+    `pip install -U torch`, a reinstalled triton with its driver headers --
+    intj's `RenderKey` digest moves, intj re-renders the same source, and
+    triton serves the object it compiled against the old headers: the old
+    torch's `TensorImpl` offsets, read without a crash.  Hashing what
+    identifies those headers into a define puts it in triton's key too.
 
     Reads only fields set before `digest_flags` runs; `compiler` and
     `build_flags` are filled in from it.
@@ -275,82 +304,61 @@ def _headers_flag(key: RenderKey) -> str:
 def build_flags(key: RenderKey) -> dict[str, Any]:
     """Returns the compiler arguments beyond intj's own include directory.
 
-    `digest_flags`, plus torch's include dirs for the c++ access mode: only a
-    build reads those, and finding them imports `torch.utils.cpp_extension`.
+    `digest_flags`, plus torch's include dirs: only a build reads those, and
+    finding them imports `torch.utils.cpp_extension`.
 
     Raises:
-        CppExtensionUnavailable: `cxx_lib_dirs` decided the c++ mode without
-            cpp_extension, which fails to import or finds no torch headers.
-        UnsupportedKernel: `cxx_lib_dirs` decided the c++ mode, and so the
-            digest, without cpp_extension, and cpp_extension disagrees.
+        UnsupportedKernel: cpp_extension fails to import or finds no torch
+            headers, or disagrees with the library dirs `cxx_lib_dirs`
+            found without it, which decided the digest.
     """
     flags = digest_flags(key)
-    if key.torch_access_mode != TorchAccessMode.STATIC_COMPILE.value:
-        return flags
     toolchain = cxx_toolchain()
     if toolchain is None:
-        raise CppExtensionUnavailable(
-            "intj: STATIC_COMPILE needs torch.utils.cpp_extension to build, and it "
-            "fails to import or finds no torch headers"
+        raise UnsupportedKernel(
+            "intj: a build needs torch.utils.cpp_extension to find torch's C++ "
+            "headers, and it fails to import or finds none"
         )
     if tuple(toolchain[1]) != tuple(flags["library_dirs"]):
         raise UnsupportedKernel(
-            "intj: torch.utils.cpp_extension disagrees with the STATIC_COMPILE "
-            f"toolchain intj found without it: library dirs {flags['library_dirs']}, "
-            f"cpp_extension found {toolchain[1]}; report it, and pass "
-            "torch_access_mode=TorchAccessMode.RUNTIME_SHIM meanwhile"
+            "intj: torch.utils.cpp_extension disagrees with the toolchain intj "
+            f"found without it: library dirs {flags['library_dirs']}, "
+            f"cpp_extension found {toolchain[1]}; report it"
         )
     flags["include_dirs"] += toolchain[0]
     return flags
 
 
-class CppExtensionUnavailable(Exception):
-    """A build needs `torch.utils.cpp_extension`, and it has no toolchain to give.
-
-    Only where `cxx_lib_dirs` said yes without importing it (see there); the
-    launcher catches this and chooses the mode as if `check()` had asked it.
-    """
-
-
 def digest_flags(key: RenderKey) -> dict[str, Any]:
     """Returns `build_flags` without torch's include dirs: what the digest records.
 
-    The c++ access mode needs torch's headers, and `libc10` for the handful of
-    error-path symbols `THPVariable_Unpack` pulls in.  Those are the reason it
-    cannot be header-only -- torch loads libc10 `RTLD_LOCAL`, so an unlinked
-    module builds fine and then fails at import with an undefined
+    Every module is C++ against torch's headers, linked to `libc10` for the
+    handful of error-path symbols `THPVariable_Unpack` pulls in.  Those are the
+    reason it cannot be header-only -- torch loads libc10 `RTLD_LOCAL`, so an
+    unlinked module builds fine and then fails at import with an undefined
     `throw_data_ptr_access_error`.  libtorch_cpu and libtorch_python are *not*
     needed.
     """
-    # No -falign-loops=64 (tests/bench_kernel_cache.cpp builds with it): measured
-    # 2026-09-27, it leaves the launch path's instruction count unchanged -- the
-    # memo-hit path runs no loop -- and moves rows +-1 ns either way by layout
-    # alone.
-    flags: dict[str, Any] = {
-        "include_dirs": [str(RUNTIME), str(PYTHON_INTF)],
-        "ccflags": [_headers_flag(key)],
-    }
-    if key.torch_access_mode != TorchAccessMode.STATIC_COMPILE.value:
-        return {"language": "c", **flags}
-
-    flags["language"] = "c++"
-    # triton puts its own -std=c++17 early and appends ccflags last, so this
-    # wins.  torch >= 2.14 needs c++20 to compile warning-clean.
-    flags["ccflags"][:0] = ["-std=c++20", "-fvisibility=hidden"]
     libs = cxx_lib_dirs()
     assert libs is not None, "check() validated this"
-    flags["library_dirs"] = list(libs)
-    flags["libraries"] = ["c10"]
-    flags["ccflags"] += [
-        # torch's headers make the translation unit ~7x bigger, and g++'s
-        # inlining budget is per unit: past a size threshold it stops inlining
-        # the tensor reader and PyFloat_AS_DOUBLE into the decode, costing a
-        # real call per argument.  Measured: ~5 ns per launch on a 3-tensor
-        # kernel.  Nothing here is about the torch code itself.
-        f"-D_GLIBCXX_USE_CXX11_ABI={key.cxx_abi}",
-        *(f"-Wl,-rpath,{d}" for d in libs),
-    ]
-    return flags
+    # No -falign-loops=64: measured 2026-09-27, it leaves the launch path's
+    # instruction count unchanged -- the memo-hit path runs no loop -- and moves
+    # rows +-1 ns either way by layout alone.
+    return {
+        "language": "c++",
+        "include_dirs": [str(RUNTIME), str(PYTHON_INTF)],
+        "library_dirs": list(libs),
+        "libraries": ["c10"],
+        "ccflags": [
+            # triton puts its own -std=c++17 early and appends ccflags last, so
+            # this wins.  torch >= 2.14 needs c++20 to compile warning-clean.
+            "-std=c++20",
+            "-fvisibility=hidden",
+            _headers_flag(key),
+            f"-D_GLIBCXX_USE_CXX11_ABI={key.cxx_abi}",
+            *(f"-Wl,-rpath,{d}" for d in libs),
+        ],
+    }
 
 
 def _install(content: bytes, path: Path) -> None:

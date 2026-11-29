@@ -1,13 +1,12 @@
-/* The head of torch's THPVariable, for the STATIC_COMPILE access mode.
+/* The head of torch's THPVariable, which every module reads a tensor through.
  *
  * Deliberately NOT torch/csrc/autograd/python_variable.h.  That header declares
  * the four-line struct below and nothing else intj needs, but it also pulls in
  * pybind11 -- 79% of the resulting .text, none of it reachable, and 9.5 s of
  * the 11 s build.
  *
- * The module checks the cdata offset at load when a verified runtime layout is
- * available. intj/tools/cpp_detect.py also compiles this declaration beside
- * torch's own for every torch in the ABI table.
+ * Nothing checks it at load: `python -m intj.tools.cpp_detect` compiles it
+ * beside torch's own declaration and fails where the two disagree.
  */
 #pragma once
 
@@ -28,16 +27,6 @@ struct intj_THPVariable {
   at::Tensor cdata;
 #endif
 };
-
-/* The TensorImpl* slot, which a runtime layout's `cdata` names: a MaybeOwned
- * keeps its Tensor in a union after an `isBorrowed_` flag. */
-#if INTJ_CDATA_IS_MAYBE_OWNED
-#define INTJ_CDATA_IMPL_OFFSET                                                 \
-  (offsetof(intj_THPVariable, cdata) + sizeof(c10::MaybeOwned<at::Tensor>) -   \
-   sizeof(at::Tensor))
-#else
-#define INTJ_CDATA_IMPL_OFFSET offsetof(intj_THPVariable, cdata)
-#endif
 
 static inline const at::Tensor &intj_cdata(PyObject *o) {
 #if INTJ_CDATA_IS_MAYBE_OWNED

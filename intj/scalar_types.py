@@ -4,12 +4,17 @@ Every question intj asks of a canonical name (`"u1"`, `"i32"`, `"fp64"`,
 `"*fp16"`) -- its kind, its width, whether a value fits it, which
 specialization facts it can hold -- is answered here, from one table. A
 pointer name is `"*"` plus its element's name; `None` is the type of None.
+It also maps torch's dtype codes to the 5-bit index the spec key stores
+(`dtype_index_table`).
 """
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
+import functools
 import math
+from typing import Any
 
 from . import _imports
 
@@ -149,3 +154,78 @@ def triton_name(dtype: object) -> str | None:
     # `str(dtype)` is what triton's own canonicalize_dtype splits; the attribute
     # name is not
     return _imports.type_canonicalisation_dict.get(str(dtype).split(".")[-1])
+
+
+#: How many dtype codes the C side reserves room for; mirrors INTJ_NDTYPES.
+NDTYPES = 64
+
+
+def dtype_code(dtype: Any) -> int:
+    """Returns the `at::ScalarType` value of a `torch.dtype`, read off the singleton.
+
+    `struct THPDtype { PyObject_HEAD at::ScalarType scalar_type; char name[65]; }`
+    has been byte-identical since torch 1.13, and `ScalarType` is an
+    `enum class : int8_t`.  `object.__basicsize__` is `sizeof(PyObject)` on
+    every build, the free-threaded one included.
+    """
+    return ctypes.c_int8.from_address(id(dtype) + object.__basicsize__).value
+
+
+@functools.lru_cache(maxsize=1)
+def live_dtypes() -> dict[int, Any]:
+    """Returns every `torch.dtype` the torch namespace names, by dtype code.
+
+    Aliases (`torch.half`, `torch.float16`) are one object with one code.
+    """
+    _imports.ensure_torch_imported()
+    torch = _imports.torch
+    found: dict[int, Any] = {}
+    for name in dir(torch):
+        value: Any = getattr(torch, name, None)
+        if isinstance(value, torch.dtype):
+            code = dtype_code(value)
+            if 0 <= code < NDTYPES:
+                found[code] = value
+    return found
+
+
+@functools.lru_cache(maxsize=1)
+def dtype_index_table() -> bytes:
+    """Returns the table mapping torch dtype codes to 5-bit triton dtype indices.
+
+    The spec key encodes this rather than torch's raw `ScalarType` code so that
+    the dtype, the divisibility bit and the pointer-range bit fit in one byte: at
+    six bits the pointer codes alone fill all 256 and leave nowhere for the
+    scalar tags.  Torch is already at 45 of its 64 codes and adds them faster
+    than triton grows element types, so the compact space also has the headroom
+    the raw one no longer does.
+
+    Two torch dtypes share an index exactly when triton canonicalizes them to the
+    same type -- `bool`, `uint1` and `int1` are all `u1` -- which keeps the key
+    as fine as triton's specialization and no finer.  `0xFF` means "triton does
+    not take this dtype", and is the bound check the C side raises on.
+
+    Built from the live torch and the installed triton, never hardcoded: what a
+    module keys on has to describe the pair that is running now.
+
+    Raises:
+        RuntimeError: Triton has more than 32 element types.
+    """
+    _imports.ensure_triton_imported()
+    table = bytearray(b"\xff" * NDTYPES)
+    indices: dict[str, int] = {}
+    dtypes = live_dtypes()
+    for code in sorted(dtypes):  # code order, so the assignment is stable
+        # `torch.chalf` and `torch.complex32` are one dtype, and only the
+        # latter spelling is ever a key in triton's table.
+        canon = triton_name(dtypes[code])
+        if canon is None:
+            continue
+        table[code] = indices.setdefault(canon, len(indices))
+
+    if len(indices) > 32:  # pragma: no cover - triton would have to double
+        raise RuntimeError(
+            f"intj: triton now has {len(indices)} element types, which no longer "
+            "fit the spec key's 5-bit dtype index"
+        )
+    return bytes(table)

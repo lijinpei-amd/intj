@@ -12,13 +12,11 @@ import hashlib
 import json
 import os
 import pathlib
-import re
 import subprocess
 import sys
 import time
 
 CI = pathlib.Path(__file__).resolve().parent
-TORCH_ABI = CI.parent / "intj" / "torch_intf" / "torch_abi"
 DOCKERFILES = CI / "dockerfiles"
 REPO = os.environ.get("INTJ_IMAGE_REPO", "ghcr.io/lijinpei-amd/intj-ci")
 PINS = {
@@ -120,29 +118,8 @@ def push(cell, flavor):
     die("docker push %s failed %d times" % (name, PUSH_ATTEMPTS))
 
 
-MODES = ("interpreter", "runtime_shim", "static_compile")
-
-
 def tests(data):
-    """Every cell x pinned torch whose python has a wheel: one cpu test job each.
-
-    `modes` is what INTJ_TEST_TORCH_MODES requires: every Torch access mode,
-    less the ones `torch_skip_modes` lists for that torch and python.
-
-    The pins must cover exactly the torch versions intj has verified layouts
-    for, so a new ABI version file cannot go untested.
-    """
-    pinned = {".".join(v.split(".")[:2]) for v in data["torch"]}
-    verified = {
-        version
-        for path in TORCH_ABI.glob("*.toml")
-        for version in re.findall(r'^\["(\d+\.\d+)"\]', path.read_text(), re.M)
-    }
-    if pinned != verified:
-        die(
-            "matrix.json pins torch %s, torch_abi/ verifies %s"
-            % (sorted(pinned), sorted(verified))
-        )
+    """Every cell x pinned torch whose python has a wheel: one cpu test job each."""
     out = []
     for cell in data["cells"]:
         python = cell["id"].rsplit("-py", 1)[1]
@@ -151,11 +128,7 @@ def tests(data):
             die("no pinned torch has a wheel for %s" % cell["id"])
         image = tag(cell, "cpu")
         for v in versions:
-            skip = data["torch_skip_modes"].get(v, {}).get(python, [])
-            if set(skip) - set(MODES):
-                die("torch_skip_modes names unknown modes %s" % skip)
-            modes = ",".join(m for m in MODES if m not in skip)
-            out.append({"id": cell["id"], "image": image, "torch": v, "modes": modes})
+            out.append({"id": cell["id"], "image": image, "torch": v})
     return out
 
 

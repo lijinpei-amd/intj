@@ -71,15 +71,7 @@ from intj import specialization
 from intj.render import module as render_module
 from intj.render.build import build, compiler_identity
 from intj.render.key import DynamicSlot, Operand, RenderKey, Step
-from intj.tools.abi_detect import probe_layout
-from intj.torch_intf.torch_abi import (
-    NDTYPES,
-    TorchAccessMode,
-    dtype_code,
-    dtype_index_table,
-    itemsize_table,
-    layout_for,
-)
+from intj.scalar_types import NDTYPES, dtype_code, dtype_index_table
 
 
 def _tested_intj_env():
@@ -150,13 +142,7 @@ def test_readme_benchmark_matrix_runs():
         text=True,
     )
     assert run.returncode == 0, run.stderr
-    for label in (
-        "grid=(1,)",
-        "grid=(0,)",
-        "runtime_shim",
-        "static_compile",
-        "interpreter",
-    ):
+    for label in ("grid=(1,)", "grid=(0,)", "decode ns", "build s"):
         assert label in run.stdout
 
 
@@ -284,7 +270,6 @@ def test_repeated_key_uses_last_lookup_before_hash(device_kernel):
         device_kernel,
         no_gpu=True,
         extra_annotation={"x": Constexpr(type=tl.int32)},
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     module = module_of(launch)
     compiled = []
@@ -298,7 +283,9 @@ def test_repeated_key_uses_last_lookup_before_hash(device_kernel):
         launch(0, 0, 1, value)
     assert compiled == [7, 9]
 
-    source = pathlib.Path(str(module.__file__)).with_name("device_kernel.c").read_text()
+    source = (
+        pathlib.Path(str(module.__file__)).with_name("device_kernel.cpp").read_text()
+    )
     call = source[
         source.index("static PyObject *intj_call") : source.index(
             "static PyObject *intj_bound_entry"
@@ -319,7 +306,6 @@ def test_retry_and_reentrant_miss(device_kernel):
         device_kernel,
         no_gpu=True,
         extra_annotation={"x": Constexpr(type=tl.int32)},
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     calls = []
 
@@ -366,7 +352,6 @@ def test_template_backend_branches_compile(
         params=layout.params,
         nwords=layout.nwords,
         device_offset=layout.device_offset,
-        torch_access_mode="interpreter",
         driver_path="/intj-test-no-driver.so",
         launch_symbol=backend.launch_symbol,
         error_symbol=backend.error_symbol,
@@ -376,13 +361,13 @@ def test_template_backend_branches_compile(
     binary = tmp_path / "m.so"
     build(binary, key)  # Build both real-driver branches, but load neither driver.
     assert binary.is_file()
-    source = binary.with_suffix(".c").read_text()
+    source = binary.with_suffix(".cpp").read_text()
     assert f'intj_dlsym(gpu, "{backend.launch_symbol}")' in source
 
 
 def test_first_compile_refuses_a_device_that_is_not_current(device_kernel, monkeypatch):
     current = torch.cuda.current_device()
-    launch = make_launcher(device_kernel, torch_access_mode=TorchAccessMode.INTERPRETER)
+    launch = make_launcher(device_kernel)
     monkeypatch.setattr("intj.backend.current_device", lambda: current + 1)
     with pytest.raises(
         UnsupportedKernel,
@@ -392,9 +377,7 @@ def test_first_compile_refuses_a_device_that_is_not_current(device_kernel, monke
 
 
 def test_launchers_are_fastcall_builtins(scalar_kernel):
-    launch = make_launcher(
-        scalar_kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    launch = make_launcher(scalar_kernel, no_gpu=True)
     assert isinstance(launch, types.BuiltinFunctionType)
     flags = ctypes.pythonapi.PyCFunction_GetFlags
     flags.argtypes = [ctypes.py_object]
@@ -431,9 +414,7 @@ def test_signature_control_names_avoid_kernel_names(
     tmp_path, public_names, control_names
 ):
     kernel = _kernel_from_source(tmp_path, "control_names", ", ".join(public_names))
-    launch = make_launcher(
-        kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    launch = make_launcher(kernel, no_gpu=True)
     launch.__self__.build()  # the build sets the signature
     signature = inspect.signature(launch)
     assert tuple(signature.parameters) == (*control_names, *public_names)
@@ -539,7 +520,6 @@ def test_hot_fastcall_creates_no_python_frame(pointer_kernel):
             "x": Argument(type=tl.pointer_type(tl.float32), specialize=NEVER)
         },
         no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     launch(0, 0, 1, 4096)
     calls = []
@@ -879,10 +859,7 @@ def test_baked_constexpr_invalid_at_creation(power_kernel, annotation, verify):
         ).__self__.check()
 
 
-@pytest.mark.parametrize(
-    "mode", [TorchAccessMode.INTERPRETER, TorchAccessMode.STATIC_COMPILE]
-)
-def test_constexpr_checked_source_has_one_predicted_branch(power_kernel, mode):
+def test_constexpr_checked_source_has_one_predicted_branch(power_kernel):
     for verify in (True, False):
         module = module_of(
             make_launcher(
@@ -892,14 +869,10 @@ def test_constexpr_checked_source_has_one_predicted_branch(power_kernel, mode):
                 },
                 verify_annotation=verify,
                 no_gpu=True,
-                torch_access_mode=mode,
             )
         )
-        suffix = ".cpp" if mode is TorchAccessMode.STATIC_COMPILE else ".c"
         source = (
-            pathlib.Path(str(module.__file__))
-            .with_name(f"power_kernel{suffix}")
-            .read_text()
+            pathlib.Path(str(module.__file__)).with_name("power_kernel.cpp").read_text()
         )
         assert source.count("INTJ_UNLIKELY(!valid_0)") == int(verify)
         assert source.count("INTJ_ASSUME(valid_0)") == int(verify)
@@ -999,7 +972,6 @@ def test_unchecked_ordinary_keeps_only_structural_checks(scalar_kernel):
         scalar_kernel,
         extra_annotation={"x": Argument(type=tl.int8, specialize=Assume(Aligned(16)))},
         no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     for value in (129, 17, None, True):
         assert launch(0, 0, 1, value) is None
@@ -1008,15 +980,7 @@ def test_unchecked_ordinary_keeps_only_structural_checks(scalar_kernel):
             launch(0, 0, 1, value)
 
 
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.INTERPRETER,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.STATIC_COMPILE,
-    ],
-)
-def test_checked_ordinary_pointer_null_and_dtype(pointer_kernel, mode):
+def test_checked_ordinary_pointer_null_and_dtype(pointer_kernel):
     launch = make_launcher(
         pointer_kernel,
         extra_annotation={
@@ -1024,7 +988,6 @@ def test_checked_ordinary_pointer_null_and_dtype(pointer_kernel, mode):
         },
         verify_annotation=True,
         no_gpu=True,
-        torch_access_mode=mode,
     )
     for value in (None, 0, torch.empty(4)):
         assert launch(0, 0, 1, value) is None
@@ -1047,7 +1010,6 @@ def test_checked_ordinary_pointer_allowlist_rejects_missing_torch_dtype(pointer_
         },
         verify_annotation=True,
         no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     assert launch(0, 0, 1, 7) is None
     with pytest.raises(TypeError, match="x.*allowlist"):
@@ -1083,7 +1045,6 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
             pointer_kernel,
             extra_annotation={"x": Argument(specialize=specialization)},
             no_gpu=True,
-            torch_access_mode=TorchAccessMode.INTERPRETER,
         )
         assert launch.__self__.spec_key(0, small) == launch.__self__.spec_key(0, large)
         with monkeypatch.context() as ranged_backend:
@@ -1092,7 +1053,6 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
                 pointer_kernel,
                 extra_annotation={"x": Argument(specialize=specialization)},
                 no_gpu=True,
-                torch_access_mode=TorchAccessMode.INTERPRETER,
             )
             small_key = ranged_launch.__self__.spec_key(0, small)
             large_key = ranged_launch.__self__.spec_key(0, large)
@@ -1103,10 +1063,7 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
             assert small_key == large_key == launch.__self__.spec_key(0, small)
 
 
-@pytest.mark.parametrize("mode", list(TorchAccessMode))
-def test_ptr_range_annotation_keys_ptr_range_as_triton(
-    pointer_kernel, monkeypatch, mode
-):
+def test_ptr_range_annotation_keys_ptr_range_as_triton(pointer_kernel, monkeypatch):
     """`Argument(ptr_range=True)`: a tensor's `ptr_range()` decides its range bit."""
     monkeypatch.setattr(backends.HOST, "pointer_range", True)
     # CPU storage is virtual: neither tensor's bytes are touched
@@ -1124,7 +1081,6 @@ def test_ptr_range_annotation_keys_ptr_range_as_triton(
             pointer_kernel,
             extra_annotation={"x": Argument(ptr_range=on)},
             no_gpu=True,
-            torch_access_mode=mode,
         )
         for on in (False, True)
     )
@@ -1210,12 +1166,11 @@ def test_baked_argument_preserves_float_bits(scalar_kernel, value, bits):
             "x": Argument(type=tl.float64, value=value, specialize=NEVER)
         },
         no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     assert launch(0, 0, 1) is None
     assert launch.__self__.spec_key(0) == (bytes(8), 1)
     path = pathlib.Path(str(module_of(launch).__file__))
-    assert f"UINT64_C(0x{bits})" in path.with_name("scalar_kernel.c").read_text()
+    assert f"UINT64_C(0x{bits})" in path.with_name("scalar_kernel.cpp").read_text()
 
 
 def test_annotation_module_identity(scalar_kernel):
@@ -1251,7 +1206,6 @@ def test_ndebug_reaches_the_whole_module_and_its_identity(scalar_kernel):
         make_launcher,
         scalar_kernel,
         no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,  # C, so a .c source
     )
     release, debug = host(), host(ndebug=False)
     paths = {
@@ -1260,7 +1214,7 @@ def test_ndebug_reaches_the_whole_module_and_its_identity(scalar_kernel):
     }
     assert paths[True].parent.parent.name != paths[False].parent.parent.name
     for ndebug, path in paths.items():
-        head = path.with_name("scalar_kernel.c").read_text().split("#include", 1)[0]
+        head = path.with_name("scalar_kernel.cpp").read_text().split("#include", 1)[0]
         assert ("#define NDEBUG" in head) == ndebug
         assert ("#undef NDEBUG" in head) == (not ndebug)
         assert (b"__assert_fail" in path.read_bytes()) == (not ndebug)
@@ -1281,10 +1235,7 @@ def test_ndebug_false_launches_on_the_gpu():
     torch.testing.assert_close(o, x * 3.0)
 
 
-@pytest.mark.parametrize(
-    "mode", [TorchAccessMode.INTERPRETER, TorchAccessMode.STATIC_COMPILE]
-)
-def test_checked_source_has_one_predicted_branch_per_argument(scalar_kernel, mode):
+def test_checked_source_has_one_predicted_branch_per_argument(scalar_kernel):
     sources = []
     for verify in (True, False):
         launch = make_launcher(
@@ -1294,11 +1245,9 @@ def test_checked_source_has_one_predicted_branch_per_argument(scalar_kernel, mod
             },
             verify_annotation=verify,
             no_gpu=True,
-            torch_access_mode=mode,
         )
         path = pathlib.Path(str(module_of(launch).__file__))
-        suffix = ".cpp" if mode is TorchAccessMode.STATIC_COMPILE else ".c"
-        sources.append(path.with_name(f"scalar_kernel{suffix}").read_text())
+        sources.append(path.with_name("scalar_kernel.cpp").read_text())
     checked, unchecked = sources
     assert checked.count("INTJ_UNLIKELY(!valid_0)") == 1
     assert checked.count("INTJ_ASSUME(valid_0)") == 1
@@ -1320,9 +1269,7 @@ def test_no_gpu_skips_target_driver_compile_and_launch(monkeypatch):
     monkeypatch.setattr("intj.backend.current_device", forbidden)
     monkeypatch.setattr("intj.compile_options.canonical_options", forbidden)
     monkeypatch.setattr(launcher._imports, "make_backend", forbidden)
-    host = make_launcher(
-        scale, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    host = make_launcher(scale, no_gpu=True)
     x = torch.ones(8)
     out = torch.zeros(8)
     assert host(0, 0, (1,), x, out, 8, 2.0, 8) is None
@@ -1351,9 +1298,7 @@ def test_no_gpu_does_not_read_gpu_compilation_knobs(scalar_kernel, monkeypatch):
         type(knobs.compilation), "instrumentation_mode", property(forbidden)
     )
     monkeypatch.setattr("intj.compile_options.canonical_options", forbidden)
-    host = make_launcher(
-        scalar_kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    host = make_launcher(scalar_kernel, no_gpu=True)
     host(0, 0, (1,), 7)
 
 
@@ -1448,7 +1393,6 @@ def test_none_kernel_is_rejected_not_a_decorator_factory():
         ({"ndebug": 0}, "ndebug must be a bool"),
         ({"options": [("num_warps", 4)]}, "options must be None or a mapping"),
         ({"extra_annotation": {0: int}}, "extra_annotation must be None or a mapping"),
-        ({"torch_access_mode": "interpreter"}, "torch_access_mode must be None or"),
         ({"dynamic_options": ("num_warps", 4)}, "names must be str"),
         ({"dynamic_options": 4}, "dynamic_options must be a sequence"),
     ],
@@ -1574,9 +1518,7 @@ def test_grid_spellings(scale_launcher):
 
 @pytest.mark.parametrize("sequence", [tuple, list])
 def test_nonzero_grid_product_overflow_does_not_skip_decoding(scalar_kernel, sequence):
-    host = make_launcher(
-        scalar_kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    host = make_launcher(scalar_kernel, no_gpu=True)
     # The product is 2**64; every dimension is valid and nonzero.
     with pytest.raises(TypeError, match="argument 'x'"):
         host(0, 0, sequence((1 << 22, 1 << 21, 1 << 21)), object())
@@ -1584,9 +1526,7 @@ def test_nonzero_grid_product_overflow_does_not_skip_decoding(scalar_kernel, seq
 
 @pytest.mark.parametrize("sequence", [tuple, list])
 def test_grid_sequence_validation_and_zero_dimensions(scalar_kernel, sequence):
-    host = make_launcher(
-        scalar_kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    host = make_launcher(scalar_kernel, no_gpu=True)
     for size in (1, 2, 3):
         assert host(0, 0, sequence([2**32 - 1] * size), 7) is None
         for dim in range(size):
@@ -1740,9 +1680,7 @@ def test_annotated_effective_compile_options_and_identity(
     monkeypatch.setattr(scalar_kernel, "debug", False)
     monkeypatch.setattr(knobs.runtime, "debug", False)
     monkeypatch.setattr(knobs.compilation, "instrumentation_mode", "")
-    baseline = module_of(
-        make_launcher(scalar_kernel, torch_access_mode=TorchAccessMode.INTERPRETER)
-    )
+    baseline = module_of(make_launcher(scalar_kernel))
     baseline_key = next(
         key for key, module in render_module._LOADED.items() if module is baseline
     )
@@ -1799,7 +1737,6 @@ def test_annotated_effective_compile_options_and_identity(
             make_launcher(
                 scalar_kernel,
                 options=options,
-                torch_access_mode=TorchAccessMode.INTERPRETER,
             )
         )
 
@@ -1827,9 +1764,7 @@ def test_newer_triton_fpsan_knob_is_baked_into_compile_options(
     )
     monkeypatch.setattr(render_module, "_build_module", capture)
     with pytest.raises(Captured):
-        module_of(
-            make_launcher(scalar_kernel, torch_access_mode=TorchAccessMode.INTERPRETER)
-        )
+        module_of(make_launcher(scalar_kernel))
     assert seen["fpsan_homomorphic_casts"] is True
 
 
@@ -1956,11 +1891,9 @@ def test_modules_stay_out_of_the_import_system():
 
 
 def test_source_and_binary_are_cached_on_disk():
-    launcher = make_launcher(
-        scale, options={"num_stages": 4}, torch_access_mode=TorchAccessMode.RUNTIME_SHIM
-    )
+    launcher = make_launcher(scale, options={"num_stages": 4})
     so_path = pathlib.Path(str(module_of(launcher).__file__))
-    source = so_path.with_name("scale.c")
+    source = so_path.with_name("scale.cpp")
     assert so_path.exists() and source.exists()
     assert "PyInit_scale" in source.read_text()
     assert so_path.parent.parent.parent.name == "intj"
@@ -2990,7 +2923,6 @@ def test_annotated_scalar_matches_triton(annotation, values, signature, output_d
     launcher = make_launcher(
         annotated_store,
         extra_annotation={"x": annotation},
-        torch_access_mode=TorchAccessMode.INTERPRETER,
         verify_annotation=True,
     )
     for value in values:
@@ -3019,7 +2951,6 @@ def test_annotated_null_pointer_matches_triton(null):
         extra_annotation={
             "x": Argument(type=tl.pointer_type(tl.float32), specialize=NEVER),
         },
-        torch_access_mode=TorchAccessMode.INTERPRETER,
         verify_annotation=True,
     )
     launch(launcher, (1,), actual, null)
@@ -3040,7 +2971,6 @@ def test_annotated_tensor_matches_triton(specialize):
             "o": Argument(type=tl.pointer_type(tl.float64), specialize=specialize),
             "s": Argument(type=tl.float64),
         },
-        torch_access_mode=TorchAccessMode.INTERPRETER,
         verify_annotation=True,
     )
     check_matches_triton(scale, launcher, (1,), (x, out, 128, 2.0, 128), 1)
@@ -3073,7 +3003,6 @@ def test_annotated_baked_arguments_compile_without_jit_state(monkeypatch):
             "BLOCK": Constexpr(type=tl.int16, value=128),
             "bias": Argument(type=tl.int32, specialize=NEVER),
         },
-        torch_access_mode=TorchAccessMode.INTERPRETER,
         verify_annotation=True,
     )
     launch(launcher, (1,), actual, 7)
@@ -3123,7 +3052,6 @@ def test_annotated_spec_key_is_never_coarser_than_triton(
     launch = make_launcher(
         scalar_kernel,
         extra_annotation=extra,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
         verify_annotation=True,
     )
     module = module_of(launch)
@@ -3164,7 +3092,6 @@ def test_annotated_pointer_spec_key_is_never_coarser_than_triton(
     launch = make_launcher(
         pointer_kernel,
         extra_annotation=extra,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     module = module_of(launch)
     seen = {}
@@ -3238,7 +3165,6 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
         extra_annotation={"x": annotation},
         no_gpu=no_gpu,
         verify_annotation=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
     )
     module = _launcher_module(native)
     # Use the placed, resolved annotations.
@@ -3515,9 +3441,8 @@ def _make_render_key(**overrides):
         launch_symbol="launch",
         error_symbol="error",
         error_style="return",
-        torch_access_mode="runtime_shim",
-        torch_version=None,
-        cxx_abi=None,
+        torch_version="2.14.0+rocm7.2",
+        cxx_abi=1,
         python_version=cpython_abi.python_version(),
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         cpython_static_compile_header=cpython_abi.header_for() or "",
@@ -3547,7 +3472,7 @@ def test_package_version_has_one_source():
     assert intj.__version__ == "0.1.0"
 
 
-def test_render_key_tracks_compiler_language(scalar_kernel, monkeypatch):
+def test_render_key_tracks_the_cxx_compiler(scalar_kernel, monkeypatch):
     keys = []
 
     class Captured(Exception):
@@ -3560,17 +3485,11 @@ def test_render_key_tracks_compiler_language(scalar_kernel, monkeypatch):
     monkeypatch.setattr(render_module, "_LOADED", {})
     monkeypatch.setattr(render_module, "load", capture)
     with pytest.raises(Captured):
-        module_of(
-            make_launcher(
-                scalar_kernel,
-                no_gpu=True,
-                torch_access_mode=TorchAccessMode.INTERPRETER,
-            )
-        )
+        module_of(make_launcher(scalar_kernel, no_gpu=True))
     assert len(keys) == 1
-    assert keys[0].compiler == compiler_identity("c")
+    assert keys[0].compiler == compiler_identity("c++")
     assert keys[0].intj_sources == render_module.intj_sources()
-    assert "-fvisibility=hidden" not in keys[0].build_flags
+    assert "-fvisibility=hidden" in keys[0].build_flags
 
 
 _GRID_CPP = (
@@ -3673,9 +3592,7 @@ def keyed_store(x, K: tl.constexpr):
 
 def test_block_dim_zero_is_refused():
     """block_dim 0 marks an empty slot in intj's map; storing one would hide it."""
-    launch = make_launcher(
-        keyed_store, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    launch = make_launcher(keyed_store, no_gpu=True)
     override_compile(launch, lambda key, nparams, *_: (0, 0, 0, nparams))
     with pytest.raises(ValueError, match="block_dim 0"):
         launch(0, 0, 1, 0, 1)
@@ -3683,9 +3600,7 @@ def test_block_dim_zero_is_refused():
 
 def test_records_survive_rehash():
     """Records live in the slots, so every growth moves them."""
-    launch = make_launcher(
-        keyed_store, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    launch = make_launcher(keyed_store, no_gpu=True)
     compiled = []
 
     def compile_key(key, nparams, device, x, k):
@@ -3704,7 +3619,6 @@ def test_one_word_map_survives_rehash():
     launch = make_launcher(
         keyed_store,
         no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
         extra_annotation={"K": Constexpr(type=tl.int8)},
     )
     so = pathlib.Path(str(module_of(launch).__file__))
@@ -3737,7 +3651,7 @@ def test_importing_intj_imports_neither_triton_nor_torch():
     """Every module reaches them through `intj._imports`, on first use."""
     code = (
         "import sys, intj, intj.grid, "
-        "intj.tools.check, intj.tools.abi_detect, intj.tools.cpp_detect; "
+        "intj.tools.check, intj.tools.cpp_detect; "
         "print(sorted({'triton', 'torch'} & set(sys.modules)))"
     )
     run = subprocess.run(
@@ -4180,32 +4094,15 @@ def uses_global(x, o, n, BLOCK: tl.constexpr):
     tl.store(o + off, tl.load(x + off, mask=mask) * GLOBAL_SCALE, mask=mask)
 
 
-# ---------------------------------------------------------------- torch access
-
-ACCESS_MODES = [
-    TorchAccessMode.RUNTIME_SHIM,
-    TorchAccessMode.INTERPRETER,
-    TorchAccessMode.STATIC_COMPILE,
-]
-
-
-@pytest.fixture(scope="module", params=ACCESS_MODES, ids=lambda m: m.name.lower())
-def mode(request):
-    return request.param
-
-
-@pytest.fixture(scope="module")
-def scale_by_mode(mode):
-    return mode, make_launcher(scale, torch_access_mode=mode)
+# ---------------------------------------------------------------- tensor reads
 
 
 def _read_corpus():
-    """Tensors whose pointer/dtype/storage-size the three modes must agree on.
+    """Tensors whose pointer, dtype and storage size a launch reads.
 
     The empty views matter most: `Tensor::data_ptr()` returns null for any
     zero-element tensor even when its storage is live and its storage_offset is
-    not, so RUNTIME_SHIM must special-case its `data + offset * itemsize`
-    arithmetic or it keys differently from the other two modes.
+    not, and the reader must match it or it keys unlike Triton.
     """
     base = torch.randn(4096, device="cuda")
     half = torch.randn(4096, device="cuda", dtype=torch.float16)
@@ -4223,10 +4120,9 @@ def _read_corpus():
     ]
 
 
-def test_every_mode_matches_triton_specialization(scale_by_mode):
-    """The load-bearing invariant, checked per mode rather than once."""
-    _, launcher = scale_by_mode
-    module = module_of(launcher)
+def test_tensor_reads_match_triton_specialization(scale_launcher):
+    """The load-bearing invariant, over every kind of tensor read."""
+    launcher = scale_launcher
     o = torch.empty(4096, device="cuda")
     seen = {}
     for x in _read_corpus():
@@ -4238,103 +4134,16 @@ def test_every_mode_matches_triton_specialization(scale_by_mode):
         )
 
 
-def test_modes_agree_on_every_read():
-    """The independent-oracle test: INTERPRETER assumes nothing about TensorImpl.
-
-    If torch moves a field, RUNTIME_SHIM keeps reading the old offset and this
-    is what notices.
-    """
-    launchers = {m: make_launcher(scale, torch_access_mode=m) for m in ACCESS_MODES}
-    modules = {m: (module_of(k), k) for m, k in launchers.items()}
-    o = torch.empty(4096, device="cuda")
-    for x in _read_corpus():
-        keys = {
-            m: k.__self__.spec_key(0, x, o, 1024, 2.0, 128)
-            for m, (mod, k) in modules.items()
-        }
-        distinct = set(keys.values())
-        assert len(distinct) == 1, (
-            f"modes disagree on {x.dtype} numel={x.numel()}: {keys}"
-        )
-
-
 @pytest.mark.parametrize(
-    "dtype_name", ["float32", "float16", "bfloat16", "int32", "uint8"]
+    "dtype_name, code",
+    [("uint8", 0), ("int32", 3), ("float16", 5), ("float32", 6), ("bfloat16", 15)],
 )
-def test_dtype_code_matches_torch(dtype_name):
-    """The THPDtype offset read, and the itemsize table built from it."""
+def test_dtype_code_matches_torch(dtype_name, code):
+    """The THPDtype read: `at::ScalarType`, then the dtype's own name."""
     dtype = getattr(torch, dtype_name)
-    code = dtype_code(dtype)
-    table = itemsize_table()
-    assert 0 <= code < NDTYPES
-    assert table is not None, "no dtype row for the torch the suite is running against"
-    assert table[code] == torch.empty(0, dtype=dtype).element_size()
-
-
-def test_recorded_dtypes_match_this_torch():
-    """The `dtypes:` row is data, and data goes stale.  Check it against reality.
-
-    A drifted row is not cosmetic: the offsets in the same stanza were measured
-    against that set of dtypes, and `itemsize_table` refuses the whole stanza
-    when they no longer agree -- so this failing is what a silent fall back to
-    another mode on a torch intj thinks it supports looks like before it happens.
-    """
-    from intj.torch_intf.torch_abi import (
-        _DTYPES,
-        abi_table_name,
-        live_dtypes,
-        torch_version,
-    )
-
-    recorded = _DTYPES.get(abi_table_name(torch_version()))
-    assert recorded is not None, "no stanza for the torch the suite is running against"
-    assert recorded == live_dtypes(), (
-        "intj/torch_intf/torch_abi/ is stale; regenerate with `python -m intj.tools.abi_detect`"
-    )
-
-
-def test_abi_file_parses_and_refuses_broken_entries():
-    """ABI entries are pasted by hand, so their parser is a trust boundary."""
-    from intj.torch_intf.torch_abi import OFFSETS, _parse_abi
-
-    offsets = "".join(f"{f} = {i}\n" for i, f in enumerate(OFFSETS))
-    good = '["2.9"]\n' + offsets + 'dtypes = [["uint8", 1], ["int8", 1]]\n'
-    assert _parse_abi(good, "2.9.toml") == {
-        "2.9": (
-            {f: i for i, f in enumerate(OFFSETS)},
-            {0: ("uint8", 1), 1: ("int8", 1)},
-        )
-    }
-
-    for broken in (
-        good.replace('["2.9"]', "[2.9"),  # not TOML
-        good.replace('"2.9"', '"two.nine"'),  # not a version
-        good.replace("cdata = 0\n", ""),  # a missing offset
-        good + "extra = 1\n",  # an unknown field
-        good.replace("cdata = 0", "cdata = 65536"),  # wraps in the C side's uint16_t
-        good.replace("cdata = 0", 'cdata = "0"'),
-        good.replace('["int8", 1]', '["int8", "1"]'),
-        good.replace('["int8", 1]', '["int8", 1, 2]'),
-    ):
-        with pytest.raises(ValueError, match=r"2\.9\.toml"):
-            _parse_abi(broken, "2.9.toml")
-
-
-def test_drifted_dtypes_refuse_the_whole_stanza(monkeypatch):
-    """A torch whose dtypes moved is an unverified torch, offsets and all."""
-    from intj.torch_intf import torch_abi as abi
-
-    drifted = dict(abi.live_dtypes())
-    drifted.pop(max(drifted))  # torch dropped a dtype since the stanza was taken
-    monkeypatch.setattr(abi, "live_dtypes", lambda: drifted)
-    abi.itemsize_table.cache_clear()
-    abi.layout_for.cache_clear()
-    try:
-        assert abi.itemsize_table() is None
-        assert abi.layout_for() is None
-    finally:  # the caches outlive the monkeypatch; every later test reads them
-        abi.itemsize_table.cache_clear()
-        abi.layout_for.cache_clear()
+    assert dtype_code(dtype) == code
+    name = ctypes.string_at(id(dtype) + object.__basicsize__ + 1)
+    assert name == dtype_name.encode()
 
 
 def test_live_dtypes_have_no_holes():
@@ -4346,7 +4155,7 @@ def test_live_dtypes_have_no_holes():
     then reject a perfectly ordinary tensor of that dtype as a layout mismatch.
     Density is the check that `dir(torch)` is still an exhaustive enumeration.
     """
-    from intj.torch_intf.torch_abi import live_dtypes
+    from intj.scalar_types import live_dtypes
 
     codes = sorted(live_dtypes())
     assert codes, "no dtype was found at all"
@@ -4379,12 +4188,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams):
     launch = make_launcher(kernel.k, extra_annotation=annotation)
     module = module_of(launch)
     key = next(key for key, loaded in render_module._LOADED.items() if loaded is module)
-    suffix = (
-        ".cpp"
-        if key.torch_access_mode == TorchAccessMode.STATIC_COMPILE.value
-        else ".c"
-    )
-    source = pathlib.Path(str(module.__file__)).with_name(f"k{suffix}").read_text()
+    source = pathlib.Path(str(module.__file__)).with_name("k.cpp").read_text()
     pack = source[
         source.index("static INTJ_ALWAYS_INLINE int intj_pack") : source.index(
             "/* Parse one grid"
@@ -4429,22 +4233,14 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams):
         ]
 
 
-@pytest.mark.parametrize(
-    "mode", [TorchAccessMode.RUNTIME_SHIM, TorchAccessMode.STATIC_COMPILE]
-)
-def test_unannotated_key_decode_stays_direct(mode):
-    suffix = ".cpp" if mode is TorchAccessMode.STATIC_COMPILE else ".c"
+def test_unannotated_key_decode_stays_direct():
     launchers = [
-        make_launcher(
-            scale, torch_access_mode=mode, no_gpu=True, verify_annotation=verify
-        )
+        make_launcher(scale, no_gpu=True, verify_annotation=verify)
         for verify in (False, True)
     ]
     modules = [module_of(k) for k in launchers]
     for module in modules:
-        source = (
-            pathlib.Path(str(module.__file__)).with_name(f"scale{suffix}").read_text()
-        )
+        source = pathlib.Path(str(module.__file__)).with_name("scale.cpp").read_text()
         pack = source[
             source.index("static INTJ_ALWAYS_INLINE int intj_pack") : source.index(
                 "/* Parse one grid"
@@ -4461,25 +4257,19 @@ def test_unannotated_key_decode_stays_direct(mode):
     )
 
 
-def test_unsupported_dtype_is_refused_in_every_mode():
-    """The path that skipped the dtype check: numel == 0 returns before it.
+def test_unsupported_dtype_is_refused():
+    """The dtype gate holds for an empty tensor too, which skips the pointer math.
 
-    RUNTIME_SHIM bails at numel == 0 ahead of its own bound test, and the
-    INTERPRETER reader has no bound test at all. Harmless while the dtype had 32
-    bits of the key to itself; under a byte code every unmapped dtype would
-    alias every other one.  So the check lives in the decode, which all three
-    readers pass through.
+    Under a byte code every unmapped dtype would alias every other one.
     """
     o = torch.empty(4096, device="cuda")
-    for mode in ACCESS_MODES:
-        launch = make_launcher(scale, torch_access_mode=mode)
-        module = module_of(launch)
-        for x in (
-            torch.zeros(4, device="cuda", dtype=torch.complex64),
-            torch.zeros(0, device="cuda", dtype=torch.complex64),
-        ):
-            with pytest.raises(RuntimeError, match="triton does not take"):
-                launch.__self__.spec_key(0, x, o, 1024, 2.0, 128)
+    launch = make_launcher(scale)
+    for x in (
+        torch.zeros(4, device="cuda", dtype=torch.complex64),
+        torch.zeros(0, device="cuda", dtype=torch.complex64),
+    ):
+        with pytest.raises(RuntimeError, match="triton does not take"):
+            launch.__self__.spec_key(0, x, o, 1024, 2.0, 128)
 
 
 def test_device_above_255_is_refused(axpy_launcher):
@@ -4535,133 +4325,67 @@ def test_dtype_index_table_is_deterministic():
     assert dtype_index_table() == first
 
 
-def test_layout_probe_reproduces_torch():
-    """Every offset RUNTIME_SHIM reads, checked against torch's own accessors."""
-    layout = layout_for()
-    assert layout is not None, "probe failed on a torch intj is expected to support"
-    assert len(layout.itemsize) == NDTYPES
-    for x in _read_corpus() + [torch.arange(9, dtype=torch.float64)[2:]]:
-        impl = ctypes.c_size_t.from_address(
-            id(x) + cpython_abi.pyobject_size() + layout.cdata
-        ).value
-        assert impl == x._cdata
-        assert ctypes.c_int64.from_address(impl + layout.numel).value == x.numel()
-        assert (
-            ctypes.c_int64.from_address(impl + layout.storage_offset).value
-            == x.storage_offset()
-        )
-        assert ctypes.c_uint8.from_address(impl + layout.data_type).value == dtype_code(
-            x.dtype
-        )
-
-
-def test_launch_correctness_per_mode(scale_by_mode):
-    _, launcher = scale_by_mode
+def test_launch_correctness_on_views(scale_launcher):
+    launcher = scale_launcher
     x = torch.randn(1024, device="cuda")
     o = torch.empty(1024, device="cuda")
     check_matches_triton(scale, launcher, (8,), (x, o, 1024, 2.0, 128), 1)
     check_matches_triton(scale, launcher, (8,), (x[1:], o, 1023, 2.0, 128), 1)
 
 
-def test_default_resolves_and_explicit_modes_validate(monkeypatch):
+def test_build_refuses_where_cpp_extension_cannot_import(tmp_path, monkeypatch):
+    """`check()` passes without cpp_extension; a build that needs it refuses.
 
-    resolve = render_module._resolve_torch_access_mode
-    monkeypatch.setattr(render_module, "cxx_lib_dirs", lambda: ("/lib",))
-    monkeypatch.setattr(render_module, "layout_for", lambda: object())
-    for m in ACCESS_MODES:
-        assert resolve(m) is m
-    assert resolve(None) is TorchAccessMode.STATIC_COMPILE
-    # `confirmed` asks cpp_extension itself, which here cannot import
-    monkeypatch.setattr(render_module, "cxx_toolchain", lambda: None)
-    with pytest.raises(UnsupportedKernel, match="STATIC_COMPILE needs"):
-        resolve(TorchAccessMode.STATIC_COMPILE, confirmed=True)
-    assert resolve(None, confirmed=True) is TorchAccessMode.RUNTIME_SHIM
-    monkeypatch.setattr(render_module, "cxx_lib_dirs", lambda: None)
-    with pytest.raises(UnsupportedKernel, match="STATIC_COMPILE needs"):
-        resolve(TorchAccessMode.STATIC_COMPILE)
-    assert resolve(None) is TorchAccessMode.RUNTIME_SHIM
-    monkeypatch.setattr(render_module, "layout_for", lambda: None)
-    assert resolve(None) is TorchAccessMode.INTERPRETER
-
-
-@pytest.mark.parametrize(
-    "mode", [None, TorchAccessMode.STATIC_COMPILE], ids=["auto", "static"]
-)
-def test_static_compile_cpp_extension_cannot_build_chooses_again(
-    tmp_path, monkeypatch, mode
-):
-    """Where cpp_extension cannot import, a build chooses as `check()` used to.
-
-    `check()` picks STATIC_COMPILE without importing it (`cxx_lib_dirs`), so a
-    cpp_extension that is installed but fails to import (setuptools under
-    `SETUPTOOLS_USE_DISTUTILS=stdlib` on 3.12) says no only when a build asks:
-    the automatic choice moves on, an explicit request is refused.
+    `check()` asks `cxx_lib_dirs`, which does not import it, so a cpp_extension
+    that is installed but fails to import (setuptools under
+    `SETUPTOOLS_USE_DISTUTILS=stdlib` on 3.12) says no only when a build asks.
     """
     from intj.render import build
 
     try:
-        build.compiler_path("c++")  # the c++ key reads its identity
+        build.compiler_path("c++")  # the key reads its identity
     except Exception:
         pytest.skip("no C++ compiler")
     missing = (str(tmp_path / "lib"),)  # no `.so` on disk has this rpath
-    for module in (render_module, build):
-        monkeypatch.setattr(module, "cxx_lib_dirs", lambda: missing)
-        monkeypatch.setattr(module, "cxx_toolchain", lambda: None)
+    monkeypatch.setattr(build, "cxx_lib_dirs", lambda: missing)
+    monkeypatch.setattr(build, "cxx_toolchain", lambda: None)
     monkeypatch.setattr(render_module, "_LOADED", {})
     kernel = _kernel_from_source(tmp_path, "unconfirmed_kernel", "x, n")
-    launch = make_launcher(kernel, no_gpu=True, torch_access_mode=mode)
+    launch = make_launcher(kernel, no_gpu=True)
     launch.__self__.check()
-    if mode is not None:
-        with pytest.raises(UnsupportedKernel, match="STATIC_COMPILE needs") as refused:
-            launch(0, 0, (1,), 0, 1)
-        assert isinstance(refused.value.__cause__, build.CppExtensionUnavailable)
-        assert not render_module._LOADED
-        return
-    launch(0, 0, (1,), 0, 1)
-    (key,) = render_module._LOADED
-    assert render_module._LOADED[key] is module_of(launch)
-    expected = (
-        TorchAccessMode.RUNTIME_SHIM
-        if render_module.layout_for() is not None
-        else TorchAccessMode.INTERPRETER
-    )
-    assert key.torch_access_mode == expected.value
+    with pytest.raises(UnsupportedKernel, match="cpp_extension"):
+        launch(0, 0, (1,), 0, 1)
+    assert not render_module._LOADED
 
 
-def test_static_compile_on_disk_loads_without_asking_cpp_extension(
-    tmp_path, monkeypatch
-):
-    """A c++ module already built loads even where cpp_extension now fails."""
+def test_module_on_disk_loads_without_asking_cpp_extension(tmp_path, monkeypatch):
+    """A module already built loads even where cpp_extension now fails."""
     from intj.render import build
 
-    if render_module.cxx_lib_dirs() is None:  # also caches the answer
+    if build.cxx_lib_dirs() is None:  # also caches the answer
         pytest.skip("no C++ compiler or torch headers")
     kernel = _kernel_from_source(tmp_path, "on_disk_kernel", "x, n")
-    built = make_launcher(
-        kernel, no_gpu=True, torch_access_mode=TorchAccessMode.STATIC_COMPILE
-    )
+    built = make_launcher(kernel, no_gpu=True)
     built(0, 0, (1,), 0, 1)
 
     def unavailable():
         raise AssertionError("asked cpp_extension for a module already on disk")
 
-    for module in (render_module, build):
-        monkeypatch.setattr(module, "cxx_toolchain", unavailable)
+    monkeypatch.setattr(build, "cxx_toolchain", unavailable)
     monkeypatch.setattr(render_module, "_LOADED", {})
-    for mode in (None, TorchAccessMode.STATIC_COMPILE):
-        launch = make_launcher(kernel, no_gpu=True, torch_access_mode=mode)
-        launch(0, 0, (1,), 0, 1)
-        assert module_of(launch).__file__ == module_of(built).__file__
+    launch = make_launcher(kernel, no_gpu=True)
+    launch(0, 0, (1,), 0, 1)
+    assert module_of(launch).__file__ == module_of(built).__file__
 
 
 def test_warm_first_call_skips_unneeded_imports(tmp_path):
     """A first call whose `.so` is on disk imports neither of two costly modules.
 
-    `torch.utils.cpp_extension` (~55 ms) only a build reads: the mode and the
+    `torch.utils.cpp_extension` (~55 ms) only a build reads: `check()` and the
     digest are decided without it.  `triton.runtime.interpreter` (~4 ms) only
     `@triton.jit` under `TRITON_INTERPRET=1` needs.  The module is built here,
     so the one fresh process (`import torch` alone can take seconds) only loads
-    it, for an automatic and an explicit request.
+    it.
     """
     import importlib.util
 
@@ -4670,9 +4394,7 @@ def test_warm_first_call_skips_unneeded_imports(tmp_path):
     if cxx_toolchain() is None or importlib.util.find_spec("setuptools") is None:
         pytest.skip("no C++ compiler, torch headers or setuptools")
     kernel = _kernel_from_source(tmp_path, "warm_kernel", "x, n")
-    built = make_launcher(
-        kernel, no_gpu=True, torch_access_mode=TorchAccessMode.STATIC_COMPILE
-    )
+    built = make_launcher(kernel, no_gpu=True)
     built(0, 0, (1,), 0, 1)
     path = module_of(built).__file__
     assert path is not None
@@ -4680,16 +4402,15 @@ def test_warm_first_call_skips_unneeded_imports(tmp_path):
     script = """
 import importlib.util
 import sys
-from intj import TorchAccessMode, make_launcher
+from intj import make_launcher
 from intj.launcher import module_of
 
 spec = importlib.util.spec_from_file_location("warm_kernel", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-for mode in (None, TorchAccessMode.STATIC_COMPILE):
-    launch = make_launcher(module.warm_kernel, no_gpu=True, torch_access_mode=mode)
-    launch(0, 0, (1,), 0, 1)
-    print(module_of(launch).__file__)
+launch = make_launcher(module.warm_kernel, no_gpu=True)
+launch(0, 0, (1,), 0, 1)
+print(module_of(launch).__file__)
 print("torch.utils.cpp_extension" in sys.modules)
 print("triton.runtime.interpreter" in sys.modules)
 """
@@ -4701,117 +4422,30 @@ print("triton.runtime.interpreter" in sys.modules)
         text=True,
     )
     assert run.returncode == 0, run.stderr
-    assert run.stdout.split() == [path, path, "False", "False"]
+    assert run.stdout.split() == [path, "False", "False"]
 
 
-def test_public_torch_access_modes():
-    assert intj.TorchAccessMode is TorchAccessMode
-    assert list(TorchAccessMode) == [
-        TorchAccessMode.INTERPRETER,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.STATIC_COMPILE,
-    ]
-
-
-def test_hardcoded_layout_matches_this_torch():
-    """The table is data, and data goes stale.  Check the entry against reality.
-
-    `probe_layout` finds each offset by matching field values against torch's own
-    accessors, so it is an independent oracle for the hardcoded row -- and the
-    thing that generates entries in the first place (`python -m intj.tools.abi_detect`).
-    """
-    table, probed = layout_for(), probe_layout(cpython_abi.pyobject_size())
-    assert table is not None, "no entry for the torch the suite is running against"
-    assert probed is not None, "probe could not pin this torch's layout"
-    assert table == probed
-
-
-def test_hardcoded_layout_matches_torch_headers():
-    """The same entry, checked by the other detector: the compiler places each field.
-
-    Element sizes are compared by code only; the spellings are python's, and the
-    headers know none of them.  Codes the headers declare past the recorded ones
-    must be sizeless placeholders, or the table is missing a dtype.
-    """
+def test_intj_thpvariable_matches_torch_headers():
+    """`runtime/intj_thpvariable.h` declares THPVariable's head as torch does."""
     from intj.render.build import cxx_toolchain
-    from intj.tools.cpp_detect import detect
-    from intj.torch_intf.torch_abi import OFFSETS
+    from intj.tools.cpp_detect import check
 
     if cxx_toolchain() is None:
         pytest.skip("no C++ compiler and torch headers")
-    table = layout_for()
-    assert table is not None, "no entry for the torch the suite is running against"
-    offsets, sizes = detect()
-    assert offsets == {f: getattr(table, f) for f in OFFSETS}
-    assert {c: s for c, s in sizes.items() if s} == {
-        c: table.itemsize[c] for c in range(NDTYPES) if table.itemsize[c]
-    }
+    check()
 
 
-def test_runtime_shim_is_refused_rather_than_guessed(monkeypatch):
-    """An unverified torch must raise, never fall back to a guessed offset."""
+def test_module_is_keyed_on_the_torch_version(monkeypatch):
+    """Compiled against torch's headers, a module gets a new digest with a new torch."""
 
-    monkeypatch.setattr(render_module, "layout_for", lambda *a: None)
-    with pytest.raises(UnsupportedKernel, match="tensor layout"):
-        make_launcher(
-            scale, torch_access_mode=TorchAccessMode.RUNTIME_SHIM
-        ).__self__.check()
-
-
-def test_static_compile_needs_no_table(monkeypatch):
-    """The compiler supplies offsets, even for an unverified torch."""
-
-    monkeypatch.setattr(render_module, "layout_for", lambda *a: None)
-    x = torch.arange(128, device="cuda", dtype=torch.float32)
-    o = torch.empty_like(x)
-    check_matches_triton(
-        scale,
-        make_launcher(scale, torch_access_mode=TorchAccessMode.STATIC_COMPILE),
-        (1,),
-        (x, o, 128, 2.0, 128),
-        1,
-    )
-
-
-def test_only_static_compile_module_is_keyed_on_the_torch_version(monkeypatch):
-    """RUNTIME_SHIM and INTERPRETER bake in no Torch version.
-
-    Their `.so` is reusable across Torch versions, while STATIC_COMPILE compiles
-    against Torch's headers and must get a different digest.
-    """
-
-    def digest_dir(m):
+    def digest_dir():
         return pathlib.Path(
-            str(module_of(make_launcher(scale, torch_access_mode=m)).__file__)
+            str(module_of(make_launcher(scale)).__file__)
         ).parent.parent.name
 
-    before = {m: digest_dir(m) for m in ACCESS_MODES}
-    monkeypatch.setattr(render_module, "torch_version", lambda: "99.99.0")
-    after = {m: digest_dir(m) for m in ACCESS_MODES}
-
-    assert after[TorchAccessMode.RUNTIME_SHIM] == before[TorchAccessMode.RUNTIME_SHIM]
-    assert after[TorchAccessMode.INTERPRETER] == before[TorchAccessMode.INTERPRETER]
-    assert (
-        after[TorchAccessMode.STATIC_COMPILE] != before[TorchAccessMode.STATIC_COMPILE]
-    )
-
-
-def test_unconfigured_module_refuses_to_launch():
-    """`entry` is unreachable before _set_torch_abi; prove the guard exists."""
-    module = module_of(
-        make_launcher(scale, torch_access_mode=TorchAccessMode.RUNTIME_SHIM)
-    )
-    assert hasattr(module, "_set_torch_abi")
-    index = dtype_index_table()
-    with pytest.raises(ValueError, match="needs a tensor layout"):
-        module._set_torch_abi(None, index)
-    layout = layout_for()
-    assert layout is not None
-    interpreter = module_of(
-        make_launcher(scale, torch_access_mode=TorchAccessMode.INTERPRETER)
-    )
-    with pytest.raises(ValueError, match="takes no tensor layout"):
-        interpreter._set_torch_abi(layout.as_args(), index)
+    before = digest_dir()
+    monkeypatch.setattr(render_module, "_torch_version", lambda: "99.99.0")
+    assert digest_dir() != before
 
 
 def test_a_failed_set_torch_abi_changes_nothing():
@@ -4824,7 +4458,7 @@ def test_a_failed_set_torch_abi_changes_nothing():
     on float32 memory with no error at all.  Silent, and the worst failure this
     design has.
     """
-    launch = make_launcher(scale, torch_access_mode=TorchAccessMode.RUNTIME_SHIM)
+    launch = make_launcher(scale)
     module = module_of(launch)
     o = torch.empty(64, device="cuda")
 
@@ -4839,121 +4473,67 @@ def test_a_failed_set_torch_abi_changes_nothing():
     before = keys()
     assert len(set(before.values())) == 2, "two dtypes must key apart to begin with"
 
-    good = layout_for()
-    assert good is not None
     index = dtype_index_table()
-    for layout, table in (
-        (None, bytes(NDTYPES)),  # RUNTIME_SHIM rejects a None layout...
-        (None, index),  # ...whichever table comes with it
-        (good.as_args(), b"\xff" * (NDTYPES - 1)),  # wrong length
-        (good.as_args(), bytes([32]) + index[1:]),  # an index past five bits
+    for table in (
+        b"\xff" * (NDTYPES - 1),  # wrong length
+        bytes([32]) + index[1:],  # an index past five bits
     ):
         with pytest.raises(ValueError):
-            module._set_torch_abi(layout, table)
+            module._set_torch_abi(table)
         # per case, not once at the end: each rejection has its own way of
         # committing early, and one masks the next
         assert keys() == before
+    # a valid all-zero table, refused only because one is installed
+    with pytest.raises(RuntimeError, match="already installed"):
+        module._set_torch_abi(bytes(NDTYPES))
+    assert keys() == before
 
 
-def test_set_torch_abi_needs_the_dtype_index_in_every_mode():
-    """The dtype table is not a RUNTIME_SHIM detail: all three readers key on it.
-
-    Installed in only some modes, the others would see an all-zero table and key
-    every dtype to index 0 -- coarse in the same way in each, so the cross-mode
-    equality test would not catch it.
-    """
-    layout = layout_for()
-    assert layout is not None
-    for mode in ACCESS_MODES:
-        module = module_of(make_launcher(scale, torch_access_mode=mode))
-        args = layout.as_args() if mode is TorchAccessMode.RUNTIME_SHIM else None
+def test_set_torch_abi_needs_the_dtype_index():
+    """`_set_torch_abi(dtype_index)`: the one table every tensor key reads."""
+    module = module_of(make_launcher(scale))
+    for args in ((), (None, dtype_index_table())):
         with pytest.raises(TypeError, match="dtype_index"):
-            module._set_torch_abi(args)
-        with pytest.raises(ValueError, match="dtype index table"):
-            module._set_torch_abi(args, b"\xff" * (NDTYPES - 1))
+            module._set_torch_abi(*args)
+    with pytest.raises(ValueError, match="dtype index table"):
+        module._set_torch_abi(b"\xff" * (NDTYPES - 1))
 
 
-def test_modes_agree_on_rejecting_a_storageless_tensor():
-    """A sparse tensor has no data pointer at all, so every mode must raise.
-
-    RUNTIME_SHIM reads offsets rather than calling torch, so this is the one place it
-    could have handed the kernel a null pointer instead of failing.
-    """
+def test_storageless_tensor_is_refused():
+    """A sparse tensor has no data pointer: reading the fields must raise, not hand the kernel a null."""
     sparse = torch.sparse_coo_tensor(
         torch.tensor([[0, 1]]), torch.tensor([1.0, 2.0]), (4,)
     ).cuda()
     o = torch.empty(1024, device="cuda")
-    for m in ACCESS_MODES:
-        launch = make_launcher(scale, torch_access_mode=m)
-        module = module_of(launch)
-        with pytest.raises(RuntimeError):
-            launch.__self__.spec_key(0, sparse, o, 1024, 2.0, 128)
+    launch = make_launcher(scale)
+    with pytest.raises(RuntimeError):
+        launch.__self__.spec_key(0, sparse, o, 1024, 2.0, 128)
 
 
-def test_modes_agree_on_tensors_with_unusual_impls():
-    """RUNTIME_SHIM cannot see the bitfields that make torch's accessors throw.
+def test_tensors_with_unusual_impls():
+    """Reading fields cannot see the bitfields that make torch's accessors throw.
 
     `storage_access_should_throw_`, `throw_on_immutable_data_ptr_` and
-    `size_bytes_is_heap_allocated_` are invisible to offset arithmetic, so the
-    RUNTIME_SHIM could accept a tensor STATIC_COMPILE rejects. In practice the
-    impls carrying them belong to `Tensor` *subclasses*, which INTJ_DECODE's
+    `size_bytes_is_heap_allocated_` are invisible to it. In practice the impls
+    carrying them belong to `Tensor` *subclasses*, which INTJ_DECODE's
     exact-type test already refuses -- this pins that reasoning.
     """
-    launchers = {m: make_launcher(scale, torch_access_mode=m) for m in ACCESS_MODES}
-    modules = {m: (module_of(k), k) for m, k in launchers.items()}
+    launch = make_launcher(scale)
     o = torch.empty(1024, device="cuda")
-
     with torch.inference_mode():
         inference = torch.randn(1024, device="cuda")
-    cases = {"inference": inference, "meta": torch.zeros(1024, device="meta")}
-
-    for label, t in cases.items():
-        keys = {
-            m: k.__self__.spec_key(0, t, o, 1024, 2.0, 128)
-            for m, (mod, k) in modules.items()
-        }
-        assert len(set(keys.values())) == 1, f"{label}: {keys}"
+    plain = torch.randn(1024, device="cuda")
+    assert launch.__self__.spec_key(0, inference, o, 1024, 2.0, 128) == (
+        launch.__self__.spec_key(0, plain, o, 1024, 2.0, 128)
+    )
+    launch.__self__.spec_key(0, torch.zeros(1024, device="meta"), o, 1024, 2.0, 128)
 
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     with FakeTensorMode() as fake_mode:
         fake = fake_mode.from_tensor(torch.randn(1024, device="cuda"))
-    for m, (mod, k) in modules.items():
-        with pytest.raises(TypeError):  # a subclass: refused before any read
-            k.__self__.spec_key(0, fake, o, 1024, 2.0, 128)
-
-
-def test_custom_sizes_policy_tensors_are_a_known_limitation():
-    """Nested tensors read as empty, identically in every mode.  Documented, not fixed.
-
-    A nested tensor stores `numel_ == 0` and reports `numel() == 8` through a
-    virtual override. RUNTIME_SHIM cannot see the policy bit that says so, and
-    STATIC_COMPILE reads the field too rather than diverge from it -- one documented limitation
-    beats two modes that disagree.  See `docs/Usage.md`.
-
-    This pins the behaviour so that a torch change, or a decision to start
-    detecting these, shows up here instead of silently.
-    """
-    from intj.tools.abi_detect import _read
-
-    layout = layout_for()
-    assert layout is not None
-    nested = torch.nested.nested_tensor([torch.randn(3), torch.randn(5)])
-    assert nested.numel() == 8 and nested.data_ptr() != 0
-    assert _read(layout, nested, cpython_abi.pyobject_size())[0] == 0, (
-        "expected the known-wrong null pointer"
-    )
-
-    # mkldnn has no storage at all, and that *is* detected
-    mkl = torch.randn(4, 4).to_mkldnn()
-    with pytest.raises(RuntimeError):
-        _read(layout, mkl, cpython_abi.pyobject_size())
-    o = torch.empty(16, device="cuda")
-    for m in ACCESS_MODES:
-        launch = make_launcher(scale, torch_access_mode=m)
-        module = module_of(launch)
-        with pytest.raises(RuntimeError):
-            launch.__self__.spec_key(0, mkl, o, 16, 2.0, 128)
+    with pytest.raises(TypeError):  # a subclass: refused before any read
+        launch.__self__.spec_key(0, fake, o, 1024, 2.0, 128)
 
 
 def test_launchers_share_a_launcher_type_with_private_state(
@@ -4963,10 +4543,7 @@ def test_launchers_share_a_launcher_type_with_private_state(
     from intj.launcher import _stub
 
     first, second = (
-        make_launcher(
-            kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-        )
-        for kernel in (bound_kernel, device_kernel)
+        make_launcher(kernel, no_gpu=True) for kernel in (bound_kernel, device_kernel)
     )
     assert first(0, 0, 1, 0, 0, 7) is None and second(0, 0, 1, 7) is None
     t1, t2 = type(first.__self__), type(second.__self__)
@@ -5036,9 +4613,7 @@ def test_failed_first_call_leaves_the_launcher_unbuilt(scalar_kernel, monkeypatc
         return real(*args, **kwargs)
 
     monkeypatch.setattr(render_module, "_build_module", flaky)
-    launch = make_launcher(
-        scalar_kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
+    launch = make_launcher(scalar_kernel, no_gpu=True)
     with pytest.raises(UnsupportedKernel, match="transient"):
         launch(0, 0, 1, 7)
     assert launch(0, 0, 1, 7) is None

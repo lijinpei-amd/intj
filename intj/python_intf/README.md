@@ -4,16 +4,13 @@ INTJ depends on these CPython details at the binary level:
 
 - The integer `PyLongObject` layout.
 - The float `PyFloatObject` layout.
-- The `PyObject` header size, needed to locate PyTorch's tensor payload
-  (`THPVariable::cdata`) from a `PyObject *`.
 
 These details can vary with the CPython version, free-threading configuration,
-and CPU architecture; INTJ currently supports x86-64. In every Torch access
-mode, the extension is compiled against the running interpreter's `Python.h`.
-`PY_VERSION_HEX` and `Py_GIL_DISABLED` select CPython-specific code at compile
-time. The module key includes the exact CPython version, build configuration,
-and extension suffix, so neither `RUNTIME_SHIM` nor `STATIC_COMPILE` reuses a
-binary across CPython ABIs.
+and CPU architecture; INTJ currently supports x86-64. The extension is compiled
+against the running interpreter's `Python.h`. `PY_VERSION_HEX` and
+`Py_GIL_DISABLED` select CPython-specific code at compile time. The module key
+includes the exact CPython version, build configuration, and extension suffix,
+so no binary is reused across CPython ABIs.
 
 ## Integer PyObject Layout
 
@@ -38,12 +35,8 @@ INTJ reads that field directly; `Python.h` supplies its offset for the build.
 ## PyObject Header Size
 
 `Python.h` defines `PyObject_HEAD`, so the compiler knows its size as
-`sizeof(PyObject)`. In `STATIC_COMPILE`, that header is part of the C++
-`THPVariable` declaration and the compiler locates `cdata`. In
-`RUNTIME_SHIM`, the recorded `cdata` offset starts after `PyObject_HEAD`.
-`cpython_abi.pyobject_size()` (`object.__basicsize__`) supplies the detecting
-interpreter's header size. At module load, the compiled setter adds its own
-`sizeof(PyObject)` and saves the absolute offset before the first launch.
+`sizeof(PyObject)`; it is part of the C++ `THPVariable` declaration in
+`runtime/intj_thpvariable.h`, and the compiler locates `cdata`.
 
 ## Free-threaded Builds
 

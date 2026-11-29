@@ -9,8 +9,8 @@ Usage, from the INTJ root:
 Requires apache-tvm-ffi in the same environment and a CUDA or ROCm GPU. All
 timings are host call/enqueue times, excluding synchronization. The default mode
 times FFI no-ops and empty/mixed GPU kernels against INTJ launchers; `--sweep`
-times static-compile and runtime-shim INTJ launchers against preconverted FFI
-calls for each argument count in `--counts`.
+times INTJ launchers against preconverted FFI calls for each argument count in
+`--counts`.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import triton.language as tl
 import tvm_ffi  # pyright: ignore[reportMissingImports]  # optional: apache-tvm-ffi, benchmarks only
 import tvm_ffi.cpp  # pyright: ignore[reportMissingImports]  # optional: apache-tvm-ffi, benchmarks only
 
-from intj import Argument, NEVER, TorchAccessMode, make_launcher
+from intj import Argument, NEVER, make_launcher
 from intj.launcher import module_of
 from bench_launch import bench
 
@@ -155,7 +155,7 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
     """Times FFI and INTJ calls for each argument count and prints the medians.
 
     Each count gets an FFI packed no-op, typed no-op and empty-kernel launch, and
-    static-compile and runtime-shim INTJ launchers keyed by the device alone.
+    an INTJ launcher keyed by the device alone.
     Batches alternate the case order.
 
     Raises:
@@ -218,19 +218,16 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
                     ),
                 )
             )
-            for mode in (TorchAccessMode.STATIC_COMPILE, TorchAccessMode.RUNTIME_SHIM):
-                launch = make_launcher(
-                    kernel, extra_annotation=annotation, torch_access_mode=mode
+            launch = make_launcher(kernel, extra_annotation=annotation)
+            assert launch.__self__.spec_key(0, *args) == (bytes(8), count)
+            cases.append(
+                (
+                    count,
+                    "INTJ kernel",
+                    launch,
+                    (device, stream, (1,), *args),
                 )
-                assert launch.__self__.spec_key(0, *args) == (bytes(8), count)
-                cases.append(
-                    (
-                        count,
-                        f"INTJ {mode.value} kernel",
-                        launch,
-                        (device, stream, (1,), *args),
-                    )
-                )
+            )
 
         results: dict[tuple[int, str], list[float]] = {
             (count, name): [] for count, name, *_ in cases

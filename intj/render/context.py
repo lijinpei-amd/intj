@@ -162,7 +162,6 @@ class RenderContext:
     launch_symbol: str
     error_symbol: str
     error_style: str
-    torch_access_mode: str
     python_version: tuple[int, int, int]
     free_threaded: bool
     cpython_static_compile_header: str
@@ -185,7 +184,6 @@ class RenderContext:
     )
     launch_signature: str
     controls_doc: str
-    torch_access_name: str
     guarded: bool  # can recurse into Python, so takes the recursion guard
     final_refs: int  # references a record owns: its CompiledKernel
     auto_decode: bool  # the inlined, unannotated decode
@@ -256,7 +254,6 @@ class RenderContext:
             launch_symbol=key.launch_symbol,
             error_symbol=key.error_symbol,
             error_style=key.error_style,
-            torch_access_mode=key.torch_access_mode,
             python_version=key.python_version,
             free_threaded=key.free_threaded,
             cpython_static_compile_header=key.cpython_static_compile_header,
@@ -274,7 +271,6 @@ class RenderContext:
             grid_py_offset=grid_py_offset,
             launch_signature=_launch_signature(key, grid_mode),
             controls_doc=_controls_doc(grid_mode),
-            torch_access_name=key.torch_access_mode.upper(),
             guarded=key.grid_py_mode,
             final_refs=int(key.return_compiled),
             auto_decode=auto_decode,

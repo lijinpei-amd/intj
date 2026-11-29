@@ -9,6 +9,7 @@ import textwrap
 import threading
 import time
 import weakref
+from typing import Any
 
 import pytest
 import triton
@@ -18,7 +19,6 @@ from intj import MakeLauncherOption, compiler, make_launcher
 from intj.annotation import Constexpr
 from intj.launcher import Launcher, UnsupportedKernel
 from intj.options import OPTION_FIELDS, MakeLauncherKwargs
-from intj.torch_intf.torch_abi import TorchAccessMode
 
 
 @triton.jit
@@ -26,7 +26,7 @@ def store(x, n):
     tl.store(x + tl.arange(0, 1), n)
 
 
-_HOST = {"no_gpu": True, "torch_access_mode": TorchAccessMode.INTERPRETER}
+_HOST: "dict[str, Any]" = {"no_gpu": True}
 
 
 def test_decoration_records_and_check_validates():
@@ -423,3 +423,57 @@ def test_in_place_edit_racing_the_first_call():
     t.join()
     assert len(errors) == 1 and "options are fixed" in errors[0]
     assert _option(k).ndebug is True  # what the module was built from
+
+
+def test_check_names_a_missing_cxx_compiler(monkeypatch):
+    """Every module is C++: without a C++ compiler, check() refuses and says so."""
+    from intj.render import build
+
+    real = build.compiler_path
+
+    def compiler_path(language):
+        if language == "c++":
+            raise RuntimeError("Failed to find C++ compiler")
+        return real(language)
+
+    monkeypatch.setattr(build, "compiler_path", compiler_path)
+    with pytest.raises(UnsupportedKernel, match=r"needs a C\+\+ compiler"):
+        make_launcher(store, no_gpu=True).__self__.check()
+
+
+def test_check_names_missing_torch_headers(monkeypatch):
+    """Every module builds against torch's headers: without them, check() refuses."""
+    from intj.render import build
+
+    monkeypatch.setattr(build, "cxx_lib_dirs", lambda: None)
+    with pytest.raises(UnsupportedKernel, match=r"needs torch's C\+\+ headers"):
+        make_launcher(store, no_gpu=True).__self__.check()
+
+
+def test_check_refuses_a_configured_compiler_that_does_not_exist(kern_dir):
+    """`CXX` naming no executable is refused at check(), in a fresh process.
+
+    Triton's finder returns a configured `CXX` unchanged, existing or not.
+    """
+    probe = f"""
+import sys
+sys.path.insert(0, {str(kern_dir)!r})
+import kern
+from intj import make_launcher
+from intj.errors import UnsupportedKernel
+try:
+    make_launcher(kern.k, no_gpu=True).__self__.check()
+except UnsupportedKernel as error:
+    print("refused:", error)
+else:
+    print("accepted")
+"""
+    import os
+
+    env = {**os.environ, "CXX": "/nonexistent/intj-review-cxx"}
+    run = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, env=env
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.startswith("refused:"), run.stdout
+    assert "needs a C++ compiler" in run.stdout and "intj-review-cxx" in run.stdout

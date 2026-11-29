@@ -15,7 +15,6 @@ import triton.language as tl
 
 from intj import make_launcher
 from intj.launcher import module_of
-from intj.torch_intf.torch_abi import TorchAccessMode
 
 
 @triton.jit
@@ -23,7 +22,7 @@ def store(x, n):
     tl.store(x + tl.arange(0, 1), n)
 
 
-_HOST = {"no_gpu": True, "torch_access_mode": TorchAccessMode.INTERPRETER}
+_HOST = {"no_gpu": True}
 
 
 def _counting(values):

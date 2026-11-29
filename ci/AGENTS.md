@@ -14,7 +14,6 @@ Ninja has no command-line variables, so scripts read the environment:
 | `CELL` | a `matrix.json` cell id | image targets only |
 | `FLAVOR` | `cpu`, `rocm` | `cpu` |
 | `TORCH` | a torch version for `install` to put in first, from `$INTJ_TORCH_INDEX` | the venv's torch |
-| `INTJ_TEST_TORCH_MODES` | Torch access modes `tests/test_runtime.py` must run, comma-separated | every available one |
 
 ## Targets
 
@@ -49,16 +48,9 @@ target as separate invocations.
 - A published tag is never rebuilt; to refresh base images and unpinned
   packages, change any file in `ci/dockerfiles/` (e.g. bump a comment). The
   workflows start an image job only for unpublished tags.
-- `matrix.json`'s `torch` pins one version per minor in
-  `intj/torch_intf/torch_abi/`, with the pythons that have a CPU wheel for
-  it; `image.py matrix` refuses a mismatch. Adding a version file means adding a
-  pin. `torch_skip_modes` drops Torch access modes for one torch and python;
-  each entry needs its reason here. 2.9.1 on 3.14t skips INTERPRETER: from
-  several threads, `tensor.untyped_storage()` crashes it in
-  `PyObject_ClearWeakRefs`, without intj, and no lock around the call helps.
-  torch's PyObject preservation was not thread-safe until 2.10
-  (pytorch/pytorch#167564). RUNTIME_SHIM and STATIC_COMPILE never create the
-  storage's Python object.
+- `matrix.json`'s `torch` pins one torch release per minor intj supports, with
+  the pythons that have a CPU wheel for it; `image.py matrix` makes one
+  `test-cpu` job per cell and pin.
 
 ## Known gaps
 

@@ -2,8 +2,7 @@
 
 Modules:
     check: compares the CPython header's readers with the running interpreter.
-    abi_detect: generates Torch layouts from runtime tensor probes.
-    cpp_detect: independently checks Torch layouts against its C++ headers.
+    cpp_detect: checks runtime/intj_thpvariable.h against Torch's C++ headers.
 
 Run each tool with `python -m intj.tools.<module>`.
 """
