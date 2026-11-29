@@ -424,41 +424,76 @@ static PyObject *g(void) {
 """
 
 
+def _edit(text, old, new):
+    edited = text.replace(old, new, 1)
+    assert edited != text, old  # a fixture that edits nothing proves nothing
+    return edited
+
+
 @pytest.mark.parametrize(
     "text,error",
     [
         (_REGION, None),
         # a comment inside a header is whitespace
         (
-            _REGION.replace("int g(void)", "int g /* harmless */ (void)").replace(
-                "PyObject *g", "PyObject *g"
+            _edit(
+                _REGION, "PyObject *g(void) {", "PyObject *g /* harmless */ (void) {"
             ),
             None,
         ),
         (
-            _REGION.replace(
-                "static PyObject *g", "#define UNPLANNED 1\nstatic PyObject *g"
+            _edit(
+                _REGION, "static PyObject *g", "#define UNPLANNED 1\nstatic PyObject *g"
             ),
             "directive",
         ),
         (
-            _REGION.replace("static int f", "  #define UNPLANNED 1\nstatic int f"),
+            _edit(_REGION, "static int f", "  #define UNPLANNED 1\nstatic int f"),
+            "directive",
+        ),
+        # a comment is preprocessing whitespace: this is still a directive
+        (
+            _edit(
+                _REGION,
+                "static PyObject *g",
+                "/* c */ #define UNPLANNED 1\nstatic PyObject *g",
+            ),
             "directive",
         ),
         (
-            _REGION.replace("NULL};", "NULL}, *const other[1] = {NULL};"),
+            _edit(
+                _REGION,
+                "static PyObject *g",
+                "%:define UNPLANNED 1\nstatic PyObject *g",
+            ),
+            "directive",
+        ),
+        # a macro defined inside a discarded body affects later C too
+        (
+            _edit(
+                _REGION,
+                "static int f(int x) {",
+                "static int f(int x) {\n#define UNPLANNED 1",
+            ),
+            "directive",
+        ),
+        (
+            _edit(_REGION, "NULL};", "NULL}, *const other[1] = {NULL};"),
             "second declarator",
         ),
         (
-            _REGION.replace(
+            _edit(
+                _REGION,
                 "static PyObject *g(void) {\n  return NULL;\n}",
                 "static PyObject *g(void);",
             ),
             "body",
         ),
-        (_REGION.replace(' = {\n    "{", NULL};', ";"), "initializer"),
+        (_edit(_REGION, ' = {\n    "{", NULL};', ";"), "initializer"),
+        (_edit(_REGION, ' = {\n    "{", NULL};', " = ;"), "initializer"),
         (
-            _REGION.replace(
+            _edit(
+                _REGION,
                 "static PyObject *g",
                 "  static int h(void) { return 7; }\nstatic PyObject *g",
             ),
@@ -470,9 +505,13 @@ static PyObject *g(void) {
         "comment-in-header",
         "directive",
         "indented-directive",
+        "comment-prefixed-directive",
+        "digraph-directive",
+        "directive-in-body",
         "second-declarator",
         "missing-body",
         "missing-initializer",
+        "unbraced-initializer",
         "helper",
     ],
 )

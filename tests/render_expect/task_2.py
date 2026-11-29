@@ -58,9 +58,13 @@ _TOKEN = re.compile(
     r"|(?P<comment>/\*.*?\*/|//[^\n]*)"
     r"|(?P<literal>\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')"
     r"|(?P<word>[A-Za-z_]\w*|\d[\w.]*)"
-    r"|(?P<punct>.)",
+    r"|(?P<punct>%:|\?\?=|.)",
     re.DOTALL,
 )
+
+
+#: `#` and its alternative spellings (`%:` digraph, `??=` trigraph).
+_DIRECTIVE_MARKERS = ("#", "%:", "??=")
 
 
 def _tokens(text: str, start: int) -> list[tuple[str, str, int, int]]:
@@ -106,19 +110,26 @@ def _declaration(
     depth = 0
     name = ""
     initializer = False
+    braced = False
     for j in range(k, len(tokens)):
         kind, text, _, _ = tokens[j]
-        if kind == "directive" and depth == 0:
-            raise ValueError(f"directive {text!r} inside declaration {name or '?'!r}")
+        # anywhere, bodies included: a macro defined there affects later C too,
+        # and a comment before `#` is whitespace to the preprocessor
+        if kind == "directive" or (kind == "punct" and text in _DIRECTIVE_MARKERS):
+            raise ValueError(f"directive {text!r} in declaration {name or '?'!r}")
         if depth == 0:
             if text in "([" and kind == "punct" and not name:
                 previous = tokens[j - 1] if j > k else None
                 name = previous[1] if previous and previous[0] == "word" else "?"
             elif text == "=" and kind == "punct":
                 initializer = True
+                following = tokens[j + 1] if j + 1 < len(tokens) else None
+                braced = following is not None and following[1] == "{"
             elif text == "," and kind == "punct":
                 raise ValueError(f"second declarator after {name or '?'!r}")
             elif text == ";" and kind == "punct":
+                if initializer and not braced:
+                    raise ValueError(f"initializer of {name or '?'!r} is not braced")
                 return j + 1, name, "initializer" if initializer else "declaration"
         if kind != "punct":
             continue
@@ -151,7 +162,7 @@ def _region(
     for name, ending in planned:
         if k >= len(tokens):
             raise ValueError(f"region ends before {name!r}")
-        if tokens[k][0] == "directive":
+        if tokens[k][0] == "directive" or tokens[k][1] in _DIRECTIVE_MARKERS:
             raise ValueError(f"directive {tokens[k][1]!r} in the replaced region")
         k, got, how = _declaration(tokens, k)
         if got != name:
