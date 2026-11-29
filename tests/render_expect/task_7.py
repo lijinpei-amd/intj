@@ -29,26 +29,30 @@ new dump:
   product's render of the same configuration (an oracle dump named in
   `INTJ_RENDER_ORACLE`, directories `:`-separated), predicted.
 
-How the oracle was made (Round 9), on the parent tree c479d88:
+How the oracle is made, on the parent tree c479d88 (`task_7_oracle/`):
 
-- `record_draws.py`, run on the Task 7 tree, wrote each seed's
-  `random_annotations` draw as JSON (types, spec entries, values).
-- `make_oracle.py`, run on a c479d88 worktree, added to its tests, under
+- `record_draws.py`, run on the Task 7 tree, writes each seed's
+  `random_annotations` draw as JSON (`draws.json`: types, spec entries,
+  values).
+- `make_oracle.py tree`, run on a c479d88 worktree, adds to its tests, under
   Task 7's node ids and kernel names, the old-API configuration of each added
-  render: `spec_default=NEVER` as `Argument(specialize=NEVER)`, `{DIV16: ASSUME}`
-  as `Assume(Aligned(16))`, `{ONE: ASSUME}` as `Assume(EqualTo(1))`, a
-  tensor-hinted kernel as the same kernel unhinted (Task 6 read hints as
-  tensor-only), the binder's new `untyped_dns` and `plain_generic` cases as
-  they are, and each seed's recorded draw with its spec entries injected as
-  Task 6's per-fact modes (`RUNTIME` "auto", `ASSUME` "assume", `NEVER`
-  "never", unlisted unset).
-- `INTJ_RENDER_DUMP=<oracle> INTJ_ORACLE_DRAWS=draws.json PYTHONPATH=$tree:$tree/tests
-  gpu-lock.sh python -m pytest -p render_dump tests/test_invariant_host.py
-  tests/test_annotation.py tests/test_launcher.py -k <those tests>`: 38 passed,
-  47 renders. The 4 the parent capture also holds are byte-identical to it.
+  render:
+  - `spec_default=NEVER` as `Argument(specialize=NEVER)`;
+  - `{DIV16: ASSUME}` as `Assume(Aligned(16))`, `{ONE: ASSUME}` as
+    `Assume(EqualTo(1))`;
+  - a tensor-hinted kernel or helper as the same one unhinted (Task 6 read
+    hints as tensor-only);
+  - the binder's new `untyped_dns` and `plain_generic` cases as they are;
+  - each seed's recorded draw, its spec entries injected as Task 6's per-fact
+    modes (`RUNTIME` "auto", `ASSUME` "assume", `NEVER` "never", unlisted
+    unset).
 
-The scripts, the draws and the patch they make are in the plan workspace,
-`.superpowers/sdd/2026-11-28-simplified-intj/r9-oracle/`.
+  It then captures those tests with `-p render_dump`, `make_oracle.py`'s
+  docstring giving the commands. The renders the parent capture also holds
+  are byte-identical to it.
+- `make_oracle.py manifest` records each render's sha256 in `task_7.oracle`.
+  `_oracle` refuses a render that hashes otherwise, and the candidate's own
+  file or directory, whatever `INTJ_RENDER_ORACLE` names.
 
 `task_7.removed` is a capture run, on the parent tree (c479d88), of only the
 test ids Task 7 deletes or renames; `ADDED` lists the new ids' files.
@@ -56,6 +60,7 @@ test ids Task 7 deletes or renames; `ADDED` lists the new ids' files.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -130,10 +135,25 @@ ADDED = (
     ),
     f"{_L}spec_key_is_never_coarser_than_triton_plain___axpy__0.c",
     f"{_L}spec_key_is_never_coarser_than_triton_plain_generic___axpy__0.c",
-    # the Optional/Union hint regressions (Round 9): hinted __kernel__0, plain __kernel__1
+    # the hint regressions (Rounds 9, 10): hinted __kernel__0, plain __kernel__1
     *(
-        f"tests_test_annotation.py_test_optional_and_union_hints_launch_as_the_unhinted_kernel_{hint}-{future}___kernel__{n}.c"
-        for hint in ("optional", "typing-optional", "union", "typing-union")
+        f"tests_test_annotation.py_test_tensor_hints_launch_as_the_unhinted_kernel_{hint}-{future}___kernel__{n}.c"
+        for hint in (
+            "optional",
+            "typing-optional",
+            "union",
+            "typing-union",
+            "quoted-optional",
+            "quoted-tensor",
+            "aliased-optional",
+            "aliased-union",
+            "inner-quoted",
+        )
+        for future in ("evaluated", "postponed")
+        for n in (0, 1)
+    ),
+    *(
+        f"tests_test_annotation.py_test_a_hinted_helper_launches_as_the_unhinted_one_{future}___kernel__{n}.c"
         for future in ("evaluated", "postponed")
         for n in (0, 1)
     ),
@@ -197,8 +217,8 @@ _DIRS: dict[str, Path] = {}
 
 
 def bind(old: Path, new: Path) -> None:
-    del new  # no reference is read from the new dump
-    _DIRS["old"] = old
+    # NEW is never read as a reference, only refused as an oracle
+    _DIRS.update(old=old, new=new)
 
 
 def rename(name: str) -> str:
@@ -217,10 +237,41 @@ def _render(path: Path) -> list[str]:
     return render_dump.lines(path)
 
 
+#: each oracle render's sha256, as `render_dump.lines` reads it (`make_oracle.py manifest`)
+_ORACLE_SHA256 = {
+    name: digest
+    for digest, name in (
+        line.split()
+        for line in Path(__file__).with_suffix(".oracle").read_text().splitlines()
+    )
+}
+
+
 def _oracle(name: str) -> list[str]:
+    """Returns the recorded Task 6 oracle render of `name`, found in `INTJ_RENDER_ORACLE`.
+
+    Its content must hash as recorded, and it may not be the candidate's own file.
+    """
+    digest = _ORACLE_SHA256.get(name)
+    if digest is None:
+        raise ValueError(f"no recorded oracle render for {name} (task_7.oracle)")
+    new = _DIRS["new"]
     for directory in filter(None, os.environ.get("INTJ_RENDER_ORACLE", "").split(":")):
-        if (Path(directory) / name).is_file():
-            return _render(Path(directory) / name)
+        path = Path(directory) / name
+        if not path.is_file():
+            continue
+        if Path(directory).resolve() == new.resolve() or (
+            (new / name).is_file() and os.path.samefile(path, new / name)
+        ):
+            raise ValueError(f"oracle render {path} is the candidate's own file")
+        lines = _render(path)
+        got = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        if got != digest:
+            raise ValueError(
+                f"oracle render {path} is not the recorded Task 6 render "
+                f"(sha256 {got[:16]}, recorded {digest[:16]})"
+            )
+        return lines
     raise ValueError(f"no oracle render for {name} in INTJ_RENDER_ORACLE")
 
 

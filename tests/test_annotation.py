@@ -1,8 +1,10 @@
 # pyright: standard
 
+import collections
 import dataclasses
 import importlib.util
 import json
+from collections.abc import Mapping
 from typing import Any, cast
 
 import pytest
@@ -513,6 +515,63 @@ def test_a_quoted_inline_annotation_is_refused(tmp_path, future, imports, hint):
         intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
 
 
+_ALIASES = (
+    "import types\nimport intj\nimport triton\nimport triton.language as tl\n"
+    "from intj import Arg as A\n\n"
+    "constexpr_annotation = A(value='constexpr')\n"
+    "NO_HINT = None\n"
+    "cfg = types.ModuleType('cfg')\n"
+    "cfg.constexpr_arg = A(value='constexpr')\n\n"
+)
+
+
+def _quoted(text, levels):
+    for _ in range(levels):
+        text = repr(text)
+    return text
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+@pytest.mark.parametrize(
+    "hint",
+    [
+        "constexpr_annotation",
+        "'constexpr_annotation'",
+        "cfg.constexpr_arg",
+        "NO_HINT",
+        "'NO_HINT'",
+        _quoted("A(value='constexpr')", 4),
+    ],
+    ids=[
+        "name",
+        "quoted-name",
+        "module-member",
+        "none-name",
+        "quoted-none-name",
+        "nested-4",
+    ],
+)
+def test_an_alias_of_an_arg_or_none_is_refused(tmp_path, future, hint):
+    """A name bound to an `Arg` or to None, quoted or not, at any quoting depth.
+
+    The name is looked up in the kernel's globals and module members, nothing
+    called or evaluated; Triton would take `constexpr_annotation` for a
+    tl.constexpr by its text.
+    """
+    kernel = kernel_from_source(
+        tmp_path,
+        future + _ALIASES + f"@triton.jit\ndef kernel(x: {hint}, y):\n    pass\n",
+    )
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+        _check(kernel)
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+        intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
+
+
 @pytest.mark.parametrize(
     "keywords",
     [
@@ -572,6 +631,35 @@ def test_arg_spec_pairs_are_each_checked(spec):
     """Each pair is checked before any merge could hide a string equal to a member."""
     with pytest.raises(TypeError, match="spec must map ONE, DIV16 or RANGE32"):
         Arg(spec=cast(Any, spec))
+
+
+_Pair = collections.namedtuple("_Pair", "fact spec")
+
+
+class _PairItems(Mapping):
+    """A mapping whose items are `_Pair`s."""
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        return iter((DIV16,))
+
+    def __getitem__(self, key):
+        return {DIV16: ASSUME}[key]
+
+    def items(self) -> Any:  # pairs as a caller's mapping may yield them
+        return (_Pair(DIV16, ASSUME),)
+
+
+def test_arg_spec_takes_tuple_subclass_pairs():
+    """A pair is any 2-tuple of a `Fact` and a `Spec`, a named tuple too."""
+    want = Arg(spec={DIV16: ASSUME})
+    assert Arg(spec=(_Pair(DIV16, ASSUME),)) == want
+    assert Arg(spec=cast(Any, _PairItems())) == want
+    assert dataclasses.replace(Arg(), spec=(_Pair(DIV16, ASSUME),)) == want
+    with pytest.raises(TypeError, match="spec must map ONE, DIV16 or RANGE32"):
+        Arg(spec=cast(Any, (_Pair("aligned_16", ASSUME),)))
 
 
 def test_arg_spec_pairs_name_each_fact_once():
@@ -636,6 +724,7 @@ def test_tensor_hints_are_ignored(tmp_path, future):
 
 _HINT_IMPORTS = (
     "import typing\nfrom typing import Optional, Union\n"
+    "from typing import Optional as Opt, Union as U\n"
     "import torch\nimport triton\nimport triton.language as tl\n\n"
 )
 
@@ -652,11 +741,29 @@ _HINT_IMPORTS = (
         "typing.Optional[tl.tensor]",
         "Union[torch.Tensor, None]",
         "typing.Union[None, tl.tensor]",
+        "'Optional[torch.Tensor]'",
+        '"torch.Tensor"',
+        "Opt[torch.Tensor]",
+        "U[None, torch.Tensor]",
+        "Optional['tl.tensor']",
     ],
-    ids=["optional", "typing-optional", "union", "typing-union"],
+    ids=[
+        "optional",
+        "typing-optional",
+        "union",
+        "typing-union",
+        "quoted-optional",
+        "quoted-tensor",
+        "aliased-optional",
+        "aliased-union",
+        "inner-quoted",
+    ],
 )
-def test_optional_and_union_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
+def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
     """Triton's own dependency walk refuses Optional and Union; intj ignores the hint.
+
+    Quoted and aliased spellings are read as the hint they name: names are
+    looked up in the kernel's globals, nothing evaluated.
 
     A fresh check(), the first host call and every key match the unhinted
     kernel's, for scalars, None and a tensor.
@@ -699,6 +806,95 @@ def test_a_hinted_kernel_reading_a_global_is_refused_every_time(tmp_path, future
         with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
             _check(kernel)
     assert kernel.hash is None  # the original was never walked
+
+
+_HELPER = (
+    "G = 3\n\n@triton.jit\ndef helper(v{hint}):\n    return v + {value}\n\n"
+    "@triton.jit\ndef kernel(x{root}, o):\n    tl.store(o, helper(tl.load(x)))\n"
+)
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+@pytest.mark.parametrize(
+    "hint", [": Optional[torch.Tensor]", ""], ids=["hinted-helper", "plain-helper"]
+)
+def test_a_helper_reading_a_global_is_refused_every_time(tmp_path, future, hint):
+    """A callee is walked fresh, through its own hint-free view.
+
+    Triton's walk of a hinted helper fails and leaves a placeholder hash, and
+    Triton 3.7 merges a callee's globals before it walks the callee: neither
+    may hide `G` from a check or a first call, cold or repeated.
+    """
+    root = ": Optional[torch.Tensor]"
+    kernel = kernel_from_source(
+        tmp_path,
+        future + _HINT_IMPORTS + _HELPER.format(hint=hint, value="G", root=root),
+    )
+    helper = kernel.fn.__globals__["helper"]
+    if hint:
+        with pytest.raises(RuntimeError, match="typing.Optional"):
+            helper.cache_key  # Triton's own walk, on the user's object
+        assert helper.hash.startswith("recursion:")  # what a failed walk leaves
+    for _ in range(2):
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            _check(kernel)
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
+    if not hint:
+        assert kernel.hash is None and helper.hash is None  # intj walked its views
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+def test_a_hinted_helper_launches_as_the_unhinted_one(tmp_path, future):
+    """A hinted helper with no global: a check, a first call and keys as unhinted."""
+    import torch
+
+    (tmp_path / "hinted").mkdir()
+    (tmp_path / "plain").mkdir()
+    hinted = kernel_from_source(
+        tmp_path / "hinted",
+        future
+        + _HINT_IMPORTS
+        + _HELPER.format(
+            hint=": Optional[torch.Tensor]", value="1", root=": Opt[torch.Tensor]"
+        ),
+    )
+    plain = kernel_from_source(
+        tmp_path / "plain",
+        "import triton\nimport triton.language as tl\n\n"
+        + _HELPER.format(hint="", value="1", root=""),
+    )
+    _check(hinted)
+    launch = intj.make_launcher(hinted, no_gpu=True)
+    unhinted = intj.make_launcher(plain, no_gpu=True)
+    for args in ((torch.empty(4), torch.empty(4)), (7, 16)):
+        assert launch(0, 0, 1, *args) is None
+        assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(
+            0, *args
+        )
+    helper = hinted.fn.__globals__["helper"]
+    assert hinted.hash is None and helper.hash is None
+
+
+def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
+    """The hint is ignored on every parameter kind; the kind is then refused."""
+    kernel = kernel_from_source(
+        tmp_path,
+        _HINT_IMPORTS
+        + "@triton.jit\ndef kernel(x, *, y: Optional[torch.Tensor] = None):\n    pass\n",
+    )
+    with pytest.raises(
+        UnsupportedKernel, match="only positional parameters are supported"
+    ):
+        _check(kernel)
 
 
 def test_a_union_with_anything_else_is_unsupported(tmp_path):

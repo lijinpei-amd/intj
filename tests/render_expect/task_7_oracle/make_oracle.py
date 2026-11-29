@@ -1,0 +1,374 @@
+# pyright: standard
+"""Makes the Task 7 render oracle: Task 6's renders of Task 7's added configurations.
+
+Each added Task 7 render gets a test with the same node id and kernel name that
+asks the Task 6 product for the equivalent configuration with the old API:
+
+- spec_default=NEVER -> Argument(specialize=NEVER) on every parameter;
+- {DIV16: ASSUME} -> Assume(Aligned(16)); {ONE: ASSUME} -> Assume(EqualTo(1));
+- a tensor-hinted kernel -> the same kernel unhinted (Task 6 read hints as tensor-only);
+- the random seeds -> Task 7's recorded draws (`INTJ_ORACLE_DRAWS`, from
+  record_draws.py), spec entries injected as Task 6's per-fact modes
+  (RUNTIME "auto", ASSUME "assume", NEVER "never", unlisted unset).
+
+Usage, from a Task 7 checkout (`$O` a scratch directory):
+
+    git worktree add --detach $O c479d88
+    cp tests/render_dump.py $O/tests/; cp -r tests/render_dump_site/. $O/tests/render_dump_site/
+    python tests/render_expect/task_7_oracle/make_oracle.py tree $O
+    cd $O && INTJ_RENDER_DUMP=<oracle> \
+      INTJ_ORACLE_DRAWS=<checkout>/tests/render_expect/task_7_oracle/draws.json \
+      PYTHONPATH=$O:$O/tests gpu-lock.sh python -m pytest -p render_dump -p no:cacheprovider \
+      tests/test_invariant_host.py tests/test_annotation.py tests/test_launcher.py -k "$(
+        python <checkout>/tests/render_expect/task_7_oracle/make_oracle.py select)"
+    python tests/render_expect/task_7_oracle/make_oracle.py manifest <oracle> \
+      > tests/render_expect/task_7.oracle
+
+`manifest` hashes each render as `render_dump.lines` reads it, so the
+`intj_dlopen` path does not count; `task_7.py` refuses an oracle render whose
+hash differs.
+"""
+
+import hashlib
+import sys
+from pathlib import Path
+
+#: the oracle tests, as one `pytest -k` expression
+SELECT = (
+    "(test_axpy_keys_as_triton_compiles and plain) or test_random_annotations_key_as_triton_compiles"
+    " or (test_keys_and_compiles_as_tritons_binder_specializes and (untyped or spec_default_never))"
+    " or test_one_assumed or test_spec_default_never_keys_no_fact or test_tensor_hints"
+    " or test_verify_annotation_checks_an_assumed_fact or test_optional_and_union"
+    " or test_a_hinted_helper or (test_spec_key_is_never_coarser_than_triton and plain)"
+)
+
+
+def manifest(directory: Path) -> str:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    import render_dump
+
+    return "".join(
+        f"{hashlib.sha256(chr(10).join(render_dump.lines(path)).encode()).hexdigest()}  {path.name}\n"
+        for path in sorted(directory.glob("*.c"))
+    )
+
+
+def edit(tree, rel, *subs, append=""):
+    path = Path(tree) / rel
+    text = path.read_text()
+    for old, new in subs:
+        assert text.count(old) == 1, (rel, old[:60], text.count(old))
+        text = text.replace(old, new)
+    path.write_text(text + append)
+
+
+def make(tree: Path) -> None:
+    _host(tree)
+    _annotation(tree)
+    _launcher(tree)
+    print("oracle tests written under", tree)
+
+
+def _host(tree):
+    edit(
+        tree,
+        "tests/test_invariant_host.py",
+        (
+            '        "plain",\n        "tensor_annotated",\n',
+            '        "plain",\n        "plain_generic",\n        "tensor_annotated",\n',
+        ),
+        (
+            '@triton.jit\ndef typed_float(f: float):\n    pass\n"""',
+            "@triton.jit\ndef typed_float(f: float):\n    pass\n\n"
+            '@triton.jit(do_not_specialize=["n"])\ndef untyped_dns(n):\n    pass\n\n'
+            '@triton.jit(do_not_specialize=["p"])\ndef pointer_dns(p):\n    pass\n\n'
+            '@triton.jit(do_not_specialize_on_alignment=["n"])\ndef untyped_dnsa(n):\n    pass\n"""',
+        ),
+        (
+            '    if case == "untyped":\n        return one_pointer, None, one_pointer\n',
+            '    if case == "untyped":\n        return one_pointer, None, one_pointer\n'
+            '    if case == "spec_default_never":  # Task 7: spec_default=NEVER\n'
+            '        return one_pointer, {"p": Argument(specialize=NEVER)}, typed.pointer_dns\n',
+        ),
+        (
+            '    "typed_float",\n    "untyped",\n)',
+            '    "typed_float",\n    "untyped",\n    "untyped_dns",\n    "spec_default_never",\n)',
+        ),
+        (
+            "def test_random_annotations_key_as_triton_compiles(seed, tensors, truth):\n"
+            '    """Random annotations x random values: every accepted call keys as Triton compiles."""\n'
+            "    rng = random.Random(seed)\n"
+            "    extra = random_annotations(rng)\n",
+            "def test_random_annotations_key_as_triton_compiles(seed, tensors, truth, monkeypatch):\n"
+            '    """Task 7\'s recorded draw for `seed`, as Task 6 annotations."""\n'
+            "    rng = random.Random(seed)\n"
+            "    extra = _injected(seed, monkeypatch)\n",
+        ),
+        append='''
+
+# Task 7 render oracle (Round 9) ------------------------------------------------
+import json as _json
+import os as _os
+from pathlib import Path as _Path
+
+from intj import annotation as _annotation
+from intj.annotation import UNSET as _UNSET
+from intj.annotation import SpecializationPolicy as _Policy
+
+
+@dataclasses.dataclass(frozen=True)
+class _Modes(_Policy):
+    """Task 7 spec entries as Task 6 per-fact modes."""
+
+    modes: tuple
+
+
+_MODE = {"RUNTIME": "auto", "ASSUME": "assume", "NEVER": "never"}
+_FACT = {"ONE": 0, "DIV16": 1, "RANGE32": 2}
+
+
+def _decode_type(value):
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return tuple(_decode_type(v) for v in value)
+    if isinstance(value, dict):
+        return tl.pointer_type(_decode_type(value["ptr"]))
+    return tl.dtype(value)
+
+
+def _injected(seed, monkeypatch):
+    modes = _annotation._specialization_modes
+    monkeypatch.setattr(
+        _annotation,
+        "_specialization_modes",
+        lambda value: value.modes if type(value) is _Modes else modes(value),
+    )
+    draws = _json.loads(_Path(_os.environ["INTJ_ORACLE_DRAWS"]).read_text())[str(seed)]
+    extra = {}
+    for name, draw in draws.items():
+        fields = {k: v for k, v in draw.items() if k not in ("kind", "spec")}
+        if "type" in fields:
+            fields["type"] = _decode_type(fields["type"])
+        if draw["kind"] == "constexpr":
+            assert not draw["spec"]
+            extra[name] = Constexpr(**fields)
+            continue
+        if draw["spec"]:
+            entries = [_UNSET] * 3
+            for fact, spec in draw["spec"]:
+                entries[_FACT[fact]] = _MODE[spec]
+            fields["specialize"] = _Modes(tuple(entries))
+        extra[name] = Argument(**fields)
+    return extra
+
+
+def test_one_assumed_under_do_not_specialize_on_alignment(typed, truth):
+    """Task 7's {ONE: ASSUME} on a do_not_specialize_on_alignment parameter."""
+    jit = typed.untyped_dnsa
+    extra = {"n": Argument(specialize=Assume(EqualTo(1)))}
+    launch = make_launcher(jit, extra_annotation=extra, no_gpu=True)
+    _, nparams = launch.__self__.spec_key(0, 7)
+    assert nparams == 0
+''',
+    )
+
+
+def _annotation(tree):
+    edit(
+        tree,
+        "tests/test_annotation.py",
+        append='''
+
+# Task 7 render oracle (Round 9) ------------------------------------------------
+from intj.annotation import Aligned as _Aligned
+
+
+def test_spec_default_never_keys_no_fact(tmp_path):
+    kernel = kernel_with_params(tmp_path, "x")
+    never = intj.make_launcher(
+        kernel, extra_annotation={"x": intj.Argument(specialize=intj.NEVER)}, no_gpu=True
+    )
+    assert len({never.__self__.spec_key(0, value) for value in (1, 16, 17)}) == 1
+    default = intj.make_launcher(kernel, no_gpu=True)
+    assert len({default.__self__.spec_key(0, value) for value in (1, 16, 17)}) == 3
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\\n"],
+    ids=["evaluated", "postponed"],
+)
+def test_tensor_hints_are_ignored(tmp_path, future):
+    """The eight hinted parameters, unhinted."""
+    params = ", ".join(f"p{i}" for i in range(8))
+    kernel = kernel_from_source(
+        tmp_path,
+        future + "import triton\\nimport triton.language as tl\\n\\n"
+        f"@triton.jit\\ndef kernel({params}, z):\\n    pass\\n",
+    )
+    launch = intj.make_launcher(kernel, no_gpu=True)
+    _, nparams = launch.__self__.spec_key(0, *([7] * 8), None)
+    assert nparams == 8
+
+
+def test_verify_annotation_checks_an_assumed_fact(tmp_path):
+    kernel = kernel_with_params(tmp_path, "x")
+    launch = intj.make_launcher(
+        kernel,
+        extra_annotation={
+            "x": intj.Argument(type=tl.int32, specialize=intj.Assume(_Aligned(16)))
+        },
+        verify_annotation=True,
+        no_gpu=True,
+    )
+    launch.__self__.spec_key(0, 32)
+    with pytest.raises(ValueError, match="'x' violates aligned_16"):
+        launch.__self__.spec_key(0, 17)
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\\n"],
+    ids=["evaluated", "postponed"],
+)
+@pytest.mark.parametrize(
+    "hint",
+    range(9),
+    ids=[
+        "optional",
+        "typing-optional",
+        "union",
+        "typing-union",
+        "quoted-optional",
+        "quoted-tensor",
+        "aliased-optional",
+        "aliased-union",
+        "inner-quoted",
+    ],
+)
+def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
+    """Both kernels unhinted, in the hinted test's order."""
+    import torch
+
+    (tmp_path / "hinted").mkdir()
+    (tmp_path / "plain").mkdir()
+    source = "import triton\\n\\n@triton.jit\\ndef kernel(x, n):\\n    pass\\n"
+    hinted = kernel_from_source(tmp_path / "hinted", future + source)
+    plain = kernel_from_source(tmp_path / "plain", source)
+    intj.make_launcher(hinted, no_gpu=True).__self__.check()
+    launch = intj.make_launcher(hinted, no_gpu=True)
+    unhinted = intj.make_launcher(plain, no_gpu=True)
+    for args in ((torch.empty(4), 3), (None, 16), (7, 1)):
+        assert launch(0, 0, 1, *args) is None
+        assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(0, *args)
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\\n"],
+    ids=["evaluated", "postponed"],
+)
+def test_a_hinted_helper_launches_as_the_unhinted_one(tmp_path, future):
+    """Root and helper unhinted, in the hinted test's order."""
+    import torch
+
+    (tmp_path / "hinted").mkdir()
+    (tmp_path / "plain").mkdir()
+    source = (
+        "import triton\\nimport triton.language as tl\\n\\n"
+        "@triton.jit\\ndef helper(v):\\n    return v + 1\\n\\n"
+        "@triton.jit\\ndef kernel(x, o):\\n    tl.store(o, helper(tl.load(x)))\\n"
+    )
+    hinted = kernel_from_source(tmp_path / "hinted", future + source)
+    plain = kernel_from_source(tmp_path / "plain", source)
+    intj.make_launcher(hinted, no_gpu=True).__self__.check()
+    launch = intj.make_launcher(hinted, no_gpu=True)
+    unhinted = intj.make_launcher(plain, no_gpu=True)
+    for args in ((torch.empty(4), torch.empty(4)), (7, 16)):
+        assert launch(0, 0, 1, *args) is None
+        assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(0, *args)
+''',
+    )
+
+
+def _launcher(tree):
+    edit(
+        tree,
+        "tests/test_launcher.py",
+        (
+            '        "plain",\n        "tensor_annotated",\n        "tensor_generic",\n        "optional_annotated",\n        "optional_generic",\n    ],\n)\ndef test_spec_key_is_never_coarser_than_triton(',
+            '        "plain",\n        "plain_generic",\n        "tensor_annotated",\n        "tensor_generic",\n        "optional_annotated",\n        "optional_generic",\n    ],\n)\ndef test_spec_key_is_never_coarser_than_triton(',
+        ),
+        (
+            '    launch = (\n        axpy_launcher\n        if kernel == "plain"\n        else make_launcher(jit, extra_annotation=extra)\n    )\n',
+            "    launch = make_launcher(jit, extra_annotation=extra)  # Task 7: plain too\n",
+        ),
+        append='''
+
+# Task 7 render oracle (Round 9) ------------------------------------------------
+@pytest.mark.parametrize("kernel", [axpy_tensor, axpy_optional])
+def test_tensor_hints_are_ignored_at_launch(kernel):
+    """The unhinted twin's launcher, keyed as the hinted test keys it."""
+    plain = make_launcher(axpy)
+    x = torch.randn(64, device="cuda")
+    y = torch.nn.Parameter(torch.randn(64, device="cuda"))
+    o = torch.empty(64, device="cuda")
+    plain(0, 0, 1, x, y, o, 64, 2.0, True, None, 64)
+    torch.testing.assert_close(o, 2.0 * x + y.detach())
+    device = torch.cuda.current_device()
+    for args in (
+        (x, y, o, 64, 2.0, True, None, 64),
+        (x, 16, o, 64, 2.0, False, None, 64),
+    ):
+        plain.__self__.spec_key(device, *args)
+
+
+_PLAIN_STORE = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def scale(v, n):
+    return v * n
+
+
+@triton.jit
+def hinted_store(o, x, n, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    tl.store(o + i, scale(tl.load(x + i), n))
+"""
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\\n"],
+    ids=["evaluated", "postponed"],
+)
+def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
+    """The hinted store kernel, unhinted, under its module and name."""
+    path = tmp_path / "hinted_store.py"
+    path.write_text(future + _PLAIN_STORE)
+    spec = importlib.util.spec_from_file_location("hinted_store", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    o = torch.empty_like(x)
+    launch = make_launcher(module.hinted_store)
+    launch(*_gpu_controls(), o, x, 3.0, 16)
+    torch.testing.assert_close(o, x * 3.0)
+''',
+    )
+
+
+if __name__ == "__main__":
+    command, *rest = sys.argv[1:]
+    if command == "tree":
+        make(Path(rest[0]))
+    elif command == "select":
+        print(SELECT)
+    elif command == "manifest":
+        sys.stdout.write(manifest(Path(rest[0])))
+    else:
+        sys.exit("usage: make_oracle.py tree TREE | select | manifest DIR")

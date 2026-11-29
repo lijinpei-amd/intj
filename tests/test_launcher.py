@@ -3817,9 +3817,14 @@ import triton
 import triton.language as tl
 
 @triton.jit
+def scale(v: Optional[tl.tensor], n):
+    return v * n
+
+
+@triton.jit
 def hinted_store(o: {o}, x: {x}, n, BLOCK: tl.constexpr):
     i = tl.arange(0, BLOCK)
-    tl.store(o + i, tl.load(x + i) * n)
+    tl.store(o + i, scale(tl.load(x + i), n))
 """
 
 
@@ -3829,7 +3834,10 @@ def hinted_store(o: {o}, x: {x}, n, BLOCK: tl.constexpr):
     ids=["evaluated", "postponed"],
 )
 def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
-    """Triton's own walk refuses these hints; intj compiles and launches past them."""
+    """Triton's own walk refuses these hints; intj compiles and launches past them.
+
+    The hinted helper `scale` compiles from its own hint-free view too.
+    """
     import importlib.util
 
     path = tmp_path / "hinted_store.py"
@@ -3849,7 +3857,8 @@ def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
     launch = make_launcher(kernel)
     launch(*_gpu_controls(), o, x, 3.0, 16)
     torch.testing.assert_close(o, x * 3.0)
-    assert kernel.hash is None  # intj walked and compiled its own view
+    # intj walked and compiled its own views
+    assert kernel.hash is None and module.scale.hash is None
 
 
 @pytest.mark.parametrize("kernel", [axpy_tensor, axpy_optional])

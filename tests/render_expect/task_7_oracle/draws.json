@@ -1,0 +1,227 @@
+{
+ "0": {
+  "D": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "E": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "a": {
+   "kind": "argument",
+   "spec": [
+    [
+     "RANGE32",
+     "ASSUME"
+    ]
+   ]
+  },
+  "b": {
+   "kind": "argument",
+   "spec": []
+  },
+  "c": {
+   "kind": "argument",
+   "spec": [
+    [
+     "DIV16",
+     "ASSUME"
+    ]
+   ]
+  },
+  "d": {
+   "kind": "argument",
+   "spec": [],
+   "type": "uint8"
+  },
+  "e": {
+   "kind": "argument",
+   "spec": [],
+   "type": "int8"
+  },
+  "f": {
+   "kind": "argument",
+   "spec": [],
+   "type": [
+    "int32",
+    "fp32"
+   ]
+  }
+ },
+ "1": {
+  "C": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "D": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "E": {
+   "kind": "constexpr",
+   "spec": [],
+   "type": "fp64"
+  },
+  "b": {
+   "kind": "argument",
+   "spec": [
+    [
+     "ONE",
+     "NEVER"
+    ]
+   ]
+  },
+  "c": {
+   "kind": "argument",
+   "spec": [],
+   "type": "int8"
+  },
+  "d": {
+   "kind": "argument",
+   "spec": [
+    [
+     "ONE",
+     "NEVER"
+    ]
+   ],
+   "type": [
+    "int32",
+    "fp32"
+   ]
+  },
+  "e": {
+   "kind": "argument",
+   "spec": [],
+   "type": "int64",
+   "value": 0
+  },
+  "f": {
+   "kind": "argument",
+   "spec": [
+    [
+     "DIV16",
+     "NEVER"
+    ],
+    [
+     "RANGE32",
+     "NEVER"
+    ]
+   ],
+   "type": {
+    "ptr": "fp32"
+   }
+  }
+ },
+ "2": {
+  "C": {
+   "kind": "constexpr",
+   "spec": [],
+   "type": [
+    "int8",
+    "int64"
+   ]
+  },
+  "D": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "E": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "a": {
+   "kind": "argument",
+   "spec": [
+    [
+     "ONE",
+     "NEVER"
+    ],
+    [
+     "DIV16",
+     "NEVER"
+    ],
+    [
+     "RANGE32",
+     "NEVER"
+    ]
+   ]
+  },
+  "b": {
+   "kind": "argument",
+   "spec": []
+  },
+  "c": {
+   "kind": "argument",
+   "spec": []
+  },
+  "d": {
+   "kind": "argument",
+   "spec": []
+  },
+  "e": {
+   "kind": "argument",
+   "spec": []
+  },
+  "f": {
+   "kind": "argument",
+   "spec": [],
+   "type": "uint64"
+  }
+ },
+ "3": {
+  "C": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "D": {
+   "kind": "constexpr",
+   "spec": [],
+   "type": [
+    "int16",
+    "int32"
+   ]
+  },
+  "E": {
+   "kind": "constexpr",
+   "spec": []
+  },
+  "a": {
+   "kind": "argument",
+   "spec": [],
+   "type": "fp32"
+  },
+  "b": {
+   "kind": "argument",
+   "spec": [
+    [
+     "ONE",
+     "ASSUME"
+    ]
+   ],
+   "type": [
+    {
+     "ptr": "fp32"
+    },
+    "int32"
+   ]
+  },
+  "c": {
+   "kind": "argument",
+   "spec": [],
+   "type": null
+  },
+  "e": {
+   "kind": "argument",
+   "spec": [],
+   "type": "uint8"
+  },
+  "f": {
+   "kind": "argument",
+   "spec": [],
+   "type": {
+    "ptr": "fp32"
+   }
+  }
+ }
+}
