@@ -9,6 +9,19 @@ the new configuration, normalized the same way: those renders come from
 oracle dumps named in `INTJ_RENDER_ORACLE` (directories, `:`-separated), made by
 running the Task 3 tests against the parent product, and, for the five direct
 backend builds that use removed internals, the parent test with the device keyed.
+
+How the oracles were made (Round 4), both on the parent tree 8ad36c7:
+
+- hybrid: a worktree at 8ad36c7 with `tests/` and `benchmarks/` checked out from
+  the Task 3 commit (c919d97), then
+  `INTJ_RENDER_DUMP=<hybrid> PYTHONPATH=$tree:$tree/tests gpu-lock.sh python -m
+  pytest -p render_dump tests -q -rs -p no:cacheprovider
+  --continue-on-collection-errors` (814 passed, 27 failed on removed internals);
+- backend: a worktree at 8ad36c7 whose `tests/test_launcher.py` has
+  `test_bind_device_cuda_template_backend_branches_compile` renamed to
+  `test_template_backend_branches_compile` and its two `DeviceBinding.FIXED` turned
+  into `DeviceBinding.NOT_FIXED`, run alone under the same capture (its five renders;
+  the test then fails only on its fixed-device `device_symbol` assertion).
 """
 
 from __future__ import annotations
@@ -86,7 +99,8 @@ ONLY_OLD = (
     *(rf"^tests_{f}\.py_({'|'.join(names)})_" for f, names in _DELETED.items()),
     # dropped parametrizations of kept tests
     r"^tests_test_launcher\.py_test_repeated_key_uses_last_lookup_before_hash_True_",
-    r"^tests_test_launcher\.py_test_bind_device_retry_and_reentrant_miss_True_",
+    # has_key=False: the deleted keyless Argument(specialize=NEVER) launcher
+    r"^tests_test_launcher\.py_test_bind_device_retry_and_reentrant_miss_False_",
     r"^tests_test_launcher\.py_test_bound_launchers_are_fastcall_builtins_",
     r"^tests_test_launcher\.py_test_checked_failures_precede_cold_and_hot_lookup_.*-True_",
     r"^tests_test_launcher\.py_test_spec_key_is_never_coarser_than_triton_.*-bind_device_",
@@ -116,7 +130,8 @@ _RENAMES = (
         rf"{_L}test_repeated_key_uses_last_lookup_before_hash__",
     ),
     (
-        rf"^{_L}test_bind_device_retry_and_reentrant_miss_False___",
+        # has_key=True carries the Constexpr(type=tl.int32) map the plan keeps
+        rf"^{_L}test_bind_device_retry_and_reentrant_miss_True___",
         rf"{_L}test_retry_and_reentrant_miss__",
     ),
     (

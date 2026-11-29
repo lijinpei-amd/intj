@@ -3444,6 +3444,16 @@ def test_device_only_key_compiler_input_invariant(
         # every accepted call, the hit included
         assert compiler_input(value) == calls[0][1] == expected
         assert calls == [(bytes(8), expected)]
+    if no_gpu:  # any ordinal is a host device: each keys apart, 256 is refused
+        for device in (1, 255):
+            assert native(device, 0, 1, values[0]) is None
+        assert [key for key, _ in calls] == [
+            bytes(8),
+            b"\x01" + bytes(7),
+            b"\xff" + bytes(7),
+        ]
+        with pytest.raises(TypeError, match="device"):
+            native(256, 0, 1, values[0])
 
 
 @pytest.mark.parametrize(

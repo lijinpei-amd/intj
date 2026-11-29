@@ -86,8 +86,8 @@ Everything backend-specific lives in a `Backend` subclass in `backend.py`
 a subclass plus `register()`.
 
 `no_gpu=True` is one more backend, not a mode: `HostBackend` (`HOST`, never
-registered) is a fake driver whose launch and device lookup are no-op exports of
-`_intj_launcher_base`, so a host module renders and runs the same C as a GPU one.
+registered) is a fake driver whose launch and error-string calls are no-op exports
+of `_intj_launcher_base`, so a host module renders and runs the same C as a GPU one.
 `backend.select` is the one place a build reads `no_gpu`; past it, "no triton
 target" is what says nothing compiles.
 
