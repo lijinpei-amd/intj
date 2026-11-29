@@ -1,13 +1,15 @@
-/* What the hash map behind `kernel_cache=` costs, without the last-key shortcut.
+/* What intj's kernel-cache table costs, without the one-entry memo.
  *
- * Built once per backend, since INTJ_CACHE_* picks the implementation at
- * compile time and all three define `intj_cache`.  `tests/test_kernel_cache.py`
- * does the building and runs whichever backends are available.
+ * Built by hand, once per key length (1, 2 and 5 below), with google/benchmark
+ * installed or built at $GBENCH:
  *
- *   g++ -O3 -DNDEBUG -DINTJ_CACHE_INTJ -DINTJ_TORCH_ACCESS_RUNTIME_SHIM -DINTJ_NWORDS=5 \
- *       -DINTJ_CPYTHON_STATIC_COMPILE_HEADER='"cpython_abi.h"' -I intj/python_intf \
- *       -I intj/runtime $(python3-config --includes) tests/bench_kernel_cache.cpp \
- *       -lbenchmark -lpython3.12 -o bench
+ *   g++ -O3 -falign-loops=64 -DNDEBUG -std=c++20 -DINTJ_NWORDS=5 \
+ *       -I intj/runtime $(python3-config --includes) -I $GBENCH/include \
+ *       tests/bench_kernel_cache.cpp -L $GBENCH/build/src -lbenchmark -lpthread \
+ *       $(python3-config --ldflags --embed) -o /tmp/bench_kernel_cache
+ *
+ * `-falign-loops=64`: rows are 1-3 ns, and without it an unrelated edit moves
+ * a miss row by up to 1 ns through loop placement alone.
  *
  * The workload is a key of INTJ_NWORDS uint64 words, insert-only, ~100% map
  * hit, and the hash already computed by the caller -- which is why the
@@ -45,15 +47,9 @@
 static void release(intj_kernel *) {}
 INTJ_DEFINE_CACHE(intj_kernel)
 /* key words, a hash only above two words, the record: 32/40/72 bytes */
-#ifdef INTJ_CACHE_INTJ
 static_assert(sizeof(intj_cache_slot) ==
                   8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
               "slot layout");
-#endif
-
-#ifndef INTJ_CACHE_NAME
-#define INTJ_CACHE_NAME "unknown"
-#endif
 
 namespace {
 
@@ -106,7 +102,6 @@ void hit(benchmark::State &state) {
       state.SkipWithError("lookup returned the wrong kernel");
   }
   intj_cache_free(&cache, release);
-  state.SetLabel(INTJ_CACHE_NAME);
 }
 
 /* A key that is absent: what a launch pays before it compiles. */
@@ -139,11 +134,9 @@ void miss(benchmark::State &state) {
       state.SkipWithError("a key that was never inserted was found");
   }
   intj_cache_free(&cache, release);
-  state.SetLabel(INTJ_CACHE_NAME);
 }
 
-/* The hash itself: the launcher computes it on a last-key miss, and only tsl
- * can be handed the result, so this is the floor the other two cannot reach. */
+/* The hash itself: what a lookup computes when the memo misses. */
 void hash_only(benchmark::State &state) {
   auto keys = make_keys(8);
   int i = 0;
@@ -151,7 +144,6 @@ void hash_only(benchmark::State &state) {
     uint64_t h = intj_hash(keys[i++ & 7].data());
     benchmark::DoNotOptimize(h);
   }
-  state.SetLabel(INTJ_CACHE_NAME);
 }
 
 } // namespace

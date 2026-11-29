@@ -114,11 +114,6 @@ class RenderKey:
     error_symbol: str
     error_style: str  # "return" | "outparam"
     torch_access_mode: str  # resolved TorchAccessMode value
-    kernel_cache: str  # KernelCache value: which hash map holds the kernels
-    #: where that map comes from, when it is not intj's own. In the digest
-    #: because the module is built against it.
-    cache_include_dirs: tuple[str, ...]
-    cache_archives: tuple[str, ...]
     #: STATIC_COMPILE only: what the binary was compiled against -- the full
     #: `torch.__version__`, since a nightly or a patch release can move what the
     #: headers declare. The other modes discover everything at load, so their

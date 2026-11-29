@@ -354,7 +354,6 @@ def make_launcher(
             types or specialization facts, or bakes values.
         torch_access_mode: How the module reads a tensor; None selects
             automatically. See `TorchAccessMode`.
-        kernel_cache: The hash map behind the kernel cache; see `KernelCache`.
         no_gpu: Decode and cache on the host without compiling or launching a
             GPU kernel.
         verify_annotation: Check declared types, ranges and assumed facts;

@@ -1,7 +1,6 @@
 # Every test that needs no GPU: the files below, minus tests marked `gpu`
 # (ci/AGENTS.md). Without triton (the py3.8 and py3.9 cells) only the
-# triton-free files run. test_kernel_cache.py stays out: its TSL/ABSL cases
-# download their pinned trees, and abseil needs cmake.
+# triton-free files run.
 . "$(dirname "$0")/env.sh"
 run() { py -m pytest -q -p no:cacheprovider -m 'not gpu' "${@/#/$ROOT/tests/}"; }
 # Apart: importing triton turns the GIL back on, and test_runtime.py checks

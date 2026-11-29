@@ -1,5 +1,5 @@
 /* Kernel-cache maps: the key hash, intj's open-addressed map instantiated per
- * key width and value type, and the swappable kernel cache.
+ * key width and value type, and the kernel cache built on it.
  *
  * Values live in the map.  A rehash moves them, so a `V *` from a lookup or put
  * is valid until the next put into that map.  A launch holds the module's read
@@ -218,93 +218,6 @@ static inline int intj_kernel_live(const intj_kernel *k) {
     PyMem_RawFree(slots);                                                      \
   }
 
-/* The kernel cache behind one interface, so the entry template never names an
- * implementation.  INTJ_CACHE_{INTJ,TSL,ABSL} selects it; the last two are C++
- * and force the module to be compiled as C++.  `intj_cache` is POD in every
- * mode -- it lives in zeroed module state -- so the C++ maps are held by
- * pointer.  Only tsl takes the precomputed hash; abseil re-computes it, which
- * is the measured cost of that option. */
-#if defined(INTJ_CACHE_TSL) || defined(INTJ_CACHE_ABSL)
-
-#include <new>
-#if defined(INTJ_CACHE_TSL)
-#include <tsl/robin_map.h>
-#define INTJ_CACHE_MAP(V) tsl::robin_map<intj_key, V, intj_key_hash>
-#define INTJ_CACHE_FIND(map, key, h) (map)->find((key), (size_t)(h))
-#else
-#include <absl/container/flat_hash_map.h>
-#define INTJ_CACHE_MAP(V) absl::flat_hash_map<intj_key, V, intj_key_hash>
-#define INTJ_CACHE_FIND(map, key, h) ((void)(h), (map)->find(key))
-#endif
-
-struct intj_key {
-  uint64_t w[INTJ_NWORDS];
-  bool operator==(const intj_key &o) const {
-    return memcmp(w, o.w, sizeof(w)) == 0;
-  }
-};
-
-struct intj_key_hash {
-  using is_avalanching = void; /* wyhash output: no further mixing wanted */
-  size_t operator()(const intj_key &k) const { return (size_t)intj_hash(k.w); }
-};
-
-/* Entries are const_cast back to V: tsl hands out const pairs so the key
- * cannot change, but the stored object itself is not const. */
-#define INTJ_DEFINE_CACHE(V)                                                    \
-  typedef INTJ_CACHE_MAP(V) intj_cache_map;                                     \
-  typedef intj_cache_map::value_type intj_cache_entry;                          \
-  typedef struct {                                                              \
-    intj_cache_map *map;                                                        \
-    const intj_cache_entry *last;                                               \
-  } intj_cache;                                                                 \
-  static inline int intj_cache_init(intj_cache *c) {                            \
-    c->map = new (std::nothrow) intj_cache_map();                               \
-    c->last = NULL;                                                             \
-    return c->map ? 0 : -1;                                                     \
-  }                                                                             \
-  static INTJ_ALWAYS_INLINE V *intj_cache_get(const intj_cache *c,              \
-                                              const uint64_t *k, uint64_t h) {  \
-    auto it = INTJ_CACHE_FIND(c->map, *(const intj_key *)k, h);                 \
-    return it == c->map->end() ? NULL : const_cast<V *>(&it->second);           \
-  }                                                                             \
-  static INTJ_ALWAYS_INLINE V *intj_cache_lookup(intj_cache *c,                 \
-                                                 const uint64_t *k) {           \
-    const intj_cache_entry *e = INTJ_MEMO_LOAD(&c->last);                       \
-    if (e && memcmp(e->first.w, k, sizeof(e->first.w)) == 0)                    \
-      return const_cast<V *>(&e->second);                                       \
-    auto it = INTJ_CACHE_FIND(c->map, *(const intj_key *)k, intj_hash(k));      \
-    if (it == c->map->end())                                                    \
-      return NULL;                                                              \
-    e = &*it;                                                                   \
-    INTJ_MEMO_STORE(&c->last, e);                                               \
-    return const_cast<V *>(&e->second);                                         \
-  }                                                                             \
-  /* The maps throw where intj returns, and an exception reaching CPython's   \
-   * C frames is std::terminate, so the throw stops here. */ \
-  static inline V *intj_cache_put(intj_cache *c, const uint64_t *k,             \
-                                  const V *val) {                               \
-    try {                                                                       \
-      auto r = c->map->insert(intj_cache_entry(*(const intj_key *)k, *val));    \
-      INTJ_MEMO_STORE(&c->last, (const intj_cache_entry *)NULL);                \
-      return const_cast<V *>(&r.first->second);                                 \
-    } catch (...) {                                                             \
-      return NULL;                                                              \
-    }                                                                           \
-  }                                                                             \
-  static inline void intj_cache_free(intj_cache *c, void (*release)(V *)) {     \
-    intj_cache_map *map = c->map;                                               \
-    c->map = NULL;                                                              \
-    c->last = NULL;                                                             \
-    if (!map)                                                                   \
-      return;                                                                   \
-    for (auto &e : *map)                                                        \
-      release(const_cast<V *>(&e.second));                                      \
-    delete map;                                                                 \
-  }
-
-#else /* INTJ_CACHE_INTJ */
-
+/* The kernel cache: intj's own table at the module's key width, behind the
+ * `intj_cache_{init,lookup,get,put,free}` interface the entry template uses. */
 #define INTJ_DEFINE_CACHE(V) INTJ_DEFINE_MAP(intj_cache, INTJ_NWORDS, V, 16)
-
-#endif

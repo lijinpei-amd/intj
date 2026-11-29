@@ -3,7 +3,6 @@
 Exports:
     make_launcher: builds a launcher for a kernel.
     MakeLauncherOption: every make_launcher keyword, as one value.
-    KernelCache: the kernel cache backend selection.
     TorchAccessMode: how generated code reads torch tensors.
     ClassGlobalWarning: the warning for class-valued globals.
     Annotation, Argument, Constexpr, SpecializationPolicy, AUTO, NEVER, Assume,
@@ -31,7 +30,6 @@ from .annotation import (
     PointerRange,
     SpecializationPolicy,
 )
-from .kernel_cache import KernelCache
 from .launcher import make_launcher
 from .plan import ClassGlobalWarning
 from .options import MakeLauncherOption
@@ -55,7 +53,6 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
-    "KernelCache",
     "TorchAccessMode",
     "make_launcher",
     "MakeLauncherOption",

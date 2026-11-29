@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from triton.compiler import CompiledKernel
 
-from intj import KernelCache, compiler, make_launcher
+from intj import compiler, make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
 from intj.render import module as render_module
 
@@ -91,11 +91,7 @@ def test_compiled_grid_returns_cached_kernel():
     assert x.item() == 13
 
 
-def test_return_compiled_refuses_host_mode_before_provision(monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail("host return mode reached provisioning")
-
-    monkeypatch.setattr("intj.render.deps.provision", forbidden)
+def test_return_compiled_refuses_host_mode():
     with pytest.raises(UnsupportedKernel, match="return_compiled.*GPU"):
         make_launcher(store_value, no_gpu=True, return_compiled=True).__self__.check()
 
@@ -221,11 +217,10 @@ def test_ordinary_compiler_cache_dies_with_its_launcher(monkeypatch):
     assert kernels[1]() is None
 
 
-@pytest.mark.parametrize("cache", list(KernelCache), ids=lambda cache: cache.value)
-def test_launcher_cache_compiled_reference_is_gc_traversed(monkeypatch, cache):
+def test_launcher_cache_compiled_reference_is_gc_traversed(monkeypatch):
 
     monkeypatch.setattr(render_module, "_LOADED", {})
-    launch = make_launcher(gc_cycle_store, kernel_cache=cache, return_compiled=True)
+    launch = make_launcher(gc_cycle_store, return_compiled=True)
     module = module_of(launch)
     module_ref = weakref.ref(module)
 
@@ -366,14 +361,13 @@ int traverse_count_without_memory(PyObject *owner, PyObject *trigger) {
     return lib
 
 
-@pytest.mark.parametrize("cache", list(KernelCache), ids=lambda cache: cache.value)
 def test_cache_traversal_survives_no_memory_and_a_visitor_that_reenters(
-    traversal_helpers, cache
+    traversal_helpers,
 ):
     x = torch.zeros(1, device="cuda", dtype=torch.int32)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
-    native = make_launcher(gc_resize_store, kernel_cache=cache, return_compiled=True)
+    native = make_launcher(gc_resize_store, return_compiled=True)
     owner = native.__self__
 
     def launch(value):

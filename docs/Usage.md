@@ -3,7 +3,7 @@
 ## `make_launcher`
 
 ```python
-from intj import KernelCache, TorchAccessMode, make_launcher
+from intj import TorchAccessMode, make_launcher
 
 launcher = make_launcher(
     jit_func,              # a @triton.jit function, positional; omit it for a decorator
@@ -15,7 +15,6 @@ launcher = make_launcher(
     grid_py=None,          # Python callback evaluated on each launch
     extra_annotation=None, # parameter name -> annotation or shorthand
     torch_access_mode=None, # automatic; pass a TorchAccessMode to select one
-    kernel_cache=KernelCache.INTJ,
     no_gpu=False,          # host decode/cache path, without GPU work
     verify_annotation=False,
     return_compiled=False, # return the cached Triton CompiledKernel
@@ -179,19 +178,6 @@ version changes, pre-release and local parts included) or `INTERPRETER`
 (through Python calls; slowest). None
 selects `STATIC_COMPILE` if a C++ compiler and torch's headers are present,
 else `RUNTIME_SHIM` if the running torch is verified, else `INTERPRETER`.
-
-#### `kernel_cache`
-
-The hash map behind the kernel cache, as an `intj.KernelCache`: `INTJ`
-(default, intj's own table), `TSL` (`tsl::robin_map`) or `ABSL`
-(`absl::flat_hash_map`). `TSL` and `ABSL` compile the module as C++, and are
-downloaded at a pinned version (abseil also built) into
-`$TRITON_HOME/.triton/intj/deps/` on first use; `python -m intj.kernel_cache
-all` does that ahead of time, and `--force` reinstalls, renaming the old tree
-away before deleting it so no launcher sees it half-deleted. Unpacking needs
-`tarfile` extraction filters (Python 3.8.17, 3.9.17, 3.10.12, 3.11.4, 3.12 or
-later); an older interpreter refuses `TSL` and `ABSL` with `UnsupportedKernel`
-(tested by removing the filters, untested on such an interpreter).
 
 #### `no_gpu`
 

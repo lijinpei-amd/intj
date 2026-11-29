@@ -31,7 +31,6 @@ from ..torch_intf.torch_abi import (
     supported_versions,
     torch_version,
 )
-from . import deps
 from .build import (
     CppExtensionUnavailable,
     compiler_identity,
@@ -78,9 +77,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         )
     layout = b.layout
     params = layout.params
-    # check() provisioned already: this is the idempotent, no-network
-    # lookup of the toolchain it installed
-    cache_toolchain = deps.provision(b.option.kernel_cache)
     # the kernel's own name, unless python allows something C does not
     module_name = b.jit_func.__name__
     if not (module_name.isidentifier() and module_name.isascii()):
@@ -109,9 +105,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         torch_access_mode="",
         torch_version=None,
         cxx_abi=None,
-        kernel_cache=b.option.kernel_cache.value,
-        cache_include_dirs=cache_toolchain.include_dirs,
-        cache_archives=cache_toolchain.archives,
         python_version=cpython_abi.python_version(),
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         cpython_static_compile_header=_verified_cpython_header(),

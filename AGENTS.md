@@ -28,13 +28,12 @@ stay in `python_intf/` and `torch_intf/`. Run tools with `python -m intj.tools.<
 - `context.py`: `RenderContext.from_key(key)`, what the template renders from.
 - `entry.c.jinja`: the rendered entry point.
 - `build.py`: build flags, compiling, and loading the `.so`.
-- `deps.py`: pinned kernel-cache dependencies, provisioning, and installer CLI.
 - `module.py`: assembling the key, ABI checks, and the per-process
   loaded-module cache.
 
-`plan.py` runs every GPU-free check, in a fixed refusal order with provisioning
-last, and returns the `BuildPlan` a build needs: the resolved option plus what
-is derived from it (key layout, one `Grid`).
+`plan.py` runs every GPU-free check, in a fixed refusal order, and returns the
+`BuildPlan` a build needs: the resolved option plus what is derived from it (key
+layout, one `Grid`).
 `launcher.py` owns the launcher object, `make_launcher` and the compile
 callback; it passes its C stub to `module.py` for module initialization. `compiler.py` turns a
 cache miss into the record C launches (`KernelCompiler`), and is the one place
@@ -47,11 +46,8 @@ table (`KNOBS`, read by every launcher), parameter-fed
 and forbidden options, the Triton compile hooks intj refuses (`COMPILE_HOOKS`),
 and `resolve`, the one merge (base, then a call's
 overlay, then knobs) and canonicalization every compile and module key goes
-through. Checked dependency provisioning is in `render/deps.py`, and
-`UnsupportedKernel` in `errors.py` (re-exported by `launcher.py`, as is
+through. `UnsupportedKernel` is in `errors.py` (re-exported by `launcher.py`, as is
 `override_compile`).
-`kernel_cache.py` holds the public `KernelCache` enum and delegates its CLI to
-`render/deps.py`.
 
 **`RenderContext` computes, the template writes C.** Every count, offset, slot, flag
 and choice (which decoder, which checks, the order of type tests) is a
@@ -145,35 +141,22 @@ are unaffected; replacing an override keeps the private compiler alive.
 Rendered modules hold no Python compiler or compiled-kernel cache. A cache hit
 skips this method.
 
-## The kernel cache is swappable, and intj's own is the default
+## The kernel cache is one interface over intj's own table
 
 `intj_cache_{init,lookup,get,put,free}`, instantiated by
 `INTJ_DEFINE_CACHE(V)` in `runtime/intj_map.h`, is the whole interface; the entry
-template never names an implementation. Every backend stores records by value,
+template never names the table behind it. Records are stored by value,
 so a record pointer is valid only while the launcher's read lock is held; `lookup`
-checks a one-entry memo before hashing or probing, and a put clears it. A
-backend owns the records it is given (`intj_cache_free` hands each to a release
-function) and must not let an exception escape -- the C++ maps throw where intj
-returns NULL. GC never iterates a backend: a stored record's references are
+checks a one-entry memo before hashing or probing, and a put clears it. The
+cache owns the records it is given (`intj_cache_free` hands each to a release
+function). GC never iterates the cache: a stored record's references are
 listed in the launcher's `intj_refs` (`runtime/intj_runtime.h`), whose
 traverse cannot fail. Every value stored by `INTJ_DEFINE_MAP` must read as occupied
 (`block_dim >= 1`); a zeroed slot is what "empty" means,
 so a value type or insert path that can store all-zero-but-live breaks every
-map. Map-only
-numbers live in `tests/bench_kernel_cache.cpp`; add a backend there when you add
-one. `benchmarks/bench_launch.py --last-key` measures the full host launch path.
-
-A backend's library is downloaded at a pinned version and checksum into
-`$TRITON_HOME/.triton/intj/deps/`, never taken from the host: what a module was
-built against has to be a property of intj's cache, or the same digest means
-different binaries on two machines. A launcher's `check()` provisions on
-demand, once, after every GPU-free refusal it could have made instead
-(target-dependent ones wait for the build), and announces it on stderr;
-`python -m intj.kernel_cache <name>` does the same thing ahead of time. A flock
-keeps it to one installer per machine, and a tree is only visible to
-`toolchain_for` once it is complete, and renamed out of its sight before it is
-deleted. Anything that reaches the network belongs
-on that slow path, never on a launch.
+map. Map-only numbers come from `tests/bench_kernel_cache.cpp`, built by hand
+(the command is in its header). `benchmarks/bench_launch.py --last-key`
+measures the full host launch path.
 
 ## triton and torch are imported on first use, through `_imports`
 

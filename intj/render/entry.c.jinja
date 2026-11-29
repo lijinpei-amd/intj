@@ -55,11 +55,9 @@ static void intj_final_release(intj_final *f) {
 }
 
 INTJ_DEFINE_CACHE(intj_final)
-#ifdef INTJ_CACHE_INTJ
 /* the key, the hash above two words, and the record with no padding */
 static_assert(sizeof(intj_cache_slot) == 8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
               "kernel-cache slot layout");
-#endif
 
 #include "intj_runtime.h"
 static_assert(sizeof(intj_cache) <= sizeof(((intj_bound_launcher *)0)->cache),

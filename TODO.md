@@ -21,7 +21,7 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   of `ml_meth`, which x86-64 orders. Recheck (or have the entry fall back to an
   acquire reload of `state`) when ARM64 is supported.
 - **`noexcept` at the CPython boundary in C++ builds.** STATIC_COMPILE tensor
-  access and non-intj cache backends compile the extension as C++. An
+  access compiles the extension as C++. An
   exception escaping `entry` into CPython's C frames is UB; `INTJ_NOEXCEPT` on the
   functions CPython calls turns that into a deterministic `std::terminate`. This is
   *not* a performance item:

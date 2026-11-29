@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from .. import _imports, launcher_base
-from ..kernel_cache import KernelCache
 from ..errors import UnsupportedKernel
 from ..torch_intf.torch_abi import TorchAccessMode
 from .context import render
@@ -322,41 +321,22 @@ def digest_flags(key: RenderKey) -> dict[str, Any]:
     module builds fine and then fails at import with an undefined
     `throw_data_ptr_access_error`.  libtorch_cpu and libtorch_python are *not*
     needed.
-
-    A kernel cache other than intj's is a C++ map, so it drags the whole module
-    into C++ even where the tensor reader would not have.
     """
-    torch_static_compile = key.torch_access_mode == TorchAccessMode.STATIC_COMPILE.value
-    cxx_cache = key.kernel_cache != KernelCache.INTJ.value
-    # No -falign-loops=64 (tests/test_kernel_cache.py uses it): measured
+    # No -falign-loops=64 (tests/bench_kernel_cache.cpp builds with it): measured
     # 2026-09-27, it leaves the launch path's instruction count unchanged -- the
     # memo-hit path runs no loop -- and moves rows +-1 ns either way by layout
     # alone.
     flags: dict[str, Any] = {
-        "include_dirs": [str(RUNTIME), str(PYTHON_INTF), *key.cache_include_dirs],
-        "ccflags": [
-            _headers_flag(key),
-            f"-DINTJ_CACHE_{key.kernel_cache.upper()}",
-        ],
+        "include_dirs": [str(RUNTIME), str(PYTHON_INTF)],
+        "ccflags": [_headers_flag(key)],
     }
-    if key.cache_archives:
-        # abseil's own link order is not intj's to encode, so the archives go in
-        # a group and the linker sorts it out.
-        flags["ccflags"] += [
-            "-Wl,--start-group",
-            *key.cache_archives,
-            "-Wl,--end-group",
-        ]
-    if not torch_static_compile and not cxx_cache:
+    if key.torch_access_mode != TorchAccessMode.STATIC_COMPILE.value:
         return {"language": "c", **flags}
 
     flags["language"] = "c++"
     # triton puts its own -std=c++17 early and appends ccflags last, so this
     # wins.  torch >= 2.14 needs c++20 to compile warning-clean.
     flags["ccflags"][:0] = ["-std=c++20", "-fvisibility=hidden"]
-    if not torch_static_compile:
-        return flags
-
     libs = cxx_lib_dirs()
     assert libs is not None, "check() validated this"
     flags["library_dirs"] = list(libs)

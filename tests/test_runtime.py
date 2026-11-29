@@ -29,7 +29,6 @@ import struct
 import subprocess
 import sys
 import sysconfig
-import tarfile
 import threading
 import time
 import weakref
@@ -327,9 +326,6 @@ def _key(mode: TorchAccessMode, driver_path: str = "") -> RenderKey:
         error_symbol="stub_error",
         error_style="return",
         torch_access_mode=mode.value,
-        kernel_cache="intj",
-        cache_include_dirs=(),
-        cache_archives=(),
         torch_version=torch_version() if static else None,
         cxx_abi=render_module._cxx_abi() if static else None,
         python_version=cpython_abi.python_version(),
@@ -1674,95 +1670,3 @@ def test_miss_gets_the_device_then_the_arguments(built, stub_module):
     public = args[len(_CALL) :]
     assert len(calls[0][1]) == len(public)
     assert all(got is passed for got, passed in zip(calls[0][1], public))
-
-
-@pytest.fixture
-def fake_tsl(tmp_path, monkeypatch):
-    """Points KernelCache.TSL at a local tarball, unpacked into `tmp_path/deps`."""
-    import hashlib
-
-    from intj.kernel_cache import KernelCache
-    from intj.render import deps
-
-    tree = tmp_path / "src" / "robin-map-1.0"
-    for header in ("robin_map.h", "robin_set.h"):
-        (tree / "include" / "tsl").mkdir(parents=True, exist_ok=True)
-        (tree / "include" / "tsl" / header).write_text("")
-    archive = tmp_path / "robin-map-1.0.tar.gz"
-    with tarfile.open(archive, "w:gz") as tar:
-        tar.add(tree, arcname=tree.name)
-    monkeypatch.setitem(
-        deps._SOURCES,
-        KernelCache.TSL,
-        deps.Dependency(
-            version="1.0",
-            url=archive.as_uri(),
-            sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
-            marker="include/tsl/robin_map.h",
-            include="include",
-        ),
-    )
-    monkeypatch.setattr(deps, "_deps_root", lambda: tmp_path / "deps")
-    monkeypatch.setattr(deps, "_INSTALL_FAILED", {})
-    return KernelCache.TSL
-
-
-_FILTERS = pytest.mark.skipif(
-    not hasattr(tarfile, "data_filter"), reason="tarfile has no extraction filters"
-)
-
-
-@_FILTERS
-def test_kernel_cache_installs_and_reinstalls(fake_tsl):
-    from intj.render import deps
-
-    assert deps.toolchain_for(fake_tsl) is None
-    first = deps.provision(fake_tsl)
-    assert pathlib.Path(first.include_dirs[0], "tsl", "robin_map.h").exists()
-    assert deps.install(fake_tsl, force=True) == first
-    # nothing but the tree and the lock: discarded trees leave no scratch behind
-    assert sorted(p.name for p in deps._deps_root().iterdir()) == [
-        ".tsl.lock",
-        "tsl-1.0",
-    ]
-
-
-@_FILTERS
-def test_force_reinstall_never_shows_a_half_deleted_tree(fake_tsl, monkeypatch):
-    """`toolchain_for` reads without the lock, so a tree must vanish at once."""
-    from intj.render import deps
-
-    deps.install(fake_tsl)
-    seen = []
-    rmtree = shutil.rmtree
-
-    def deleting(path, *args, **kwargs):
-        for header in pathlib.Path(path).rglob("robin_set.h"):
-            header.unlink()
-            # what a reader sees once the first file is gone
-            seen.append(deps.toolchain_for(fake_tsl))
-        rmtree(path, *args, **kwargs)
-
-    monkeypatch.setattr(deps.shutil, "rmtree", deleting)
-    deps.install(fake_tsl, force=True)
-    assert seen == [None]
-    assert deps.toolchain_for(fake_tsl) is not None
-
-
-def test_tarfile_without_filters_is_an_install_error(fake_tsl, monkeypatch):
-    """Before 3.10.12 / 3.11.4 `filter=` is a TypeError; never extract without it."""
-    from intj.errors import UnsupportedKernel
-    from intj.render import deps
-
-    extractall = tarfile.TarFile.extractall
-
-    def unfiltered(self, path=".", members=None, *, numeric_owner=False, **kwargs):
-        if kwargs:
-            raise TypeError(f"extractall() got an unexpected keyword argument {kwargs}")
-        return extractall(self, path, members, numeric_owner=numeric_owner)
-
-    monkeypatch.delattr(tarfile, "data_filter", raising=False)
-    monkeypatch.setattr(tarfile.TarFile, "extractall", unfiltered)
-    with pytest.raises(UnsupportedKernel, match="extraction filters"):
-        deps.provision(fake_tsl)
-    assert deps.toolchain_for(fake_tsl) is None

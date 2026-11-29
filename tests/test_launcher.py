@@ -17,7 +17,6 @@ import itertools
 import json
 import os
 import pathlib
-import re
 import struct
 import subprocess
 import sys
@@ -67,12 +66,9 @@ from knob_helpers import (
     needs_pointer_range,
     triton_specialization,
 )
-from intj.kernel_cache import KernelCache
 from intj.python_intf import cpython_abi
-from intj.render import deps as render_deps
 from intj import specialization
 from intj.render import module as render_module
-from intj.render.deps import INSTALL_ERRORS, install
 from intj.render.build import build, compiler_identity
 from intj.render.key import DynamicSlot, Operand, RenderKey, Step
 from intj.tools.abi_detect import probe_layout
@@ -1339,12 +1335,7 @@ def test_no_gpu_skips_target_driver_compile_and_launch(monkeypatch):
     assert key.launch_symbol == "intj_host_launch"
 
 
-def test_no_gpu_rejects_real_backend_options(monkeypatch):
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("provisioning was reached")
-
-    monkeypatch.setattr(render_deps, "provision", forbidden)
+def test_no_gpu_rejects_real_backend_options():
     with pytest.raises(UnsupportedKernel, match="no_gpu.*options"):
         make_launcher(scale, no_gpu=True, options={"num_warps": 8}).__self__.check()
 
@@ -1457,7 +1448,6 @@ def test_none_kernel_is_rejected_not_a_decorator_factory():
         ({"ndebug": 0}, "ndebug must be a bool"),
         ({"options": [("num_warps", 4)]}, "options must be None or a mapping"),
         ({"extra_annotation": {0: int}}, "extra_annotation must be None or a mapping"),
-        ({"kernel_cache": "intj"}, "kernel_cache must be a KernelCache"),
         ({"torch_access_mode": "interpreter"}, "torch_access_mode must be None or"),
         ({"dynamic_options": ("num_warps", 4)}, "names must be str"),
         ({"dynamic_options": 4}, "dynamic_options must be a sequence"),
@@ -3528,9 +3518,6 @@ def _make_render_key(**overrides):
         torch_access_mode="runtime_shim",
         torch_version=None,
         cxx_abi=None,
-        kernel_cache="intj",
-        cache_include_dirs=(),
-        cache_archives=(),
         python_version=cpython_abi.python_version(),
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         cpython_static_compile_header=cpython_abi.header_for() or "",
@@ -3560,20 +3547,8 @@ def test_package_version_has_one_source():
     assert intj.__version__ == "0.1.0"
 
 
-@pytest.mark.parametrize(
-    "cache,language",
-    [
-        (KernelCache.INTJ, "c"),
-        (KernelCache.TSL, "c++"),
-        (KernelCache.ABSL, "c++"),
-    ],
-)
-def test_render_key_tracks_cache_compiler_language(
-    scalar_kernel, monkeypatch, cache, language
-):
-
+def test_render_key_tracks_compiler_language(scalar_kernel, monkeypatch):
     keys = []
-    monkeypatch.setattr(render_deps, "provision", lambda _: render_deps.Toolchain())
 
     class Captured(Exception):
         pass
@@ -3590,13 +3565,12 @@ def test_render_key_tracks_cache_compiler_language(
                 scalar_kernel,
                 no_gpu=True,
                 torch_access_mode=TorchAccessMode.INTERPRETER,
-                kernel_cache=cache,
             )
         )
     assert len(keys) == 1
-    assert keys[0].compiler == compiler_identity(language)
+    assert keys[0].compiler == compiler_identity("c")
     assert keys[0].intj_sources == render_module.intj_sources()
-    assert ("-fvisibility=hidden" in keys[0].build_flags) == (language == "c++")
+    assert "-fvisibility=hidden" not in keys[0].build_flags
 
 
 _GRID_CPP = (
@@ -3692,175 +3666,66 @@ def test_artifact_layout_and_nested_kernels():
     torch.testing.assert_close(o, x * 2.0)
 
 
-CACHES = list(KernelCache)  # make_launcher provisions whichever is missing
+@triton.jit
+def keyed_store(x, K: tl.constexpr):
+    tl.store(x, K)
 
 
-def _provisioned(cache):
-    """Install `cache` up front, so an offline run skips rather than fails.
-
-    Narrow on purpose: only a failed *install* skips.  Routing every
-    UnsupportedKernel here would hide the refusals these tests exist to check.
-    """
-    try:
-        install(cache)
-    except INSTALL_ERRORS as error:
-        pytest.skip(f"{cache.value} could not be installed: {error}")
-    return cache
-
-
-@pytest.mark.parametrize("cache", CACHES, ids=[c.value for c in CACHES])
-def test_kernel_cache_backends_launch_the_same(cache):
-    """Every backend is a kernel cache: same key in, same kernel out.
-
-    tsl and absl are C++ maps, so they also drag a RUNTIME_SHIM module into a C++
-    build -- which is the part most likely to break.
-    """
-    _provisioned(cache)
-    launcher = make_launcher(
-        scale, torch_access_mode=TorchAccessMode.RUNTIME_SHIM, kernel_cache=cache
+def test_block_dim_zero_is_refused():
+    """block_dim 0 marks an empty slot in intj's map; storing one would hide it."""
+    launch = make_launcher(
+        keyed_store, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
     )
-    x = torch.randn(1024, device="cuda")
-    o = torch.empty(1024, device="cuda")
-    for block in (64, 128):  # two specializations, so the cache is used
-        check_matches_triton(
-            scale, launcher, (triton.cdiv(1024, block),), (x, o, 1024, 2.0, block), 1
-        )
+    override_compile(launch, lambda key, nparams, *_: (0, 0, 0, nparams))
+    with pytest.raises(ValueError, match="block_dim 0"):
+        launch(0, 0, 1, 0, 1)
 
 
-@pytest.mark.parametrize("cache", [KernelCache.TSL, KernelCache.ABSL])
-def test_cpp_cache_modules_with_different_key_widths(cache, tmp_path):
-    """Two loaded C++ caches must not share one key policy across key widths."""
-    _provisioned(cache)
-    source = tmp_path / "mixed_key_widths.py"
-    source.write_text(
-        "import triton\nimport triton.language as tl\n"
-        "@triton.jit\ndef one(x):\n    pass\n"
-        "@triton.jit\ndef two(x, C: tl.constexpr):\n    pass\n"
+def test_records_survive_rehash():
+    """Records live in the slots, so every growth moves them."""
+    launch = make_launcher(
+        keyed_store, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
     )
-    script = """
-import importlib.util
-import sys
-from intj import KernelCache, make_launcher
-from intj.launcher import module_of
-from intj.torch_intf.torch_abi import TorchAccessMode
+    compiled = []
 
-spec = importlib.util.spec_from_file_location("mixed_key_widths", sys.argv[1])
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-options = dict(no_gpu=True, kernel_cache=KernelCache(sys.argv[2]),
-               torch_access_mode=TorchAccessMode.INTERPRETER)
-one = make_launcher(module.one, **options)
-two = make_launcher(module.two, **options)
-assert len(one.__self__.spec_key(0, 1)[0]) == 8
-assert len(two.__self__.spec_key(0, 1, 2)[0]) == 16
-for value in range(8):
-    one(0, 0, (1,), value)
-    two(0, 0, (1,), value, value + 7)
-"""
-    run = subprocess.run(
-        [sys.executable, "-c", script, str(source), cache.value],
-        cwd=tmp_path,
-        env=_tested_intj_env(),
-        capture_output=True,
-        text=True,
+    def compile_key(key, nparams, device, x, k):
+        compiled.append(k)
+        return 0, 1, 0, nparams
+
+    override_compile(launch, compile_key)
+    for _ in range(2):
+        for k in range(100):
+            launch(0, 0, 1, 0, k)
+    assert compiled == list(range(100))
+
+
+def test_one_word_map_survives_rehash():
+    """INTJ_NWORDS 1 is its own map instantiation; grow it past its 8 slots."""
+    launch = make_launcher(
+        keyed_store,
+        no_gpu=True,
+        torch_access_mode=TorchAccessMode.INTERPRETER,
+        extra_annotation={"K": Constexpr(type=tl.int8)},
     )
-    assert run.returncode == 0, run.stderr
+    so = pathlib.Path(str(module_of(launch).__file__))
+    stem = so.name.split(".")[0]
+    (source,) = [
+        so.with_name(stem + ext)
+        for ext in (".c", ".cpp")
+        if so.with_name(stem + ext).exists()
+    ]
+    assert "#define INTJ_NWORDS 1\n" in source.read_text()
+    compiled = []
 
+    def compile_key(key, nparams, device, x, k):
+        compiled.append(k)
+        return 0, 1, 0, nparams
 
-def test_kernel_cache_choice_reaches_the_digest():
-    modules = {
-        c: pathlib.Path(
-            str(module_of(make_launcher(scale, kernel_cache=_provisioned(c))).__file__)
-        )
-        for c in CACHES
-    }
-    digests = {c: path.parent.parent.name for c, path in modules.items()}
-    assert len(set(digests.values())) == len(CACHES)
-
-
-def test_kernel_cache_is_installed_on_demand(monkeypatch):
-    """An unprovisioned backend installs itself, and its toolchain is what builds."""
-    calls: list[KernelCache] = []
-    toolchain = render_deps.Toolchain(include_dirs=("/nowhere/include",))
-    # installed once calls is non-empty, like the real complete-tree check
-    monkeypatch.setattr(
-        "intj.render.deps.toolchain_for", lambda cache: toolchain if calls else None
-    )
-    monkeypatch.setattr(
-        "intj.render.deps.install", lambda c: calls.append(c) or toolchain
-    )
-
-    # stop before the real build: the point is what reaches it, not that a
-    # fabricated include directory compiles
-    keys: list[RenderKey] = []
-
-    class Captured(Exception):
-        pass
-
-    def capture(key, *rest):
-        keys.append(key)
-        raise Captured
-
-    monkeypatch.setattr(render_module, "_LOADED", {})
-    monkeypatch.setattr(render_module, "load", capture)
-    launch = make_launcher(scale, kernel_cache=KernelCache.TSL)
-    assert calls == []  # decoration provisions nothing
-    launch.__self__.check()
-    assert calls == [KernelCache.TSL]  # at check(), never on a build
-    with pytest.raises(Captured):
-        module_of(launch)
-    # the requested backend, and what install returned actually reaches the build
-    assert calls == [KernelCache.TSL]
-    assert keys[-1].cache_include_dirs == toolchain.include_dirs
-
-
-def test_kernel_cache_install_failure_is_reported_once(monkeypatch):
-    """A failed install is refused once, with the reason and the retry command.
-
-    The install is not re-tried.
-    """
-    attempts = []
-
-    def explode(cache):
-        attempts.append(cache)
-        raise OSError("no network")
-
-    monkeypatch.setattr("intj.render.deps.toolchain_for", lambda cache: None)
-    monkeypatch.setattr("intj.render.deps.install", explode)
-    monkeypatch.setattr("intj.render.deps._INSTALL_FAILED", {})
-    for _ in range(3):
-        with pytest.raises(
-            UnsupportedKernel,
-            match=rf"`{re.escape(pathlib.Path(sys.executable).name)} -m "
-            r"intj\.kernel_cache tsl`.*no network",
-        ):
-            make_launcher(scale, kernel_cache=KernelCache.TSL).__self__.check()
-    assert attempts == [KernelCache.TSL]  # remembered, not re-attempted
-
-
-def test_kernel_cache_install_bug_is_not_dressed_up_as_a_download_failure(monkeypatch):
-    monkeypatch.setattr("intj.render.deps.toolchain_for", lambda cache: None)
-    monkeypatch.setattr("intj.render.deps._INSTALL_FAILED", {})
-    monkeypatch.setattr(
-        "intj.render.deps.install", lambda cache: cache.no_such_attribute
-    )
-    with pytest.raises(AttributeError):
-        make_launcher(scale, kernel_cache=KernelCache.TSL).__self__.check()
-
-
-def test_kernel_cache_install_is_the_last_refusal(monkeypatch):
-    """A kernel that will be rejected anyway must not pay for a download first.
-
-    Only GPU-free refusals can precede it: an unknown `options=` name needs the
-    target, so it raises on the first call, after make_launcher provisioned."""
-    monkeypatch.setattr("intj.render.deps.toolchain_for", lambda cache: None)
-
-    def explode(cache):
-        raise AssertionError("installed before refusing a global-reading kernel")
-
-    monkeypatch.setattr("intj.render.deps.install", explode)
-    with pytest.raises(UnsupportedKernel, match="global variable"):
-        make_launcher(uses_global, kernel_cache=KernelCache.ABSL).__self__.check()
+    override_compile(launch, compile_key)
+    for _ in range(2):
+        for k in range(20):
+            launch(0, 0, 1, 0, k)
+    assert compiled == list(range(20))
 
 
 def test_refuses_non_jit_function():

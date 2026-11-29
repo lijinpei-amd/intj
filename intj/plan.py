@@ -2,8 +2,7 @@
 
 `build_plan` runs on `check()` and at the start of every build, before the
 target is read. Its stages run in a fixed order, so the first refusal is the
-cheapest one that applies and nothing reaches the network before every
-refusal has had its chance.
+cheapest one that applies.
 """
 
 from __future__ import annotations
@@ -30,9 +29,7 @@ from .compile_options import (
     refuse_compile_hooks,
 )
 from .errors import UnsupportedKernel
-from .kernel_cache import KernelCache
 from .options import MakeLauncherOption
-from .render import deps as render_deps
 from .render import module as render_module
 from .render.key import Param
 from .specialization import KeyLayout, call_layout, key_layout
@@ -103,13 +100,11 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
 
     In order: the option's own values; `TRITON_INTERPRET=1`, tuner wrappers
     and the kernel; its annotations; `dynamic_options` and `options=`; the
-    grid; the Torch access mode; warnings; then provisioning, which may reach
-    the network.
+    grid; the Torch access mode; warnings.
 
     Raises:
         UnsupportedKernel: The kernel or an option is outside intj's scope,
-            a Triton compile hook is set, or the kernel cache's library
-            cannot be provisioned.
+            or a Triton compile hook is set.
         TypeError: A malformed option.
         ValueError: A malformed grid option.
 
@@ -143,8 +138,6 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
         if option.no_gpu
         else {k: v for k, v in live_knobs().items() if k not in dynamic}
     )
-    # GPU-free but may reach the network: after every refusal above, never on a build
-    render_deps.provision(option.kernel_cache)
     return BuildPlan(
         option=option,
         jit_func=kernel,
@@ -189,10 +182,6 @@ def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
             isinstance(mapping, Mapping) and all(type(k) is str for k in mapping)
         ):
             raise TypeError(f"intj: {name} must be None or a mapping keyed by str")
-    if type(option.kernel_cache) is not KernelCache:
-        raise TypeError(
-            f"intj: kernel_cache must be a KernelCache, got {option.kernel_cache!r}"
-        )
     torch_access_mode = option.torch_access_mode
     if torch_access_mode is not None and type(torch_access_mode) is not TorchAccessMode:
         raise TypeError(

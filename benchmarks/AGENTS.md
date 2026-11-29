@@ -30,10 +30,9 @@ before timing when the benchmark writes data.
 - `bench_hip_module_launch.py`: the CUDA CUBIN example adapted to HIP; loads
   the same Triton HSACO into TVM FFI and uses its compiled function in INTJ.
   Requires `apache-tvm-ffi` and a ROCm GPU.
-- `../tests/bench_kernel_cache.cpp`, run by `../tests/test_kernel_cache.py`:
-  direct cache hits, misses, and hashes for 1-, 2-, and 5-word keys and 1, 8,
-  64, or 512 entries. Requires Google Benchmark (`INTJ_BENCHMARK_ROOT` if it is
-  not installed system-wide); pytest skips this benchmark when unavailable.
+- `../tests/bench_kernel_cache.cpp`: direct hits, misses, and hashes of intj's
+  kernel-cache table for 1-, 2-, and 5-word keys and 1, 8, 64, or 512 entries.
+  Requires Google Benchmark; build it by hand with the command in its header.
 
 For example, with the project interpreter active:
 
@@ -44,7 +43,6 @@ PYTHONPATH=$PWD taskset -c 0 python benchmarks/bench_ffi_compare.py --iters 1000
 PYTHONPATH=$PWD taskset -c 0 python benchmarks/bench_ffi_compare.py --sweep --iters 1000 --batches 9
 PYTHONPATH=$PWD taskset -c 0 python benchmarks/bench_intj_ffi_paths.py --iters 1000 --batches 9
 PYTHONPATH=$PWD taskset -c 0 python benchmarks/bench_hip_module_launch.py --iters 1000 --batches 9
-PYTHONPATH=$PWD python -m pytest tests/test_kernel_cache.py -s
 ```
 
 ## Timing caveats

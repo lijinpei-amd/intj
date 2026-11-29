@@ -6,7 +6,6 @@ import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypedDict
 
-from .kernel_cache import KernelCache
 from .torch_intf.torch_abi import TorchAccessMode
 
 
@@ -32,7 +31,6 @@ class MakeLauncherOption:
     grid_py: Callable[[dict[str, object]], object] | None = None
     extra_annotation: Mapping[str, object] | None = None
     torch_access_mode: TorchAccessMode | None = None
-    kernel_cache: KernelCache = KernelCache.INTJ
     no_gpu: bool = False
     verify_annotation: bool = False
     return_compiled: bool = False
@@ -64,7 +62,6 @@ class MakeLauncherKwargs(TypedDict, total=False):
     grid_py: Callable[[dict[str, object]], object] | None
     extra_annotation: Mapping[str, object] | None
     torch_access_mode: TorchAccessMode | None
-    kernel_cache: KernelCache
     no_gpu: bool
     verify_annotation: bool
     return_compiled: bool

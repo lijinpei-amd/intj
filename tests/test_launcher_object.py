@@ -106,22 +106,16 @@ def kern_dir(tmp_path):
     return tmp_path
 
 
-def test_check_refuses_triton_interpret_before_provisioning(monkeypatch):
+def test_check_refuses_triton_interpret():
     from triton import knobs
 
-    from intj.render import deps as render_deps
-
-    provisioned = []
-    monkeypatch.setattr(render_deps, "provision", provisioned.append)
     with knobs.runtime.scope():
         knobs.runtime.interpret = True
         launch = make_launcher(store, **_HOST)  # decoration refuses nothing
         for run in (launch.__self__.check, lambda: launch(0, 0, 1, 0, 4)):
             with pytest.raises(UnsupportedKernel, match="TRITON_INTERPRET=1"):
                 run()
-        assert provisioned == []
-    launch.__self__.check()
-    assert len(provisioned) == 1
+    launch.__self__.check()  # the refusal is not remembered
 
 
 @pytest.mark.parametrize(
