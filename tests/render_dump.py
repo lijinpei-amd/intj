@@ -325,7 +325,7 @@ def check(old_dir: str, new_dir: str, expect_path: str) -> int:
             if result == "unexpected":
                 print(f"unexpected {target}: {detail}")
         counts[result] = counts.get(result, 0) + 1
-        if result in ("unexpected-present", "missing"):
+        if result in ("removed", "unexpected-present", "missing"):
             print(result, name)
     for name in sorted(new_names - seen):
         counts["only-new"] = counts.get("only-new", 0) + 1
