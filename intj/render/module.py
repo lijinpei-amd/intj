@@ -65,7 +65,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
     """
     options = dict(b.compile_options)
     knob_values = b.knob_values
-    tuning = b.tuned.render if b.tuned is not None else None
     backend, target = backends.select(b.option.no_gpu)
     canonical_options = None
     if target is not None:
@@ -79,8 +78,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         )
     layout = b.layout
     params = layout.params
-    # tuned levels always use a map
-    nwords = max(layout.nwords, 1) if tuning is not None else layout.nwords
     # check() provisioned already: this is the idempotent, no-network
     # lookup of the toolchain it installed
     cache_toolchain = deps.provision(b.option.kernel_cache)
@@ -95,7 +92,7 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         module_name=module_name,
         kernel_repr=get_full_name(b.jit_func),
         params=params,
-        nwords=nwords,
+        nwords=layout.nwords,
         device_binding=b.device_binding,
         device_offset=layout.device_offset,
         verify_annotation=b.option.verify_annotation,
@@ -127,7 +124,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         grid_extra=b.grid.code.extras if b.grid.code else (),
         return_compiled=b.option.return_compiled,
         ndebug=b.option.ndebug,
-        tuning=tuning,
         dynamic=layout.dynamic,
         template=ENTRY_TEMPLATE.read_bytes().hex(),
         runtime_header=runtime_headers().hex(),

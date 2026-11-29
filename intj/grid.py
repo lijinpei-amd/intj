@@ -33,8 +33,7 @@ class GridCode:
     Attributes:
         extras: The keyword-only grid parameters that are not kernel
             parameters, in the order the evaluator reads them.
-        steps: The evaluator's body; it reads tuned values from `dep` when
-            the launcher is tuned.
+        steps: The evaluator's body.
     """
 
     extras: tuple[str, ...]
@@ -45,7 +44,6 @@ def compile_grid(
     fn: object,
     params: Sequence[Param],
     baked: Mapping[int, object],
-    deps: Mapping[str, int] | None = None,
     dynamic: Sequence[str] = (),
 ) -> GridCode:
     """Validates `fn` without executing it and emits one checked native evaluator.
@@ -54,9 +52,6 @@ def compile_grid(
         fn: The annotated grid function.
         params: The launcher's kernel parameters.
         baked: Baked values by parameter index.
-        deps: Maps tuned parameter names to their slot in the record's
-            dependent values. When it is given, the evaluator takes them as
-            `const int64_t *dep`.
         dynamic: The `dynamic_options` names: their values sit between the
             grid extras and the public arguments.
 
@@ -177,20 +172,7 @@ def compile_grid(
             )
         else:
             param = by_name[name]
-            if deps is not None and name in deps:
-                slot = deps[name]
-                steps.append(Step("declare", var))
-                steps.append(
-                    Step(
-                        "grid_input_dep",
-                        var,
-                        a=Operand("dep", 2 * slot),
-                        b=Operand("dep", 2 * slot + 1),
-                        fn=kind,
-                        name=name,
-                    )
-                )
-            elif param.annotation.dynamic:
+            if param.annotation.dynamic:
                 index = len(extras) + list(dynamic).index(name)
                 steps.append(Step("declare", var))
                 steps.append(

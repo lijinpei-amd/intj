@@ -13,7 +13,6 @@ before timing when the benchmark writes data.
 - `bench_launch.py`: INTJ launcher matrix (`--no-gpu` for host-only decoding and
   cache work; default for GPU launches), `--readme` for Triton versus INTJ, and
   `--sweep` for 4, 16, and 32 integer or tensor arguments.
-  `--tuned` compares a warmed autotuned launcher with the same kernel baked.
   `--dynamic` times warmed launchers: plain, with two `dynamic_options`,
   and with an `int` or a `str` constexpr, each as a full launch and as a
   host-only `spec_key` (decode + key).

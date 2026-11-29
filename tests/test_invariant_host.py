@@ -12,8 +12,8 @@ a wrong model of Triton; the `*_as_tritons_binder_*` tests check both the key
 and the compiler input against Triton's binder itself.
 
 `test_launcher.py::test_spec_key_is_never_coarser_than_triton` still runs on a
-GPU, against Triton's own per-device binder; dynamic options and tuned chains
-need a GPU too (`no_gpu=True` refuses both).
+GPU, against Triton's own per-device binder; dynamic options need a GPU too
+(`no_gpu=True` refuses them).
 """
 
 from __future__ import annotations

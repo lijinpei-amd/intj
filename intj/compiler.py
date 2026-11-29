@@ -1,9 +1,8 @@
 """Compiles a launcher's kernel on cache misses and returns the record C launches.
 
-`KernelCompiler` turns a miss into a record, for ordinary launchers and tuned
-candidates alike. Triton reaches it through one port, `triton_load`: tests
-replace it to count or fake compiles, and intj's own refusals still apply to
-whatever it returns.
+`KernelCompiler` turns a miss into a record. Triton reaches it through one
+port, `triton_load`: tests replace it to count or fake compiles, and intj's own
+refusals still apply to whatever it returns.
 """
 
 from __future__ import annotations
@@ -150,8 +149,7 @@ def record(kernel: CompiledKernel, nparams: int) -> tuple[int, int, int, int]:
 class KernelCompiler:
     """Compiles `jit_func` for cache misses, once per identity and device.
 
-    An ordinary launcher stores one in `_compile_state` (`for_build`); a tuned
-    launcher owns one for its candidates (`for_candidates`). It holds the
+    A launcher stores one in `_compile_state` (`for_build`). It holds the
     compiled kernels, their lock, the identity each key compiled, and the
     launcher's compile override.
     """
@@ -230,7 +228,7 @@ class KernelCompiler:
 
     @classmethod
     def for_build(cls, b: BuildPlan) -> KernelCompiler:
-        """Returns the compiler of an ordinary launcher's misses, for its checked build."""
+        """Returns the compiler of a launcher's misses, for its checked build."""
         _, target = backends.select(b.option.no_gpu)
         if target is None:
             return cls.host()
@@ -246,23 +244,6 @@ class KernelCompiler:
             },
             dynamic=b.dynamic,
         )
-
-    @classmethod
-    def for_candidates(
-        cls,
-        jit_func: JitFunction,
-        options: Mapping[str, Any],
-        knob_values: Mapping[str, object],
-        params: Sequence[Param],
-        dynamic: Sequence[str],
-    ) -> KernelCompiler:
-        """Returns the compiler of a tuned launcher's candidates.
-
-        Every parameter is public: the tuning chain sees the full Triton call.
-        Its cache is strong: a `CompiledKernel` is loaded on one device, and
-        records point into candidates no module sees.
-        """
-        return cls(jit_func, options, knob_values, params=params, dynamic=dynamic)
 
     def _canonical(
         self, options: Mapping[str, Any], knobs: Mapping[str, object]
@@ -372,35 +353,11 @@ class KernelCompiler:
         result = record(kernel, nparams)
         return (*result, kernel) if self._return_compiled else result
 
-    def candidate(
-        self,
-        values: Mapping[str, Any],
-        config_options: Mapping[str, Any],
-        knobs: Mapping[str, object],
-        ranges: Mapping[int, bool] | None = None,
-    ) -> CompiledKernel:
-        """Returns the kernel for one tuned candidate, compiling it once.
-
-        `values` holds every parameter's value by name; `ranges` are the
-        pointer ranges the miss's key measured, see `compiler_input`.
-        """
-        canonical = self._canonical(
-            {**config_options, **{n: values[n] for n in self._per_call}}, knobs
-        )
-        source = compiler_input(
-            self.jit_func,
-            self._params,
-            [values[p.name] for p in self._params],
-            self.backend,
-            ranges=ranges,
-        )
-        return self._compile(_Identity.of(source, canonical, knobs), canonical)
-
 
 def override_compile(
     launcher: LaunchFunction, fn: Callable[..., Any]
 ) -> Callable[[], None]:
-    """Overrides one ordinary launcher's misses and returns a restore function.
+    """Overrides one launcher's misses and returns a restore function.
 
     For tests and benchmarks. Builds `launcher` if needed. `fn` is called as
     `fn(keyblob, nparams, device, *args)` on subsequent cache misses. Sibling
@@ -409,15 +366,10 @@ def override_compile(
 
     Returns:
         A function taking no arguments that restores the previous override.
-
-    Raises:
-        TypeError: The launcher owns a tuning chain.
     """
     holder = launcher.__self__
     holder.build()
     state = holder._compile_state  # pyright: ignore[reportPrivateUsage]  # launcher internals
-    if not isinstance(state, KernelCompiler):
-        raise TypeError("intj: compile overrides require an ordinary launcher")
     previous = state.override
     state.override = fn
 

@@ -1,5 +1,5 @@
 # pyright: standard
-"""Helpers shared by test_launcher.py and test_tuned.py (not a test module)."""
+"""Helpers for test_launcher.py (not a test module)."""
 
 import contextlib
 

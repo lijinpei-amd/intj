@@ -1,10 +1,9 @@
 """Compile options: where each comes from, how they merge, and the target's view.
 
-A compile's options are the launcher's `options=`, overlaid by what one call or
-candidate sets (parameter-fed, dynamic or autotune-config values), then by the
-knobs Triton derives options from (`KNOBS`). `resolve` merges them and
-canonicalizes the result for a target; everything that compiles, keys a module
-or checks a config goes through it.
+A compile's options are the launcher's `options=`, overlaid by what one call
+sets (parameter-fed or dynamic values), then by the knobs Triton derives
+options from (`KNOBS`). `resolve` merges them and canonicalizes the result for
+a target; everything that compiles or keys a module goes through it.
 """
 
 from __future__ import annotations

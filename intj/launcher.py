@@ -16,7 +16,7 @@ from .compiler import KernelCompiler
 from .compiler import override_compile as override_compile
 from .errors import UnsupportedKernel as UnsupportedKernel
 from .options import OPTION_FIELDS, MakeLauncherKwargs, MakeLauncherOption
-from .plan import BuildPlan, build_plan, is_chain
+from .plan import BuildPlan, build_plan
 from .render import module as render_module
 from .render.build import compiler_path
 
@@ -85,7 +85,7 @@ class Launcher:
     __slots__ = ()
 
     if TYPE_CHECKING:
-        _compile_state: object
+        _compile_state: KernelCompiler
 
         @property
         def _C_options(self) -> MakeLauncherOption: ...
@@ -95,7 +95,6 @@ class Launcher:
         def _C_built(self) -> bool: ...
         def _C_build(self) -> types.ModuleType: ...
         def _C_spec_key(self, *args: object) -> tuple[bytes, int]: ...
-        def _C_key_chain(self, *args: object) -> tuple[tuple[bytes, ...], bool]: ...
         def _C_locked(self, fn: Callable[[], object], /) -> object: ...
         def _C_set_options(self, options: MakeLauncherOption, /) -> None: ...
 
@@ -123,14 +122,6 @@ class Launcher:
         Builds first.
         """
         return self._C_spec_key(*args)
-
-    def key_chain(self, *args: object) -> tuple[tuple[bytes, ...], bool]:
-        """Returns `((key bytes, ...), found)` for `(device, *dynamic, *public_args)`.
-
-        One key per lookup level the call walks: an ordinary launcher's chain
-        is its spec key alone.  Builds first.
-        """
-        return self._C_key_chain(*args)
 
     def _bind_args(self, /, **values: object) -> None:
         """Merges `values` into this launcher's `bind_args`; `bind_args` copies instead.
@@ -325,7 +316,6 @@ class Launcher:
         """
         option = _resolved(self._C_options)
         b = build_plan(option)
-        self._check_target(b)
         module = render_module._build_module(b, _stub())  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
         grid_py = (b.grid.fn, b.grid.hidden) if b.grid.mode == "py" else ()
         state = self._new_compile_state(b)
@@ -333,11 +323,7 @@ class Launcher:
         self._compile_state = state
         return address, option, b.doc
 
-    def _check_target(self, b: BuildPlan) -> None:
-        """Runs the build's checks that need the target, after every GPU-free one."""
-        assert b.tuned is None, "make_launcher gives a chain a TunedLauncher"
-
-    def _new_compile_state(self, b: BuildPlan) -> object:
+    def _new_compile_state(self, b: BuildPlan) -> KernelCompiler:
         """Returns the Python compile state stored after initialization succeeds."""
         return KernelCompiler.for_build(b)
 
@@ -346,21 +332,17 @@ class Launcher:
         keyblob: bytes,
         nparams: int,
         device: int,
-        stream: int,
-        controls: object,
         /,
         *args: Any,
         ranges: Mapping[int, bool] | None = None,
     ) -> Any:
-        """Returns the record for C to launch on an ordinary cache miss.
+        """Returns the record for C to launch on a cache miss.
 
         `args` are the dynamic values, then the public kernel arguments.
         `ranges`, passed when a `ptr_range=True` range is keyed, are the
         pointer ranges the key measured, by parameter index.
         """
-        del stream, controls
-        state = cast(KernelCompiler, self._compile_state)
-        return state.miss(keyblob, nparams, device, *args, ranges=ranges)
+        return self._compile_state.miss(keyblob, nparams, device, *args, ranges=ranges)
 
 
 class LaunchFunction(Protocol):
@@ -373,9 +355,7 @@ class LaunchFunction(Protocol):
 
 def _unbuilt_launcher(options: MakeLauncherOption) -> LaunchFunction:
     stub, plain = _stub_and_type()
-    # `delayed` cannot replace jit_func, so whether it is a chain is fixed now
-    chain = is_chain(options.jit_func)
-    return stub.new_launcher(_tuned_type() if chain else plain, options)
+    return stub.new_launcher(plain, options)
 
 
 @overload
@@ -412,12 +392,10 @@ def make_launcher(
 
     Called without `jit_func` (keyword arguments only), this is a decorator
     factory instead: `make_launcher(grid_cpp=grid)(kernel)` builds the same
-    launcher `make_launcher(kernel, grid_cpp=grid)` would, so a kernel (plain
-    or wrapped in `triton.autotune`/`triton.heuristics`) can be decorated
-    directly:
+    launcher `make_launcher(kernel, grid_cpp=grid)` would, so a kernel can be
+    decorated directly:
 
         @intj.make_launcher(grid_cpp=grid)
-        @triton.autotune(...)
         @triton.jit
         def k(...): ...
 
@@ -441,9 +419,9 @@ def make_launcher(
     Argument and Constexpr values, and bound parameters, are omitted.
 
     Args:
-        jit_func: A `@triton.jit` kernel, optionally wrapped in
-            `triton.autotune`/`triton.heuristics`. Omit it for the decorator
-            factory form.
+        jit_func: A `@triton.jit` kernel; `check()` refuses one wrapped in
+            `triton.autotune` or `triton.heuristics`. Omit it for the
+            decorator factory form.
         options: Triton compile options (`num_warps`, `num_stages`, ...)
             baked into every launch. One naming a `tl.constexpr` parameter
             bakes that parameter.
@@ -522,7 +500,6 @@ def make_launcher(
 
 
 _stub_loaded: tuple[types.ModuleType, type[Launcher]] | None = None
-_tuned_loaded: type[Launcher] | None = None
 _STUB_LOCK = threading.Lock()
 
 
@@ -558,21 +535,6 @@ def _stub_and_type() -> tuple[types.ModuleType, type[Launcher]]:
                 )
                 loaded = _stub_loaded = (stub, _over_stub(Launcher, stub))
     return loaded
-
-
-def _tuned_type() -> type[Launcher]:
-    """Returns `TunedLauncher` over the process's C base, built on first use."""
-    global _tuned_loaded
-    tuned = _tuned_loaded
-    if tuned is None:
-        stub = _stub()
-        with _STUB_LOCK:
-            tuned = _tuned_loaded
-            if tuned is None:
-                from .tuning import TunedLauncher  # not at top: tuning imports this
-
-                tuned = _tuned_loaded = _over_stub(TunedLauncher, stub)
-    return tuned
 
 
 def _stub() -> types.ModuleType:

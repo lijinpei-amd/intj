@@ -313,13 +313,9 @@ class CanonicalAnnotation:
     bind_value: str | None
     baked_value: tuple[object, ...]
     key_fields: tuple[CacheKeyField, ...] = ()
-    #: assigned by an autotune/heuristics layer: never passed, never keyed
-    tuned: bool = False
     #: a tl.constexpr named in `dynamic_options`: passed and keyed with the
     #: dynamic values, not among the kernel arguments
     dynamic: bool = False
-    #: a caller var an autotune layer keys on: keyed by its exact value
-    exact_key: bool = False
     #: the type comes from a Triton annotation (`x: float`): values convert
     #: the way Triton's launcher extracts them
     triton_typed: bool = False

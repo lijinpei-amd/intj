@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ..annotation import CacheKeyField, CanonicalAnnotation, DeviceBinding
 from ..scalar_types import SCALARS, is_float, is_integer, is_pointer, narrowness
-from .key import DynamicSlot, Param, RenderKey, Step, TuningRender
+from .key import DynamicSlot, Param, RenderKey, Step
 
 ENTRY_TEMPLATE = Path(__file__).parent / "entry.c.jinja"
 
@@ -93,7 +93,7 @@ class ParamView:
     call_index: int | None
     memo: int | None
     constexpr: bool
-    #: `intj_pack` decodes it: tuned values and baked constexprs are never seen
+    #: `intj_pack` decodes it: dynamic values and baked constexprs are not
     decoded: bool
     #: which reader decodes it on the generic path: "baked", "bound_pointer",
     #: "bound_tensor", "constexpr_memo", "constexpr", "tensor", "pointer"
@@ -133,12 +133,9 @@ class ParamView:
     descriptor: KeyWrite | None
     descriptor_part: KeyWrite | None  # the descriptor on the auto path
     payload: KeyWrite | None
-    exact: KeyWrite | None
-    exact_kind: KeyWrite | None
     bound_slot: int | None  # its index among the bound parameters
     init_arg: int | None  # its argument of _init
     hidden_slot: int | None  # grid_py: its index in the fixed-value tuple
-    meta_slot: int | None  # tuned grid_py: its index in a record's meta
     dyn_slot: int | None  # a dynamic option parameter: its dynamic value
 
 
@@ -150,33 +147,6 @@ class DynamicView:
     memo: int
     kind: KeyWrite | None
     value: KeyWrite | None
-
-
-@dataclasses.dataclass(frozen=True)
-class ComputedWrite:
-    """A level-0 computed key: (value, kind) from `comp`, into the key."""
-
-    value_word: int
-    value_slot: int
-    kind: KeyWrite
-    kind_slot: int
-
-
-@dataclasses.dataclass(frozen=True)
-class Level:
-    """One lookup of a launch: level 0 is the spec key, each later one a computed key."""
-
-    n: int
-    final: bool  # its records are `intj_final`, not a child map
-    deps: int  # dependent values stored in its records
-    computed: int  # computed keys its lookup keys on
-    dep_at: int  # its first slot in `dep`, two per value
-    comp_offset: int  # its first computed key
-    comp_at: int  # its first slot in `comp`, two per key
-    dep_len: int  # its records' `dep` array, never empty
-    key_len: int  # its map's key, in int64 slots
-    parent: int
-    child: Level | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -206,21 +176,14 @@ class RenderContext:
     grid_cpp: tuple[Step, ...] | None  # `grid_cpp`, lowered
     return_compiled: bool
     ndebug: bool
-    tuning: TuningRender | None
 
     # Derived.
     params: tuple[ParamView, ...]
     bound_params: tuple[ParamView, ...]
     dynamic: tuple[DynamicView, ...]
     fixed_device: bool
-    tuned: bool
-    tuned_meta: bool  # records hold the tuned values, for grid_py
-    tuned_level0: bool  # level 0 keys computed values too
     #: "dims" (grid_arg_num), "cpp", "py" or "object" (one grid argument)
     grid_mode: str
-    #: how a call gets its grid: as `grid_mode`, or "deferred" -- after a tuned
-    #: lookup, since the grid may read tuned values
-    grid_eval: str
     grid_object: bool  # needs `intj_grid_object`
     grid_count: int  # grid arguments of a call
     lead_args: int  # device and stream
@@ -232,12 +195,10 @@ class RenderContext:
     controls_doc: str
     torch_access_name: str
     guarded: bool  # can recurse into Python, so takes the recursion guard
-    launch_guard: bool  # a zero-volume grid reaches the launch
-    final_refs: int  # references a final record owns: its CompiledKernel, meta
+    final_refs: int  # references a record owns: its CompiledKernel
     auto_decode: bool  # the inlined, unannotated decode
     auto_parts: tuple[AutoPart, ...]
     device_write: KeyWrite | None
-    computed_writes: tuple[ComputedWrite, ...]
     nbound: int
     nhidden: int
     nmemo: int
@@ -247,25 +208,12 @@ class RenderContext:
     key_words: int  # the key array, never empty
     key_bytes: int
     param_names_len: int
-    levels: tuple[Level, ...]
-    nlevels: int
-    inner_levels: tuple[Level, ...]  # all but the final, last first
-    later_levels: tuple[Level, ...]  # all but level 0
-    ndeps: int
-    ncomp: int
-    dep_len: int
-    comp_len: int
     nranges: int  # the range observations a miss passes on
     range_len: int  # their array, never empty
-    computed_names_len: int
-    computed_names: tuple[str, ...]  # every level's computed keys, for errors
-    nmeta: int
 
     @classmethod
     def from_key(cls, key: RenderKey) -> RenderContext:
         """Derives every value the template reads from `key`."""
-        tuning = key.tuning
-        tuned = tuning is not None
         fixed_device = key.device_binding == DeviceBinding.FIXED
         grid_mode = (
             "cpp"
@@ -285,24 +233,15 @@ class RenderContext:
         lead_args = 1 if fixed_device else 2
         grid_py_offset = 2 if key.grid_py_mode else 0
         init_extra = (1 if fixed_device else 0) + grid_py_offset
-        # ponytail: exact keys need intj_decoded's kind/bits; add them to the auto
-        # macros if a tuned launch shows up in profiles
-        auto_decode = tuning is None and not any(
-            _needs_generic_decode(p.annotation) for p in key.params
-        )
+        auto_decode = not any(_needs_generic_decode(p.annotation) for p in key.params)
         codes: dict[str, int] = {}
         for name, code in key.pointer_types:
             codes.setdefault(name, code)
         bound = [p for p in key.params if p.annotation.bind_value is not None]
         hidden = [
-            p
-            for p in key.params
-            if p.call_index is None
-            and not p.annotation.tuned
-            and not p.annotation.dynamic
+            p for p in key.params if p.call_index is None and not p.annotation.dynamic
         ]
         dynamic_names = [slot.name for slot in key.dynamic]
-        meta_names = tuning.meta_names if tuning is not None else ()
         ranged = [
             p
             for p in key.params
@@ -320,17 +259,10 @@ class RenderContext:
                 range_slot=ranged.index(p) if p in ranged else None,
                 init_extra=init_extra,
                 hidden_slot=hidden.index(p) if p in hidden else None,
-                meta_slot=meta_names.index(p.name) if p.name in meta_names else None,
                 dyn_slot=dynamic_names.index(p.name) if p.annotation.dynamic else None,
             )
             for p in key.params
         )
-        levels = _levels(tuning)
-        # a keyless module keeps one record: only an ordinary one is keyless
-        assert key.nwords or len(levels) == 1, "tuned modules always key"
-        ndeps = sum(level.deps for level in levels)
-        ncomp = sum(level.computed for level in levels)
-        tuned_meta = tuned and key.grid_py_mode
         return cls(
             module_name=key.module_name,
             kernel_repr=key.kernel_repr,
@@ -350,16 +282,11 @@ class RenderContext:
             grid_cpp=key.grid_cpp,
             return_compiled=key.return_compiled,
             ndebug=key.ndebug,
-            tuning=tuning,
             params=params,
             bound_params=tuple(v for v in params if v.bound_slot is not None),
             dynamic=tuple(_dynamic_view(slot) for slot in key.dynamic),
             fixed_device=fixed_device,
-            tuned=tuned,
-            tuned_meta=tuned_meta,
-            tuned_level0=tuned and levels[0].computed > 0,
             grid_mode=grid_mode,
-            grid_eval="deferred" if tuned and grid_mode in ("cpp", "py") else grid_mode,
             grid_object=grid_mode in ("object", "py"),
             grid_count=grid_count,
             lead_args=lead_args,
@@ -370,9 +297,8 @@ class RenderContext:
             launch_signature=_launch_signature(key, fixed_device, grid_mode),
             controls_doc=_controls_doc(fixed_device, grid_mode),
             torch_access_name=key.torch_access_mode.upper(),
-            guarded=fixed_device or bool(bound) or key.grid_py_mode or tuned,
-            launch_guard=key.return_compiled or (grid_mode == "cpp" and tuned),
-            final_refs=int(key.return_compiled) + int(tuned_meta),
+            guarded=fixed_device or bool(bound) or key.grid_py_mode,
+            final_refs=int(key.return_compiled),
             auto_decode=auto_decode,
             auto_parts=_auto_parts(key) if auto_decode else (),
             device_write=None
@@ -380,17 +306,6 @@ class RenderContext:
             else KeyWrite.into_part(key.device_offset)
             if auto_decode
             else KeyWrite.into_word(key.device_offset, 1),
-            computed_writes=tuple(
-                ComputedWrite(
-                    value // 8,
-                    2 * j,
-                    KeyWrite.into_word(kind, 1),
-                    2 * j + 1,
-                )
-                for j, (value, kind) in enumerate(
-                    tuning.computed_fields if tuning is not None else ()
-                )
-            ),
             nbound=len(bound),
             nhidden=len(hidden),
             nmemo=sum(p.memo is not None for p in key.params) + len(key.dynamic),
@@ -400,19 +315,8 @@ class RenderContext:
             key_words=max(key.nwords, 1),
             key_bytes=key.nwords * 8,
             param_names_len=len(key.params) + 1,
-            levels=levels,
-            nlevels=len(levels),
-            inner_levels=tuple(level for level in reversed(levels) if not level.final),
-            later_levels=levels[1:],
-            ndeps=ndeps,
-            ncomp=ncomp,
-            dep_len=max(2 * ndeps, 1),
-            comp_len=max(2 * ncomp, 1),
             nranges=len(ranged),
             range_len=max(len(ranged), 1),
-            computed_names_len=ncomp + 1,
-            computed_names=tuning.computed_names if tuning is not None else (),
-            nmeta=len(meta_names),
         )
 
 
@@ -488,30 +392,6 @@ def _dynamic_view(slot: DynamicSlot) -> DynamicView:
     )
 
 
-def _levels(tuning: TuningRender | None) -> tuple[Level, ...]:
-    count = tuning.levels if tuning is not None else 1
-    deps = tuning.deps if tuning is not None else (0,) * count
-    computed = tuning.computed if tuning is not None else (0,) * count
-    levels: list[Level] = []
-    child = None
-    for n in reversed(range(count)):
-        child = Level(
-            n=n,
-            final=n == count - 1,
-            deps=deps[n],
-            computed=computed[n],
-            dep_at=2 * sum(deps[:n]),
-            comp_offset=sum(computed[:n]),
-            comp_at=2 * sum(computed[:n]),
-            dep_len=max(2 * deps[n], 1),
-            key_len=2 * computed[n],
-            parent=n - 1,
-            child=child,
-        )
-        levels.insert(0, child)
-    return tuple(levels)
-
-
 def _type_code(ty: str | None, codes: Mapping[str, int]) -> TypeCode:
     if ty is None:
         return TypeCode("none", "NONE", "")
@@ -531,7 +411,6 @@ def _param_view(
     range_slot: int | None,
     init_extra: int,
     hidden_slot: int | None,
-    meta_slot: int | None,
     dyn_slot: int | None,
 ) -> ParamView:
     a = p.annotation
@@ -580,7 +459,7 @@ def _param_view(
         call_index=p.call_index,
         memo=p.memo,
         constexpr=constexpr,
-        decoded=not a.tuned and not a.dynamic and (not constexpr or not a.baked_value),
+        decoded=not a.dynamic and (not constexpr or not a.baked_value),
         decoder=_decoder(p, typed),
         tensor_only=a.tensor_only,
         none_ok=a.none_ok,
@@ -615,12 +494,9 @@ def _param_view(
         descriptor=_write(descriptor),
         descriptor_part=KeyWrite.into_part(descriptor.offset) if descriptor else None,
         payload=_write(fields.get("payload")),
-        exact=_write(fields.get("exact")),
-        exact_kind=_write(fields.get("exact_kind")),
         bound_slot=bound_slot,
         init_arg=None if bound_slot is None else bound_slot + init_extra,
         hidden_slot=hidden_slot,
-        meta_slot=meta_slot,
         dyn_slot=dyn_slot,
     )
 

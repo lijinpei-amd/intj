@@ -35,8 +35,7 @@ def _cache_key_fields(
 ) -> tuple[CacheKeyField, ...]:
     """Returns the unplaced key fields `annotation` contributes to the spec key."""
     if (
-        annotation.tuned
-        or annotation.dynamic
+        annotation.dynamic
         or annotation.baked_value
         or annotation.bind_value is not None
     ):
@@ -60,16 +59,13 @@ def _cache_key_fields(
             for field, mode in annotation.fact_modes()
         )
     )
-    fields = (CacheKeyField("descriptor", 1),) if descriptor else ()
-    if annotation.exact_key:
-        fields += (CacheKeyField("exact_kind", 1), CacheKeyField("exact", 8))
-    return fields
+    return (CacheKeyField("descriptor", 1),) if descriptor else ()
 
 
 def _dynamic_key_fields(name: str) -> tuple[CacheKeyField, ...]:
     """Returns one dynamic value's key fields: a kind byte and 8 value bytes.
 
-    Laid out like an exact key.  `name` picks nothing here; the invariant
+    `name` picks nothing here; the invariant
     tests' mutation checks drop one value's fields by name.
     """
     del name
@@ -139,7 +135,6 @@ def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[Param, ...]:
         public = (
             not annotation.baked_value
             and annotation.bind_value is None
-            and not annotation.tuned
             and not annotation.dynamic
         )
         slot = None
@@ -162,39 +157,30 @@ class KeyLayout:
         device_offset: The byte offset of the device slot, or None when the
             device is fixed.
         nwords: The spec-key length, in uint64 words.
-        computed_fields: Each level-0 computed key's (value, kind) byte offsets.
         dynamic: The dynamic values' slots, in call order.
     """
 
     params: tuple[Param, ...]
     device_offset: int | None
     nwords: int
-    computed_fields: tuple[tuple[int, int], ...]
     dynamic: tuple[DynamicSlot, ...]
 
 
 def key_layout(
     call: Sequence[Param],
     device_binding: DeviceBinding,
-    computed0: int = 0,
     dynamic: Sequence[str] = (),
 ) -> KeyLayout:
-    """Places the key fields of `call`, its level-0 computed keys and dynamic values.
+    """Places the key fields of `call` and of its dynamic values.
 
-    A computed key is a (value, kind) pair: payload and descriptor, the way a
-    constexpr is keyed, so True and 1 key apart.  A dynamic value is keyed
-    like an exact key, and its memo follows the parameters'.
+    A dynamic value is keyed by its exact value, and its memo follows the
+    parameters'.
     """
     fields = tuple(
         (p.index, field) for p in call for field in _cache_key_fields(p.annotation)
     )
     fields += tuple(
-        (-1 - j, CacheKeyField(kind, width))
-        for j in range(computed0)
-        for kind, width in (("payload", 8), ("descriptor", 1))
-    )
-    fields += tuple(
-        (-1 - computed0 - j, field)
+        (-1 - j, field)
         for j, name in enumerate(dynamic)
         for field in _dynamic_key_fields(name)
     )
@@ -219,23 +205,17 @@ def key_layout(
         for index, field in placement.fields
         if index < 0
     }
-    computed_fields = tuple(
-        (placed[(-1 - j, "payload")], placed[(-1 - j, "descriptor")])
-        for j in range(computed0)
-    )
     memo = sum(p.memo is not None for p in call)
     slots = tuple(
         DynamicSlot(
             name,
-            placed.get((-1 - computed0 - j, "exact")),
-            placed.get((-1 - computed0 - j, "exact_kind")),
+            placed.get((-1 - j, "exact")),
+            placed.get((-1 - j, "exact_kind")),
             memo + j,
         )
         for j, name in enumerate(dynamic)
     )
-    return KeyLayout(
-        params, placement.device_offset, placement.nwords, computed_fields, slots
-    )
+    return KeyLayout(params, placement.device_offset, placement.nwords, slots)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -1,10 +1,9 @@
 /* Kernel-cache maps: the key hash, intj's open-addressed map instantiated per
- * key width and value type, and the swappable level-0 cache.
+ * key width and value type, and the swappable kernel cache.
  *
  * Values live in the map.  A rehash moves them, so a `V *` from a lookup or put
  * is valid until the next put into that map.  A launch holds the module's read
- * lock across its lookups and the launch; a put holds the write lock.  A value
- * that must not move -- a record owning a child map -- is stored by pointer.
+ * lock across its lookup and the launch; a put holds the write lock.
  */
 #pragma once
 
@@ -103,7 +102,7 @@ static inline int intj_kernel_live(const intj_kernel *k) {
 
 /* A slot is its key, its hash above two words, and the value.  Occupancy is
  * the value's own: every V defines `V##_live`, false for the all-zero value a
- * fresh slot holds -- a kernel's block_dim, a record pointer.  A put of a value
+ * fresh slot holds -- a kernel's block_dim.  A put of a value
  * that is not live would leave a hole in a probe chain, so the compile callback
  * rejects block_dim 0.  At one and two words the hash is a multiply or two
  * away, so a slot leaves it out (a zero-length array, which gcc and clang
@@ -219,7 +218,7 @@ static inline int intj_kernel_live(const intj_kernel *k) {
     PyMem_RawFree(slots);                                                      \
   }
 
-/* The level-0 cache behind one interface, so the entry template never names an
+/* The kernel cache behind one interface, so the entry template never names an
  * implementation.  INTJ_CACHE_{INTJ,TSL,ABSL} selects it; the last two are C++
  * and force the module to be compiled as C++.  `intj_cache` is POD in every
  * mode -- it lives in zeroed module state -- so the C++ maps are held by

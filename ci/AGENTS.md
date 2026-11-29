@@ -43,8 +43,7 @@ target as separate invocations.
 - A test that needs a GPU, in a file `test-cpu.sh` lists, is marked
   `@pytest.mark.gpu`; one that needs triton, in a triton-free file, calls
   `pytest.importorskip("triton")`. A new GPU-free test file goes in that list.
-  `test_launcher.py` and `test_tuned.py` stay out: collecting them queries the
-  GPU (`knob_helpers`).
+  `test_launcher.py` stays out: collecting it queries the GPU (`knob_helpers`).
 - Anything that goes into an image is under `ci/dockerfiles/`: every file there
   feeds the tag hash.
 - A published tag is never rebuilt; to refresh base images and unpinned

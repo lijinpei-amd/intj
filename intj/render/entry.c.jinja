@@ -41,19 +41,9 @@
 {% endif %}
 #include "intj_map.h"
 
-{# a named pointer type: the maps' `const V *` must mean a const slot, not a pointer to const #}
-{% macro rec_type(l) %}{% if l.final %}intj_final{% else %}intj_rec_{{ l.n }}_ref{% endif %}{% endmacro %}
-{% macro rec_release(l) %}{% if l.final %}intj_final_release{% else %}intj_rec_{{ l.n }}_release{% endif %}{% endmacro %}
-/* The final-level record, stored by value in whichever map holds it. */
+/* One compiled kernel's record, stored by value in the kernel cache. */
 typedef struct {
   intj_kernel k;
-{% if tuned %}
-  /* (value, is_bool) per dependent value C reads, stored at this level */
-  int64_t dep[{{ levels[-1].dep_len }}];
-{% endif %}
-{% if tuned_meta %}
-  PyObject *meta; /* tuned parameter values, for grid_py */
-{% endif %}
 } intj_final;
 static inline int intj_final_live(const intj_final *f) { return intj_kernel_live(&f->k); }
 
@@ -62,36 +52,15 @@ static void intj_final_release(intj_final *f) {
 {% if return_compiled %}
   Py_XDECREF(f->k.compiled);
 {% endif %}
-{% if tuned_meta %}
-  Py_XDECREF(f->meta);
-{% endif %}
   (void)f;
 }
 
-{% for l in inner_levels %}
-INTJ_DEFINE_MAP(intj_map_{{ l.child.n }}, {{ l.child.key_len }}, {{ rec_type(l.child) }}, 4)
-/* Level {{ l.n }}: never moves once published, so a walk reads it unlocked. */
-typedef struct {
-  int64_t dep[{{ l.dep_len }}];
-  intj_map_{{ l.child.n }} child;
-} intj_rec_{{ l.n }};
-typedef intj_rec_{{ l.n }} *intj_rec_{{ l.n }}_ref;
-static inline int intj_rec_{{ l.n }}_ref_live(const intj_rec_{{ l.n }}_ref *p) { return *p != NULL; }
-static void intj_rec_{{ l.n }}_release(intj_rec_{{ l.n }} **p) {
-  intj_rec_{{ l.n }} *r = *p;
-  intj_map_{{ l.child.n }}_free(&r->child, {{ rec_release(l.child) }});
-  PyMem_RawFree(r);
-}
-{% endfor %}
-INTJ_DEFINE_CACHE({{ rec_type(levels[0]) }})
-{% if not tuned %}
+INTJ_DEFINE_CACHE(intj_final)
 #ifdef INTJ_CACHE_INTJ
 /* the key, the hash above two words, and the record with no padding */
 static_assert(sizeof(intj_cache_slot) == 8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
               "kernel-cache slot layout");
 #endif
-{% endif %}
-#define INTJ_V0_RELEASE {{ rec_release(levels[0]) }}
 
 #include "intj_runtime.h"
 static_assert(sizeof(intj_cache) <= sizeof(((intj_bound_launcher *)0)->cache),
@@ -124,62 +93,31 @@ static const char *const intj_param_names[{{ param_names_len }}] = {
 
 {# o: an Operand of a lowered Step; t: the function's temp prefix #}
 {% macro operand(o, t) -%}
-{% if o.kind == 'temp' %}{{ t }}_{{ o.index }}{% elif o.kind == 'int' %}{{ o.index }}{% elif o.kind == 'int64_min' %}INT64_MIN{% elif o.kind == 'arg' %}args[{{ o.index }}]{% elif o.kind == 'dep' %}dep[{{ o.index }}]{% else %}comp[{{ o.index }}]{% endif %}
+{% if o.kind == 'temp' %}{{ t }}_{{ o.index }}{% elif o.kind == 'int' %}{{ o.index }}{% elif o.kind == 'int64_min' %}INT64_MIN{% else %}args[{{ o.index }}]{% endif %}
 {%- endmacro %}
 
-{% macro compare(fn) -%}
-{% if fn == 'eq' %}=={% elif fn == 'ne' %}!={% elif fn == 'lt' %}<{% elif fn == 'le' %}<={% elif fn == 'gt' %}>{% else %}>={% endif %}
-{%- endmacro %}
-
-{# steps: a lowered grid or heuristic (key.Step documents each op); pad: indentation #}
+{# steps: a lowered grid (key.Step documents each op); pad: indentation #}
 {% macro lowered(steps, t, pad) -%}
 {% for s in steps -%}
 {% if s.op == 'declare' -%}
-{{ pad }}int64_t {{ operand(s.out, t) }}{% if s.a is not none %} = {{ operand(s.a, t) }}{% endif %}{% if s.out2 is not none %}, {{ operand(s.out2, t) }} = {{ operand(s.b, t) }}{% endif %};
+{{ pad }}int64_t {{ operand(s.out, t) }}{% if s.a is not none %} = {{ operand(s.a, t) }}{% endif %};
 {% elif s.op == 'assign' -%}
-{{ pad }}{{ operand(s.out, t) }} = {{ operand(s.a, t) }};{% if s.out2 is not none %} {{ operand(s.out2, t) }} = {{ operand(s.b, t) }};{% endif %}
-{% elif s.op == 'not' -%}
-{{ pad }}{{ operand(s.out, t) }} = !{{ operand(s.a, t) }};
-{% elif s.op == 'compare' -%}
-{{ pad }}{{ operand(s.out, t) }} = {{ operand(s.a, t) }} {{ compare(s.fn) }} {{ operand(s.b, t) }};
+{{ pad }}{{ operand(s.out, t) }} = {{ operand(s.a, t) }};
 {% elif s.op == 'min' -%}
 {{ pad }}{{ operand(s.out, t) }} = {{ operand(s.a, t) }} < {{ operand(s.b, t) }} ? {{ operand(s.a, t) }} : {{ operand(s.b, t) }};
-{% elif s.op == 'is_none' -%}
-{{ pad }}{{ operand(s.out, t) }} = {% if s.negate %}!{% endif %}({{ operand(s.a, t) }}{% if s.a.kind == 'arg' %} == Py_None{% endif %});
-{% elif s.op == 'pick' -%}
-{{ pad }}if ({{ operand(s.c, t) }} {{ compare(s.fn) }} {{ operand(s.a, t) }}) { {{ operand(s.out, t) }} = {{ operand(s.c, t) }}; {{ operand(s.out2, t) }} = {{ operand(s.d, t) }}; } else { {{ operand(s.out, t) }} = {{ operand(s.a, t) }}; {{ operand(s.out2, t) }} = {{ operand(s.b, t) }}; }
 {% elif s.op == 'checked' -%}
-{{ pad }}if (intj_grid_{{ s.fn }}({{ operand(s.a, t) }}{% if s.b is not none %}, {{ operand(s.b, t) }}{% endif %}, &{{ operand(s.out, t) }}) != 0) return -1;
-{% elif s.op == 'heur_arg' -%}
-{{ pad }}if (intj_heur_arg({{ operand(s.a, t) }}, "{{ s.name }}", &{{ operand(s.out, t) }}, &{{ operand(s.out2, t) }}) != 0) return -1;
-{% elif s.op == 'heur_tensor' -%}
-{{ pad }}if (intj_heur_tensor({{ operand(s.a, t) }}, &st->torch, "{{ s.name }}", "{{ s.fn }}", {% if s.b is not none %}1, {{ s.b.index }}L{% else %}0, 0L{% endif %}, &{{ operand(s.out, t) }}) != 0) return -1;
-{% elif s.op == 'heur_dtype' -%}
-{{ pad }}if (intj_heur_dtype({{ operand(s.a, t) }}, &st->torch, "{{ s.name }}", &{{ operand(s.out, t) }}) != 0) return -1;
+{{ pad }}if (intj_grid_{{ s.fn }}({{ operand(s.a, t) }}, {{ operand(s.b, t) }}, &{{ operand(s.out, t) }}) != 0) return -1;
 {% elif s.op == 'grid_input' -%}
 {{ pad }}if (intj_grid_input_{{ s.fn }}({{ operand(s.a, t) }}, "{{ s.name }}", &{{ operand(s.out, t) }}) != 0) return -1;
-{% elif s.op == 'grid_input_dep' -%}
-{{ pad }}if (intj_grid_input_dep({{ operand(s.a, t) }}, {{ operand(s.b, t) }}, {{ 1 if s.fn == 'bool' else 0 }}, "{{ s.name }}", &{{ operand(s.out, t) }}) != 0) return -1;
 {% elif s.op == 'grid_output' -%}
 {{ pad }}if (intj_grid_output({{ operand(s.a, t) }}, &dims[{{ s.index }}]) != 0) return -1;
 {% elif s.op == 'if' -%}
-{{ pad }}if ({% if s.negate %}!{% endif %}{{ operand(s.a, t) }}) {
+{{ pad }}if ({{ operand(s.a, t) }}) {
 {{ lowered(s.then, t, pad ~ '  ') }}{% if s.orelse is not none %}{{ pad }}} else {
 {{ lowered(s.orelse, t, pad ~ '  ') }}{% endif %}{{ pad }}}
 {% endif -%}
 {% endfor -%}
 {%- endmacro %}
-{% if tuned %}
-
-/* Lowered computed heuristics, one function per level: (value, is_bool) pairs
- * into comp.  Each runs with no lock held -- tensor reads call Python. */
-{% for steps in tuning.lowered %}
-static int intj_tuned_level_{{ loop.index0 }}(intj_state *st, PyObject *const *args, const int64_t *dep, int64_t *comp) {
-  (void)st; (void)args; (void)dep; (void)comp;
-{{ lowered(steps, 'hv', '  ') }}  return 0;
-}
-{% endfor %}
-{% endif %}
 
 {# t: a TypeCode #}
 {% macro type_code(t) -%}
@@ -350,8 +288,7 @@ INTJ_B_PTR({% if t.dtype is not none %}st->torch.abi.dtype_index[{{ t.dtype }}]{
 /* The launch and diagnostic entry points use exactly the same packing path. */
 static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
                                        PyObject *const *args, uint64_t *key, uint64_t *vals, int *nparams,
-                                       uint32_t device, intj_bound_launcher *bound, int64_t *comp,
-                                       int8_t *ranges) {
+                                       uint32_t device, intj_bound_launcher *bound, int8_t *ranges) {
   (void)ranges;
 {% if bound_params %}
   if (INTJ_UNLIKELY(!bound)) {
@@ -494,21 +431,6 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
                                    ? -1
                                    : {{ d }}.storage_nbytes <= 2147483647LL;
 {% endif %}
-{% if p.exact is not none %}
-  if (INTJ_UNLIKELY({{ d }}.kind == INTJ_VALUE_TENSOR)) {
-    PyObject *errors = PyImport_ImportModule("intj.errors");
-    PyObject *unsupported = errors ? PyObject_GetAttrString(errors, "UnsupportedKernel") : NULL;
-    Py_XDECREF(errors);
-    if (unsupported) {
-      PyErr_Format(unsupported, "intj: autotune key '%s' must be a scalar, not a tensor",
-                   intj_param_names[{{ i }}]);
-      Py_DECREF(unsupported);
-    }
-    return -1;
-  }
-{{ key_accumulate(p.exact_kind, d ~ '.kind') }}
-{{ key_accumulate(p.exact, d ~ '.bits') }}
-{% endif %}
 {% endfor %}
 {% endif %}
 {% for slot in dynamic %}
@@ -536,16 +458,6 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
 {% for part in auto_parts %}  key_word_{{ part.word }} |=
       (uint64_t)key_part_{{ part.part }}{% if part.shift %} << {{ part.shift }}{% endif %};
 {% endfor %}
-{% if tuned_level0 %}
-  if (intj_tuned_level_0(st, args, NULL, comp) != 0)
-    return -1;
-{% for c in computed_writes %}
-  key_word_{{ c.value_word }} |= (uint64_t)comp[{{ c.value_slot }}];
-  key_word_{{ c.kind.word }} |= (uint64_t)(uint8_t)comp[{{ c.kind_slot }}]{% if c.kind.shift %} << {{ c.kind.shift }}{% endif %};
-{% endfor %}
-{% else %}
-  (void)comp;
-{% endif %}
 {% for word in range(nwords) %}  intj_key_store64(key + {{ word }}, key_word_{{ word }});
 {% endfor %}
   *nparams = np;
@@ -605,17 +517,17 @@ static int intj_grid_object(PyObject *g, uint32_t *gx, uint32_t *gy, uint32_t *g
 {% if grid_py_mode %}
 
 /* grid_py(meta), where meta maps every parameter's name to its value: the
- * call's, a dynamic value, the tuned record's (`tuned`), or a fixed one. */
+ * call's, a dynamic value, or a fixed one. */
 static int intj_grid_py(intj_bound_launcher *bound, PyObject *const *dyn,
-                        PyObject *const *kargs, PyObject *tuned,
+                        PyObject *const *kargs,
                         uint32_t *gx, uint32_t *gy, uint32_t *gz) {
-  (void)dyn; (void)tuned;
+  (void)dyn;
   PyObject *meta = PyDict_New();
   if (!meta)
     return -1;
 {% for p in params %}
   if (PyDict_SetItemString(meta, intj_param_names[{{ p.index }}],
-                           {% if p.call_index is not none %}kargs[{{ p.call_index }}]{% elif p.dyn_slot is not none %}dyn[{{ p.dyn_slot }}]{% elif p.meta_slot is not none %}PyTuple_GET_ITEM(tuned, {{ p.meta_slot }}){% else %}PyTuple_GET_ITEM(bound->grid_hidden, {{ p.hidden_slot }}){% endif %}) != 0) {
+                           {% if p.call_index is not none %}kargs[{{ p.call_index }}]{% elif p.dyn_slot is not none %}dyn[{{ p.dyn_slot }}]{% else %}PyTuple_GET_ITEM(bound->grid_hidden, {{ p.hidden_slot }}){% endif %}) != 0) {
     Py_DECREF(meta);
     return -1;
   }
@@ -637,9 +549,6 @@ static inline void intj_final_list(intj_refs *refs, const intj_final *f) {
   (void)refs; (void)f;
 {% if return_compiled %}
   intj_refs_push(refs, f->k.compiled);
-{% endif %}
-{% if tuned_meta %}
-  intj_refs_push(refs, f->meta);
 {% endif %}
 }
 
@@ -673,105 +582,33 @@ static PyObject *intj_driver_error(intj_state *st, const char *call, int32_t sta
   return NULL;
 }
 
-/* The final record with the read lock held, or NULL with it released:
- * *missed is then the first level without a record, or -1 if a heuristic
- * raised.  An ordinary launcher has one level, its spec key's.  Non-final
- * records never move, so each is read after its lookup's unlock, and every
- * heuristic runs unlocked.  `dep` receives every walked level's dependent
- * values, `comp` every level's computed keys. */
-static INTJ_ALWAYS_INLINE intj_final *intj_walk(intj_state *st, intj_bound_launcher *bound,
-                                                PyObject *const *kargs, const uint64_t *key,
-                                                int64_t *comp, int64_t *dep, int *missed) {
-  (void)st; (void)kargs; (void)key; (void)comp; (void)dep;
-{% for l in levels %}
-{% if l.n == 0 %}
+/* The key's record with the read lock held, or NULL with the lock released. */
+static INTJ_ALWAYS_INLINE intj_final *intj_lookup(intj_bound_launcher *bound, const uint64_t *key) {
+  (void)key;
   INTJ_RDLOCK(&bound->lock);
 {% if nwords %}
-  {{ rec_type(l) }} *s0 = intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key);
+  intj_final *s0 = intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key);
 {% else %}
   intj_final *s0 = (intj_final *)bound->fixed_kernel;
 {% endif %}
-{% else %}
-  if (intj_tuned_level_{{ l.n }}(st, kargs, dep, comp) != 0) {
-    *missed = -1;
-    return NULL;
-  }
-  INTJ_RDLOCK(&bound->lock);
-  {{ rec_type(l) }} *s{{ l.n }} =
-      intj_map_{{ l.n }}_lookup(&rec_{{ l.parent }}->child, (const uint64_t *)(comp + {{ l.comp_at }}));
-{% endif %}
-  if (INTJ_UNLIKELY(!s{{ l.n }})) {
+  if (INTJ_UNLIKELY(!s0))
     INTJ_RWUNLOCK(&bound->lock);
-    *missed = {{ l.n }};
-    return NULL;
-  }
-{% if not l.final %}
-  intj_rec_{{ l.n }} *rec_{{ l.n }} = *s{{ l.n }};
-  INTJ_RWUNLOCK(&bound->lock);
-{% if l.deps %}
-  memcpy(dep + {{ l.dep_at }}, rec_{{ l.n }}->dep, sizeof(rec_{{ l.n }}->dep));
-{% endif %}
-{% else %}
-{% if l.deps %}
-  memcpy(dep + {{ l.dep_at }}, s{{ l.n }}->dep, sizeof(s{{ l.n }}->dep));
-{% endif %}
-  return s{{ l.n }};
-{% endif %}
-{% endfor %}
+  return s0;
 }
 
-static const char *const intj_computed_names[{{ computed_names_len }}] = {
-{% for name in computed_names %}    "{{ name }}",
-{% endfor %}    NULL};
-
-/* A dependent value from the callback: an exact int or a bool. */
-static int intj_dep_value(PyObject *o, int64_t *value, int64_t *is_bool) {
-  if (o == Py_True || o == Py_False) {
-    *value = o == Py_True;
-    *is_bool = 1;
-    return 0;
-  }
-  *is_bool = 0;
-  if (PyLong_CheckExact(o) && intj_as_i64(o, value) == 0)
-    return 0;
-  PyErr_SetString(PyExc_TypeError, "intj: tuned value read by C must be an int64 or bool");
-  return -1;
-}
-
-/* Miss: Python returns the record -- a tuned launcher's after tuning and
- * launching it -- and every missing level stores it; a present one must
- * agree.  No lock is held while Python runs; another thread may fill this
- * key meanwhile, and the put rechecks.  Returns the call's result, or NULL.
- * An ordinary launcher's caller then launches the stored record. */
-static PyObject *intj_fill(intj_state *st, intj_bound_launcher *bound,
-                           const uint64_t *key,
-                           int np, int64_t device_ordinal, uint64_t stream,
-                           uint32_t gx, uint32_t gy, uint32_t gz,
-                           PyObject *const *args, int64_t *comp, int64_t *dep,
-                           const int8_t *ranges, PyObject *launcher) {
-  (void)comp; (void)dep;
-{% if grid_mode == 'cpp' %}
-  PyObject *controls = PyTuple_New({{ grid_count }});
-  if (!controls)
-    return NULL;
-  for (int i = 0; i < {{ grid_count }}; i++)
-    PyTuple_SET_ITEM(controls, i, Py_NewRef(args[i]));
-{% elif grid_py_mode %}
-  PyObject *controls = Py_NewRef(Py_None);
-{% else %}
-  PyObject *controls = Py_BuildValue("(III)", gx, gy, gz);
-  if (!controls)
-    return NULL;
-{% endif %}
-  (void)gx; (void)gy; (void)gz;
+/* Miss: Python returns the record, stored unless another thread stored one for
+ * this key first -- no lock is held while Python runs, so the put rechecks.
+ * Returns 0, or -1 with an exception set; the caller then launches the stored
+ * record. */
+static int intj_fill(intj_state *st, intj_bound_launcher *bound, const uint64_t *key,
+                     int np, int64_t device_ordinal, PyObject *const *dyn,
+                     const int8_t *ranges, PyObject *launcher) {
   PyObject *blob = PyBytes_FromStringAndSize((const char *)key, INTJ_KEY_BYTES);
   PyObject *nparams_obj = blob ? PyLong_FromLong(np) : NULL;
   PyObject *device_obj = nparams_obj ? PyLong_FromLongLong(device_ordinal) : NULL;
-  PyObject *stream_obj = device_obj ? PyLong_FromUnsignedLongLong(stream) : NULL;
-  if (!stream_obj) {
-    Py_XDECREF(blob); Py_XDECREF(nparams_obj); Py_XDECREF(device_obj);
-    Py_DECREF(controls);
-    return NULL;
+  if (!device_obj) {
+    Py_XDECREF(blob); Py_XDECREF(nparams_obj);
+    return -1;
   }
   (void)ranges;
   PyObject *kwnames = NULL;
@@ -792,105 +629,51 @@ static PyObject *intj_fill(intj_state *st, intj_bound_launcher *bound,
   kwnames = unbuilt ? NULL : Py_BuildValue("(s)", "ranges");
   if (!kwnames) {
     Py_XDECREF(observed);
-    Py_DECREF(blob); Py_DECREF(nparams_obj);
-    Py_DECREF(device_obj); Py_DECREF(stream_obj); Py_DECREF(controls);
-    return NULL;
+    Py_DECREF(blob); Py_DECREF(nparams_obj); Py_DECREF(device_obj);
+    return -1;
   }
 {% endif %}
-  /* after the controls: the dynamic values, then the public kernel arguments */
-  PyObject *cb_args[7 + INTJ_NDYN + INTJ_NPARAMS];
+  /* after the device: the dynamic values, then the public kernel arguments */
+  PyObject *cb_args[5 + INTJ_NDYN + INTJ_NPARAMS];
   cb_args[0] = launcher;
   cb_args[1] = blob; cb_args[2] = nparams_obj; cb_args[3] = device_obj;
-  cb_args[4] = stream_obj; cb_args[5] = controls;
   for (int i = 0; i < INTJ_NDYN + INTJ_NPARAMS; i++)
-    cb_args[6 + i] = args[{{ grid_count }} + i];
+    cb_args[4 + i] = dyn[i];
 {% if nranges %}
-  cb_args[6 + INTJ_NDYN + INTJ_NPARAMS] = observed;
+  cb_args[4 + INTJ_NDYN + INTJ_NPARAMS] = observed;
 {% endif %}
   PyObject *res = PyObject_VectorcallMethod(st->compile_name, cb_args,
-                                            6 + INTJ_NDYN + INTJ_NPARAMS, kwnames);
-  Py_DECREF(blob); Py_DECREF(nparams_obj);
-  Py_DECREF(device_obj); Py_DECREF(stream_obj); Py_DECREF(controls);
+                                            4 + INTJ_NDYN + INTJ_NPARAMS, kwnames);
+  Py_DECREF(blob); Py_DECREF(nparams_obj); Py_DECREF(device_obj);
 {% if nranges %}
   Py_DECREF(observed); Py_DECREF(kwnames);
 {% endif %}
   if (!res)
-    return NULL;
-  /* (function, block_dim, shared, nparams[, compiled[, deps, computed[, meta]]]) */
+    return -1;
+  /* (function, block_dim, shared, nparams[, compiled]) */
   unsigned long long function;
   unsigned int block_dim, shared, nparams;
-  PyObject *compiled = NULL, *deps = NULL, *computed = NULL, *meta = NULL;
-  if (!PyArg_ParseTuple(res, "KIII|OOOO", &function, &block_dim, &shared, &nparams,
-                        &compiled, &deps, &computed, &meta)) {
+  PyObject *compiled = NULL;
+  if (!PyArg_ParseTuple(res, "KIII|O", &function, &block_dim, &shared, &nparams,
+                        &compiled)) {
     Py_DECREF(res);
-    return NULL;
+    return -1;
   }
   if (INTJ_UNLIKELY(block_dim == 0)) { /* marks an empty map slot */
     Py_DECREF(res);
     PyErr_SetString(PyExc_ValueError, "intj: compile callback returned block_dim 0");
-    return NULL;
+    return -1;
   }
 {% if return_compiled %}
   if (!compiled) {
     Py_DECREF(res);
     PyErr_SetString(PyExc_TypeError,
                     "intj: with return_compiled, a record's fifth item is its CompiledKernel");
-    return NULL;
+    return -1;
   }
 {% endif %}
   intj_final fresh;
   memset(&fresh, 0, sizeof(fresh));
-  if (deps ? !PyTuple_CheckExact(deps) || PyTuple_GET_SIZE(deps) != {{ ndeps }}
-           : {{ ndeps }} != 0) {
-    Py_DECREF(res);
-    PyErr_SetString(PyExc_RuntimeError, "intj: compile callback returned the wrong deps; this is an intj bug");
-    return NULL;
-  }
-{% if tuned_meta %}
-  if (!meta || !PyTuple_CheckExact(meta) || PyTuple_GET_SIZE(meta) != {{ nmeta }}) {
-    Py_DECREF(res);
-    PyErr_SetString(PyExc_RuntimeError, "intj: compile callback returned the wrong meta; this is an intj bug");
-    return NULL;
-  }
-{% endif %}
-  /* Every level's dependent values, in the slots the walk would fill. */
-  for (int i = 0; i < {{ ndeps }}; i++)
-    if (intj_dep_value(PyTuple_GET_ITEM(deps, i), &dep[2 * i], &dep[2 * i + 1]) != 0) {
-      Py_DECREF(res);
-      return NULL;
-    }
-{% if levels[-1].deps %}
-  memcpy(fresh.dep, dep + {{ levels[-1].dep_at }}, sizeof(fresh.dep));
-{% endif %}
-  /* Keys past level 0, from the values this run recorded; no lock is held. */
-{% for l in later_levels %}
-  if (intj_tuned_level_{{ l.n }}(st, args + {{ grid_count }} + INTJ_NDYN, dep, comp) != 0) {
-    Py_DECREF(res);
-    return NULL;
-  }
-{% endfor %}
-  /* The lowering must agree with Triton's own evaluation, kind included. */
-  if (computed ? !PyTuple_CheckExact(computed) || PyTuple_GET_SIZE(computed) != {{ ncomp }}
-               : {{ ncomp }} != 0) {
-    Py_DECREF(res);
-    PyErr_SetString(PyExc_RuntimeError, "intj: compile callback returned the wrong computed; this is an intj bug");
-    return NULL;
-  }
-  for (int i = 0; i < {{ ncomp }}; i++) {
-    PyObject *item = PyTuple_GET_ITEM(computed, i);
-    int64_t value = 0;
-    int same = item == Py_True || item == Py_False
-                   ? comp[2 * i + 1] == 1 && comp[2 * i] == (item == Py_True)
-                   : comp[2 * i + 1] == 0 && PyLong_CheckExact(item) &&
-                         intj_as_i64(item, &value) == 0 && value == comp[2 * i];
-    if (!same) {
-      PyErr_Format(PyExc_RuntimeError,
-                   "intj: heuristic '%s' lowered to %lld but Triton computed %R; this is an intj bug",
-                   intj_computed_names[i], (long long)comp[2 * i], item);
-      Py_DECREF(res);
-      return NULL;
-    }
-  }
   fresh.k.function = (void *)(uintptr_t)function;
   fresh.k.block_dim = block_dim;
   fresh.k.shared = shared;
@@ -898,12 +681,8 @@ static PyObject *intj_fill(intj_state *st, intj_bound_launcher *bound,
 {% if return_compiled %}
   fresh.k.compiled = Py_NewRef(compiled);
 {% endif %}
-{% if tuned_meta %}
-  fresh.meta = Py_NewRef(meta);
-{% endif %}
   Py_DECREF(res);
-  int taken = 0, failed = 0, mismatch = 0;
-  PyObject *out = NULL;
+  int taken = 0, failed = 0;
 {% if nwords %}
   intj_cache *cache = INTJ_BOUND_CACHE_OF(bound);
 {% endif %}
@@ -924,13 +703,9 @@ static PyObject *intj_fill(intj_state *st, intj_bound_launcher *bound,
       failed = 1;
     }
   }
-{% elif nlevels == 1 %}
+{% else %}
   intj_final *stored = intj_cache_lookup(cache, key);
-  if (stored) {
-{% if tuned %}
-    mismatch = memcmp(stored->dep, fresh.dep, sizeof(fresh.dep)) != 0;
-{% endif %}
-  } else {
+  if (!stored) {
     stored = intj_refs_reserve(&bound->refs, INTJ_FINAL_REFS) == 0
                  ? intj_cache_put(cache, key, &fresh)
                  : NULL;
@@ -939,123 +714,20 @@ static PyObject *intj_fill(intj_state *st, intj_bound_launcher *bound,
     if (taken)
       intj_final_list(&bound->refs, stored);
   }
-{% else %}
-  {{ rec_type(levels[0]) }} *s0 = intj_cache_lookup(cache, key);
-  if (!s0) {
-    intj_rec_0 *r = (intj_rec_0 *)PyMem_RawCalloc(1, sizeof(intj_rec_0));
-    if (r && intj_map_1_init(&r->child) == 0) {
-{% if levels[0].deps %}
-      memcpy(r->dep, dep + {{ levels[0].dep_at }}, sizeof(r->dep));
-{% endif %}
-      s0 = intj_cache_put(cache, key, &r);
-      if (!s0) {
-        intj_map_1_free(&r->child, {{ rec_release(levels[1]) }});
-        PyMem_RawFree(r);
-      }
-    } else {
-      PyMem_RawFree(r);
-    }
-    failed = !s0;
-{% if levels[0].deps %}
-  } else {
-    mismatch |= memcmp((*s0)->dep, dep + {{ levels[0].dep_at }}, sizeof((*s0)->dep)) != 0;
-{% endif %}
-  }
-{% for l in later_levels %}
-  {{ rec_type(l) }} *s{{ l.n }} = NULL;
-  if (!failed && !mismatch) { /* a disagreeing parent gets no children */
-    const uint64_t *k{{ l.n }} = (const uint64_t *)(comp + {{ l.comp_at }});
-    s{{ l.n }} = intj_map_{{ l.n }}_lookup(&(*s{{ l.parent }})->child, k{{ l.n }});
-{% if l.final %}
-    if (!s{{ l.n }}) {
-      s{{ l.n }} = intj_refs_reserve(&bound->refs, INTJ_FINAL_REFS) == 0
-                       ? intj_map_{{ l.n }}_put(&(*s{{ l.parent }})->child, k{{ l.n }}, &fresh)
-                       : NULL;
-      taken = s{{ l.n }} != NULL;
-      failed = !s{{ l.n }};
-      if (taken)
-        intj_final_list(&bound->refs, s{{ l.n }});
-    } else {
-      mismatch |= memcmp(s{{ l.n }}->dep, fresh.dep, sizeof(fresh.dep)) != 0;
-    }
-{% else %}
-    if (!s{{ l.n }}) {
-      intj_rec_{{ l.n }} *r = (intj_rec_{{ l.n }} *)PyMem_RawCalloc(1, sizeof(intj_rec_{{ l.n }}));
-      if (r && intj_map_{{ l.child.n }}_init(&r->child) == 0) {
-{% if l.deps %}
-        memcpy(r->dep, dep + {{ l.dep_at }}, sizeof(r->dep));
-{% endif %}
-        s{{ l.n }} = intj_map_{{ l.n }}_put(&(*s{{ l.parent }})->child, k{{ l.n }}, &r);
-        if (!s{{ l.n }}) {
-          intj_map_{{ l.child.n }}_free(&r->child, {{ rec_release(l.child) }});
-          PyMem_RawFree(r);
-        }
-      } else {
-        PyMem_RawFree(r);
-      }
-      failed = !s{{ l.n }};
-{% if l.deps %}
-    } else {
-      mismatch |= memcmp((*s{{ l.n }})->dep, dep + {{ l.dep_at }}, sizeof((*s{{ l.n }})->dep)) != 0;
-{% endif %}
-    }
-{% endif %}
-  }
-{% endfor %}
-  intj_final *stored = s{{ levels[-1].n }};
-{% endif %}
-{% if return_compiled %}
-  if (stored && !mismatch)
-    out = Py_NewRef(stored->k.compiled);
 {% endif %}
   (void)stored;
   INTJ_RWUNLOCK(&bound->lock);
   if (!taken)
     intj_final_release(&fresh);
-  if (failed)
-    return PyErr_NoMemory();
-  if (mismatch) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    "intj: two tuning runs recorded different values for one key; this is an intj bug");
-    return NULL;
+  if (failed) {
+    PyErr_NoMemory();
+    return -1;
   }
-{% if return_compiled %}
-  return out;
-{% else %}
-  (void)out;
-  Py_RETURN_NONE;
-{% endif %}
+  return 0;
 }
-
-{% if tuned_meta %}
-static PyObject *intj_tuned_grid_py_launch(intj_state *st, intj_bound_launcher *bound,
-                                           const intj_final *copy, uint64_t stream,
-                                           PyObject *const *dyn, PyObject *const *args,
-                                           uint64_t *vals, int np) {
-  uint32_t gx = 1, gy = 1, gz = 1;
-  if (intj_grid_py(bound, dyn, args, copy->meta, &gx, &gy, &gz) != 0)
-    return NULL;
-  if (INTJ_UNLIKELY((uint32_t)np != copy->k.nparams)) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: kernel argument count changed; this is an intj bug");
-    return NULL;
-  }
-  if (gx && gy && gz) {
-    int32_t rc = intj_launch(st, &copy->k, gx, gy, gz, stream, vals, np);
-    if (rc)
-      return intj_driver_error(st, "{{ launch_symbol }}", rc);
-  }
-{% if return_compiled %}
-  return Py_NewRef(copy->k.compiled);
-{% else %}
-  Py_RETURN_NONE;
-{% endif %}
-}
-{% endif %}
 
 {% if grid_cpp is not none %}
-static int intj_eval_grid(PyObject *const *args, {% if tuned %}const int64_t *dep, {% endif %}uint32_t dims[3]) {
-{% if tuned %}  (void)dep;
-{% endif %}
+static int intj_eval_grid(PyObject *const *args, uint32_t dims[3]) {
 {{ lowered(grid_cpp, 'gv', '  ') }}  return 0;
 }
 {% endif %}
@@ -1113,26 +785,24 @@ static PyObject *intj_call(intj_state *st,
   PyObject *const *kargs = dyn + INTJ_NDYN;
   /* grid */
   uint32_t gx = 1, gy = 1, gz = 1;
-{% if grid_eval == 'dims' %}
+{% if grid_mode == 'dims' %}
   uint32_t *dims[3] = {&gx, &gy, &gz};
   for (int i = 0; i < {{ grid_arg_num }}; i++) {
     if (intj_grid_dim(args[i], dims[i]) != 0)
       return NULL;
   }
-{% elif grid_eval == 'cpp' %}
+{% elif grid_mode == 'cpp' %}
   uint32_t dims[3] = {1, 1, 1};
   if (intj_eval_grid(args, dims) != 0)
     return NULL;
   gx = dims[0]; gy = dims[1]; gz = dims[2];
-{% elif grid_eval == 'py' %}
+{% elif grid_mode == 'py' %}
   if (INTJ_UNLIKELY(!bound || !bound->grid_py)) {
     PyErr_SetString(PyExc_TypeError, "intj: grid_py requires its bound launcher");
     return NULL;
   }
-  if (intj_grid_py(bound, dyn, kargs, NULL, &gx, &gy, &gz) != 0)
+  if (intj_grid_py(bound, dyn, kargs, &gx, &gy, &gz) != 0)
     return NULL;
-{% elif grid_eval == 'deferred' %}
-  /* tuned: the grid may read tuned values, so it is evaluated after lookup */
 {% else %}
   if (intj_grid_object(args[0], &gx, &gy, &gz) != 0)
     return NULL;
@@ -1146,57 +816,16 @@ static PyObject *intj_call(intj_state *st,
   uint64_t key[INTJ_NWORDS];
   uint64_t vals[INTJ_NSLOTS];
   int np = 0;
-  int64_t comp[{{ comp_len }}];
   int8_t ranges[{{ range_len }}];
-  if (intj_pack(st, dyn, kargs, key, vals, &np, (uint32_t)device_ordinal, bound, comp, ranges) != 0)
+  if (intj_pack(st, dyn, kargs, key, vals, &np, (uint32_t)device_ordinal, bound, ranges) != 0)
     return NULL;
 
-  int64_t dep[{{ dep_len }}];
-  int missed = 0;
-  intj_final *kernel = intj_walk(st, bound, kargs, key, comp, dep, &missed);
+  intj_final *kernel = intj_lookup(bound, key);
   if (INTJ_UNLIKELY(!kernel)) {
-    if (missed < 0)
+    if (intj_fill(st, bound, key, np, device_ordinal, dyn, ranges, launcher) != 0)
       return NULL;
-{% if tuned %}
-    /* tuning launched it: the record is only stored */
-    return intj_fill(st, bound, key, np, device_ordinal, stream,
-                     gx, gy, gz, args, comp, dep, ranges, launcher);
-{% else %}
-    PyObject *filled = intj_fill(st, bound, key, np, device_ordinal, stream,
-                                 gx, gy, gz, args, comp, dep, ranges, launcher);
-    if (!filled)
-      return NULL;
-    Py_DECREF(filled);
-    kernel = intj_walk(st, bound, kargs, key, comp, dep, &missed);
-{% endif %}
+    kernel = intj_lookup(bound, key);
   }
-  (void)dep;
-{% if tuned_meta %}
-  /* grid_py runs Python: leave the lock with a copy of the record. */
-  intj_final copy = *kernel;
-  Py_XINCREF(copy.meta);
-{% if return_compiled %}
-  Py_XINCREF(copy.k.compiled);
-{% endif %}
-  INTJ_RWUNLOCK(&bound->lock);
-  PyObject *result = intj_tuned_grid_py_launch(st, bound, &copy, stream, dyn, kargs, vals, np);
-  Py_XDECREF(copy.meta);
-{% if return_compiled %}
-  Py_XDECREF(copy.k.compiled);
-{% endif %}
-  return result;
-{% elif grid_eval == 'deferred' %}
-  /* ponytail: evaluated under the read lock, so a grid error allocates while
-   * holding it; a free-threaded finalizer that re-enters this launcher on a
-   * miss would deadlock.  Evaluate from a copied dep array if that is seen. */
-  uint32_t dims[3] = {1, 1, 1};
-  if (intj_eval_grid(args, dep, dims) != 0) {
-    INTJ_RWUNLOCK(&bound->lock);
-    return NULL;
-  }
-  gx = dims[0]; gy = dims[1]; gz = dims[2];
-{% endif %}
-{% if not tuned_meta %}
 
   /* Held through the launch: `kernel` lives in the map.  Errors are raised
    * after the unlock, because raising allocates and can run Python. */
@@ -1206,7 +835,7 @@ static PyObject *intj_call(intj_state *st,
   uint32_t recorded_np = kernel->k.nparams;
   int32_t status = 0;
   if (INTJ_LIKELY((uint32_t)np == recorded_np)) {
-{% if launch_guard %}
+{% if return_compiled %}
     if (gx && gy && gz)
 {% endif %}
       status = intj_launch(st, &kernel->k, gx, gy, gz, stream, vals, np);
@@ -1231,7 +860,6 @@ static PyObject *intj_call(intj_state *st,
   /* Not Py_NewRef(Py_None) under the lock: from 3.12 None is immortal and
    * Py_RETURN_NONE is a plain return, where Py_NewRef still tests the count. */
   Py_RETURN_NONE;
-{% endif %}
 {% endif %}
 }
 
@@ -1307,7 +935,7 @@ static void intj_release(void *state) {
 {% if nwords %}
   if (bound->cache_ready) {
     bound->cache_ready = 0;
-    intj_cache_free(INTJ_BOUND_CACHE_OF(bound), INTJ_V0_RELEASE);
+    intj_cache_free(INTJ_BOUND_CACHE_OF(bound), intj_final_release);
   }
 {% elif fixed_device %}
   intj_final *kernel = (intj_final *)bound->fixed_kernel;
@@ -1323,9 +951,7 @@ static void intj_release(void *state) {
 }
 
 static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t nargs);
-static PyObject *intj_key_chain(void *state, PyObject *const *args, Py_ssize_t nargs);
-static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key,
-                                           intj_key_chain};
+static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key};
 
 /* _init(launcher, interner, [grid_py, fixed values], [device], *bound)
  * -> the entry's address.  Allocates and fills the launcher's state block, then
@@ -1514,62 +1140,10 @@ static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t na
   uint64_t key[INTJ_NWORDS];
   uint64_t vals[INTJ_NSLOTS];
   int np = 0;
-  int64_t comp[{{ comp_len }}];
   int8_t ranges[{{ range_len }}];
-  if (intj_pack(st, args + 1, args + 1 + INTJ_NDYN, key, vals, &np, {{ '(uint32_t)bound->device_ordinal' if fixed_device else '(uint32_t)device' }}, bound, comp, ranges) != 0)
+  if (intj_pack(st, args + 1, args + 1 + INTJ_NDYN, key, vals, &np, {{ '(uint32_t)bound->device_ordinal' if fixed_device else '(uint32_t)device' }}, bound, ranges) != 0)
     return NULL;
   return Py_BuildValue("(y#i)", (const char *)key, (Py_ssize_t)INTJ_KEY_BYTES, np);
-}
-
-/* Debug: the key of every level this call would walk, and whether its final
- * record exists.  key_chain(device, *dynamic, *public_args) -> ((bytes, ...), found) */
-static PyObject *intj_key_chain(void *state, PyObject *const *args, Py_ssize_t nargs) {
-  intj_bound_launcher *bound = (intj_bound_launcher *)state;
-  intj_state *st = (intj_state *)bound->st;
-  int64_t device = 0;
-  if (nargs != 1 + INTJ_NDYN + INTJ_NPARAMS || !PyLong_CheckExact(args[0]) ||
-      intj_as_i64(args[0], &device) != 0 || device < 0 || device > 255) {
-    PyErr_SetString(PyExc_TypeError, "intj: key_chain(device, *dynamic, *public_args)");
-    return NULL;
-  }
-{% if nwords %}
-  if (!bound->cache_ready) {
-    PyErr_SetString(PyExc_TypeError, "intj: key_chain needs a live launcher");
-    return NULL;
-  }
-{% endif %}
-  uint64_t key[INTJ_NWORDS];
-  uint64_t vals[INTJ_NSLOTS];
-  int64_t comp[{{ comp_len }}];
-  int64_t dep[{{ dep_len }}];
-  int8_t ranges[{{ range_len }}];
-  int np = 0;
-  if (intj_pack(st, args + 1, args + 1 + INTJ_NDYN, key, vals, &np, {{ '(uint32_t)bound->device_ordinal' if fixed_device else '(uint32_t)device' }}, bound, comp, ranges) != 0)
-    return NULL;
-  int missed = 0;
-  intj_final *kernel = intj_walk(st, bound, args + 1 + INTJ_NDYN, key, comp, dep, &missed);
-  if (kernel)
-    INTJ_RWUNLOCK(&bound->lock);
-  else if (missed < 0)
-    return NULL;
-  int walked = kernel ? {{ nlevels }} : missed + 1;
-  static const int offsets[] = { {% for l in levels %}{{ l.comp_offset }}, {% endfor %}0 };
-  static const int counts[] = { {% for l in levels %}{{ l.computed }}, {% endfor %}0 };
-  (void)offsets; (void)counts;
-  PyObject *keys = PyTuple_New(walked);
-  if (!keys)
-    return NULL;
-  for (int n = 0; n < walked; n++) {
-    PyObject *item = n == 0 ? PyBytes_FromStringAndSize((const char *)key, INTJ_KEY_BYTES)
-                            : PyBytes_FromStringAndSize((const char *)(comp + 2 * offsets[n]),
-                                                        16 * counts[n]);
-    if (!item) {
-      Py_DECREF(keys);
-      return NULL;
-    }
-    PyTuple_SET_ITEM(keys, n, item);
-  }
-  return Py_BuildValue("(NO)", keys, kernel ? Py_True : Py_False);
 }
 
 /* _set_torch_abi(layout, dtype_index) -- install the torch ABI.

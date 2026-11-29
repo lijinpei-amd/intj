@@ -48,8 +48,6 @@ typedef struct intj_launcher_ops {
   /* drops the block's references, frees its cache and lock, then the block */
   void (*release)(void *state);
   PyObject *(*spec_key)(void *state, PyObject *const *args, Py_ssize_t nargs);
-  /* every level's key a call walks; an ordinary launcher's one */
-  PyObject *(*key_chain)(void *state, PyObject *const *args, Py_ssize_t nargs);
 } intj_launcher_ops;
 
 typedef struct intj_launcher {

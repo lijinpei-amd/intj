@@ -248,14 +248,6 @@ static PyObject *intj_launcher_base_spec_key(PyObject *self,
   return state ? h->ops->spec_key(state, args, nargs) : NULL;
 }
 
-static PyObject *intj_launcher_base_key_chain(PyObject *self,
-                                              PyObject *const *args,
-                                              Py_ssize_t nargs) {
-  intj_launcher *h = (intj_launcher *)self;
-  void *state = intj_launcher_base_built_state(h);
-  return state ? h->ops->key_chain(state, args, nargs) : NULL;
-}
-
 /* _C_set_options(options): only from inside _C_locked on this thread, so
  * edits and a first call are ordered; refused once built. */
 static PyObject *intj_launcher_base_set_options(PyObject *self,
@@ -352,9 +344,8 @@ static PyObject *intj_launcher_base_new(PyTypeObject *type, PyObject *args,
 }
 
 /* `_C_` marks every attribute and method this type defines;
- * intj.launcher.Launcher exposes the public ones as `options`, `build()`,
- * `spec_key()` and `key_chain()`, and runs `check()` and its `_foo` edits
- * under `_C_locked`.  It defines `_build_body`, which the first call runs. */
+ * intj.launcher.Launcher exposes the public ones as `options`, `build()` and
+ * `spec_key()`, and runs `check()` and its `_foo` edits under `_C_locked`.  It defines `_build_body`, which the first call runs. */
 static PyGetSetDef intj_launcher_base_getset[] = {
     {(char *)"_C_options", intj_launcher_base_member, NULL, NULL,
      INTJ_MEMBER(options)},
@@ -366,8 +357,6 @@ static PyGetSetDef intj_launcher_base_getset[] = {
 static PyMethodDef intj_launcher_base_type_methods[] = {
     {"_C_build", intj_launcher_base_build_method, METH_NOARGS, NULL},
     {"_C_spec_key", (PyCFunction)(void (*)(void))intj_launcher_base_spec_key,
-     METH_FASTCALL, NULL},
-    {"_C_key_chain", (PyCFunction)(void (*)(void))intj_launcher_base_key_chain,
      METH_FASTCALL, NULL},
     {"_C_locked", intj_launcher_base_locked, METH_O, NULL},
     {"_C_set_options", intj_launcher_base_set_options, METH_O, NULL},

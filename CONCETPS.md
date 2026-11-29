@@ -38,9 +38,9 @@ and saves the absolute offset before the first launch.
 
 | Term | Definition |
 | --- | --- |
-| spec key | The bytes a launch looks its compiled kernel up by: the key fields of the parameters, level-0 computed keys and dynamic values, then the device byte unless the launcher is bound to a device. |
-| key field | One piece of a parameter's spec key: a `descriptor` (type and facts), a `payload` (a constexpr's value), or `exact_kind`/`exact` (an exact key). |
-| call layout | Where each parameter sits in the public call (`call_index`, None when baked, bound or tuned) and which take objects (`memo`). Places no key field. |
+| spec key | The bytes a launch looks its compiled kernel up by: the key fields of the parameters and dynamic values, then the device byte unless the launcher is bound to a device. |
+| key field | One piece of the spec key: a parameter's `descriptor` (type and facts) or `payload` (a constexpr's value), or a dynamic value's `exact_kind`/`exact`. |
+| call layout | Where each parameter sits in the public call (`call_index`, None when baked, bound or dynamic) and which take objects (`memo`). Places no key field. |
 | key layout | Where every key field sits in the spec key, widest first, and how many 64-bit words the key takes. |
 | compiler input | What Triton is given for one call: signature, constants and attrs. The key must never be coarser than it. |
 | scalar type name | Triton's canonical name for a scalar (`u1`, `i8`..`u64`, `fp32`, `fp64`); a pointer's is `*` plus its element's. `intj/scalar_types.py` holds their kinds and widths. |
@@ -50,7 +50,7 @@ and saves the absolute offset before the first launch.
 
 | Term | Definition |
 | --- | --- |
-| record | What a miss returns for C to cache and launch: `(function, block_dim, shared, nparams[, compiled[, deps, computed[, meta]]])`. |
+| record | What a miss returns for C to cache and launch: `(function, block_dim, shared, nparams[, compiled])`. |
 | kernel compiler | `intj/compiler.py`'s `KernelCompiler`: turns a miss into a record, compiling each identity once per device through `triton_load`. |
 | compile override | A launcher's replacement for its kernel compiler's misses (`override_compile`), for tests and benchmarks. |
 
@@ -62,7 +62,7 @@ they merge.
 | Term | Definition |
 | --- | --- |
 | base options | The launcher's `options=`, fixed for every compile. |
-| overlay | What one call or candidate sets over the base: parameter-fed, dynamic and autotune-config values. Validation keeps their names disjoint. |
+| overlay | What one call sets over the base: parameter-fed and dynamic values. Validation keeps their names disjoint. |
 | knob | A Triton knob that sets a compile option (`KNOBS`). `debug` is ORed in; the others overwrite. Applied after the overlay. |
 | parameter-fed option | A `tl.constexpr` parameter named like a compile option: each call's value also sets that option. |
 

@@ -20,8 +20,6 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   `ml_meth` with a plain load; the build publishes `state` before a release store
   of `ml_meth`, which x86-64 orders. Recheck (or have the entry fall back to an
   acquire reload of `state`) when ARM64 is supported.
-- **Multi-GPU on NVIDIA.** The sm_89 machine has one card, so
-  `test_tuned.py`'s two-GPU case is still skipped there; it passes on AMD.
 - **`noexcept` at the CPython boundary in C++ builds.** STATIC_COMPILE tensor
   access and non-intj cache backends compile the extension as C++. An
   exception escaping `entry` into CPython's C frames is UB; `INTJ_NOEXCEPT` on the
@@ -61,10 +59,6 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   Rewrite the kernels to build layouts in-kernel from constexpr ints, or add
   value-keyed layout constexprs. The Triton tree has ~75 such entries
   (`unsupported_layout_constexpr`) plus 6 with tuples.
-- **`Autotuner.cache` is not mirrored.** intj copies back `best_config`,
-  `bench_time` and `configs_timings` after tuning, but not `cache` itself, so
-  code inspecting `len(kernel.cache)` sees 0 even after a tuned launch; either
-  mirror entries back per key or warm-start intj's own cache from it.
 - **Keyword arguments at launch.** Launchers are `METH_FASTCALL` (positional
   only); `METH_FASTCALL | METH_KEYWORDS` (vectorcall `kwnames`) would accept
   keywords with no cost for positional calls (`kwnames` `NULL`) -- needs a
@@ -121,5 +115,3 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   decoding only if it is faster and passes `intj/tools/check.py`.
 - Annotated fast paths: pinning a parameter's type skips the generic classifier
   (~185 ns vs ~275 ns measured upstream on a 10-arg kernel).
-- Tuned launches decode arguments on the generic path; the auto-decode macros do
-  not handle exact keys yet.

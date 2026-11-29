@@ -35,14 +35,13 @@ from .kernel_cache import KernelCache
 from .options import MakeLauncherOption
 from .render import deps as render_deps
 from .render import module as render_module
-from .render.key import Param, TuningRender
+from .render.key import Param
 from .scalar_types import triton_name
 from .specialization import KeyLayout, call_layout, key_layout
 from .torch_intf.torch_abi import TorchAccessMode
 
 if TYPE_CHECKING:
     from .grid import GridCode
-    from .tuning import Tuned
 
 # triton ships no type information
 JitFunction = Any
@@ -85,8 +84,7 @@ class BuildPlan:
     """
 
     option: MakeLauncherOption  # `delayed` already called
-    jit_func: JitFunction  # the chain unwrapped, checked
-    tuned: Tuned | None  # its render complete
+    jit_func: JitFunction  # checked
     params: tuple[ResolvedParam, ...]  # bound tensors' types resolved
     layout: KeyLayout  # `params` numbered in the call, key fields placed
     compile_options: tuple[tuple[str, Any], ...]  # `options=`, checked and sorted
@@ -104,16 +102,11 @@ class BuildPlan:
     doc: bytes  # the launcher's `__text_signature__`
 
 
-def is_chain(kernel: object) -> bool:
-    """Returns whether `kernel` is an autotune/heuristics layer: a TunedLauncher's."""
-    return type(kernel) in (_imports.Autotuner, _imports.Heuristics)
-
-
 def build_plan(option: MakeLauncherOption) -> BuildPlan:
     """Runs every GPU-free check on `option` and returns what the build needs.
 
-    In order: the option's own values; `TRITON_INTERPRET=1` and the kernel;
-    its annotations and tuning plan; `dynamic_options` and `options=`; the
+    In order: the option's own values; `TRITON_INTERPRET=1`, tuner wrappers
+    and the kernel; its annotations; `dynamic_options` and `options=`; the
     grid; the Torch access mode; warnings; bound values; then provisioning,
     which may reach the network.
 
@@ -133,44 +126,26 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
     """
     assert option.delayed is None, "resolve delayed first"
     dynamic = _check_values(option)
-    kernel, chain = _checked_kernel(option)
+    kernel = _checked_kernel(option)
     options = dict(sorted((option.options or {}).items()))
     kernel = _check_kernel(kernel, options, option.assume_constant_globals)
     if not option.no_gpu:  # a host build compiles nothing
         refuse_compile_hooks()
     global_values = _global_values(kernel) if option.assume_constant_globals else ()
     baked_options = _baked_options(options, kernel, option.extra_annotation)
-    resolved, tuned = _annotate(option, kernel, chain, options, baked_options)
-    _check_dynamic(dynamic, options, kernel, tuned)
+    resolved = _annotate(option, kernel, baked_options)
+    _check_dynamic(dynamic, options, kernel)
     resolved = _mark_dynamic(resolved, dynamic)
     options = {n: v for n, v in options.items() if n not in baked_options}
     # unbound: binding below changes no parameter's place in the call
     numbered = call_layout(resolved)
-    render: TuningRender | None = None
-    deps: Mapping[str, int] | None = None
-    if tuned is not None:
-        from .tuning import tuning_render
-
-        render = tuning_render(
-            tuned.plan, resolved, numbered, option.grid_cpp, option.grid_py
-        )
-        deps = {n: i for i, n in enumerate(render.dep_names)}
-    grid = _grid(option, resolved, numbered, deps, dynamic)
+    grid = _grid(option, resolved, numbered, dynamic)
     access = render_module._resolve_torch_access_mode(option.torch_access_mode)  # pyright: ignore[reportPrivateUsage]  # shared access checks
     _warn_unverifiable(option, resolved, kernel, global_values)
     params, device_binding, args, hidden = _bind(option, resolved)
     if grid.mode == "py":
         grid = dataclasses.replace(grid, hidden=hidden)
-    layout = key_layout(
-        call_layout(params),
-        device_binding,
-        render.computed[0] if render is not None else 0,
-        dynamic,
-    )
-    if tuned is not None and render is not None:
-        # level-0 computed keys are placed with the spec fields
-        render = dataclasses.replace(render, computed_fields=layout.computed_fields)
-        tuned = dataclasses.replace(tuned, render=render)
+    layout = key_layout(call_layout(params), device_binding, dynamic)
     doc = _launch_doc(
         layout.params, device_binding is DeviceBinding.FIXED, grid, dynamic
     )
@@ -186,7 +161,6 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
     return BuildPlan(
         option=option,
         jit_func=kernel,
-        tuned=tuned,
         params=params,
         layout=layout,
         compile_options=tuple(options.items()),
@@ -273,34 +247,36 @@ def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
     return declared
 
 
-def _checked_kernel(option: MakeLauncherOption) -> tuple[JitFunction, Any]:
-    """Returns the kernel under any autotune/heuristics chain, and the chain."""
+def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
+    """Returns `option.jit_func` unless it is interpreted or a tuner wrapper."""
     _imports.ensure_triton_imported()
     # Decoration never gets here, so a module-level `@make_launcher` still
     # imports under the interpreter; check() and the first call refuse.
     if _imports.knobs.runtime.interpret:
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
     render_module._verified_cpython_header()  # pyright: ignore[reportPrivateUsage]  # shared ABI check
-    chain = kernel = option.jit_func
-    while is_chain(kernel):
-        kernel = kernel.fn
+    kernel = option.jit_func
+    if isinstance(kernel, (_imports.Autotuner, _imports.Heuristics)):
+        raise UnsupportedKernel(
+            "intj: @triton.autotune and @triton.heuristics are not supported, got "
+            f"{type(kernel).__name__}; make the launcher for the @triton.jit "
+            "function inside, with every value they would choose given"
+        )
     interpreted = _imports.interpreted_function()
     if interpreted is not None and isinstance(kernel, interpreted):
         # decorated under `TRITON_INTERPRET=1` and called with it off:
         # `@triton.jit` returned an InterpretedFunction, not a JITFunction,
         # with none of the attributes the analysis below needs
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
-    return kernel, chain
+    return kernel
 
 
 def _annotate(
     option: MakeLauncherOption,
     kernel: JitFunction,
-    chain: Any,
-    options: Mapping[str, Any],
     baked_options: Mapping[str, Any],
-) -> tuple[tuple[ResolvedParam, ...], Tuned | None]:
-    """Returns the kernel's merged annotations and, for a chain, its tuning plan.
+) -> tuple[ResolvedParam, ...]:
+    """Returns the kernel's merged annotations.
 
     `baked_options` bake their parameters as `Constexpr(value=...)` would.
     """
@@ -311,13 +287,6 @@ def _annotate(
             **{n: Constexpr(value=v) for n, v in baked_options.items()},
         }
     resolved = _merge_annotations(kernel, extra)
-    tuned: Tuned | None = None
-    if chain is not kernel:
-        from .tuning import plan_tuning
-
-        tuned, resolved = plan_tuning(
-            chain, resolved, option.extra_annotation, options, option.no_gpu
-        )
     for p in kernel.params:
         kind = p._param.kind
         if kind not in (
@@ -327,7 +296,7 @@ def _annotate(
             raise UnsupportedKernel(
                 f"intj: parameter {p.name!r} is {kind}; only positional parameters are supported"
             )
-    return resolved, tuned
+    return resolved
 
 
 def _baked_options(
@@ -387,7 +356,6 @@ def _grid(
     option: MakeLauncherOption,
     resolved: tuple[ResolvedParam, ...],
     numbered: tuple[Param, ...],
-    deps: Mapping[str, int] | None,
     dynamic: tuple[str, ...],
 ) -> Grid:
     """Returns the launcher's grid, `grid_cpp` compiled; `grid_py` gets its values once bound."""
@@ -404,7 +372,6 @@ def _grid(
             option.grid_cpp,
             numbered,
             {p.index: p.baked for p in resolved if p.annotation.baked_value},
-            deps,
             dynamic,
         )
     except GridError as error:
@@ -558,7 +525,6 @@ def _check_dynamic(
     dynamic: tuple[str, ...],
     options: Mapping[str, Any],
     kernel: JitFunction,
-    tuned: Tuned | None,
 ) -> None:
     """Refuses bad `dynamic_options` without touching a GPU.
 
@@ -567,8 +533,7 @@ def _check_dynamic(
 
     Raises:
         UnsupportedKernel: A repeated, unknown, forbidden or overwritten name,
-            a runtime parameter, a name also in `options`, or one the autotune
-            configs set.
+            a runtime parameter, or a name also in `options`.
     """
     _imports.ensure_triton_imported()
     if len(set(dynamic)) != len(dynamic):
@@ -613,11 +578,6 @@ def _check_dynamic(
             f"intj: {both} given both in options= and dynamic_options; "
             "a value is fixed or per call, not both"
         )
-    owned = sorted(set(dynamic) & tuned.plan.tuned) if tuned is not None else []
-    if owned:
-        raise UnsupportedKernel(
-            f"intj: dynamic_options {owned} are set by the autotune configs"
-        )
 
 
 def _check_kernel(
@@ -635,8 +595,7 @@ def _check_kernel(
     _imports.ensure_triton_imported()
     if not isinstance(jit_func, _imports.JITFunction):
         raise UnsupportedKernel(
-            "intj: expected a @triton.jit function, optionally wrapped in "
-            f"@triton.autotune / @triton.heuristics, got {type(jit_func).__name__}"
+            f"intj: expected a @triton.jit function, got {type(jit_func).__name__}"
         )
     if jit_func.pre_run_hooks:
         raise UnsupportedKernel("intj: kernels with pre-run hooks are not supported")

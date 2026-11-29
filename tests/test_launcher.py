@@ -75,7 +75,7 @@ from intj import specialization
 from intj.render import module as render_module
 from intj.render.deps import INSTALL_ERRORS, install
 from intj.render.build import build, compiler_identity
-from intj.render.key import DynamicSlot, RenderKey, TuningRender
+from intj.render.key import DynamicSlot, Operand, RenderKey, Step
 from intj.tools.abi_detect import probe_layout
 from intj.torch_intf.torch_abi import (
     NDTYPES,
@@ -376,18 +376,6 @@ def test_bind_device_host_ordinals_share_artifact_without_gpu_lookup(
     assert calls == [(b"", 0), (b"", 255), (b"", 256), (b"", 2**31 - 1)]
 
 
-def test_key_chain_of_a_keyless_launcher_is_one_empty_key(device_kernel):
-    handle = make_launcher(
-        device_kernel,
-        no_gpu=True,
-        extra_annotation={"x": Argument(type=tl.int32, specialize=NEVER)},
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_device_args(0)
-    assert handle.__self__.key_chain(0, 7) == ((b"",), False)
-    assert handle(0, 1, 7) is None
-    assert handle.__self__.key_chain(0, 7) == ((b"",), True)
-
-
 def test_bind_device_accepts_every_bound_parameter_name(tmp_path):
     names = ("self", "args", "values", "device", "device_ordinal", "stream", "grid")
     kernel = _kernel_from_source(
@@ -518,11 +506,11 @@ def test_repeated_key_uses_last_lookup_before_hash(device_kernel, bind_device):
         )
     ]
     walk_body = source[
-        source.index("static INTJ_ALWAYS_INLINE intj_final *intj_walk") : source.index(
-            "static const char *const intj_computed_names"
-        )
+        source.index(
+            "static INTJ_ALWAYS_INLINE intj_final *intj_lookup"
+        ) : source.index("static int intj_fill")
     ]
-    assert "intj_walk(" in call
+    assert "intj_lookup(" in call
     assert "intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key)" in walk_body
     assert "intj_hash(key)" not in call and "intj_hash(key)" not in walk_body
 
@@ -574,9 +562,9 @@ def test_bind_device_no_map_compiles_once_and_has_no_hash_lookup(
         )
     ]
     walk_body = source[
-        source.index("static INTJ_ALWAYS_INLINE intj_final *intj_walk") : source.index(
-            "static const char *const intj_computed_names"
-        )
+        source.index(
+            "static INTJ_ALWAYS_INLINE intj_final *intj_lookup"
+        ) : source.index("static int intj_fill")
     ]
     assert "#define INTJ_KEY_BYTES 0" in source
     assert "intj_hash(" not in call_body + walk_body
@@ -584,7 +572,7 @@ def test_bind_device_no_map_compiles_once_and_has_no_hash_lookup(
     assert "intj_cache_put(" not in call_body
     assert "intj_cache_init(" not in source
     assert "intj_cache_free(" not in source
-    assert "intj_walk(" in call_body and "bound->fixed_kernel" in walk_body
+    assert "intj_lookup(" in call_body and "bound->fixed_kernel" in walk_body
 
 
 @pytest.mark.parametrize("has_key", [False, True])
@@ -1481,15 +1469,15 @@ def test_binding_checked_source_checks_only_where_values_change(
         ]
         walk_body = source[
             source.index(
-                "static INTJ_ALWAYS_INLINE intj_final *intj_walk"
-            ) : source.index("static const char *const intj_computed_names")
+                "static INTJ_ALWAYS_INLINE intj_final *intj_lookup"
+            ) : source.index("static int intj_fill")
         ]
         lookup = (
             "s0 = (intj_final *)bound->fixed_kernel"
             if cache_owner == "no-map"
             else "intj_cache_lookup("
         )
-        assert call.index("intj_pack(") < call.index("intj_walk("), (
+        assert call.index("intj_pack(") < call.index("intj_lookup("), (
             "argument validation must precede cache lookup"
         )
         assert lookup in walk_body
@@ -5071,15 +5059,9 @@ def test_render_key_tracks_cache_compiler_language(
     assert ("-fvisibility=hidden" in keys[0].build_flags) == (language == "c++")
 
 
-_TUNING = TuningRender(
-    levels=2,
-    computed=(1, 1),
-    computed_fields=((0, 8),),
-    computed_names=("EVEN", "ALIGNED"),
-    deps=(1, 0),
-    dep_names=("BLOCK",),
-    meta_names=("BLOCK",),
-    lowered=((), ()),
+_GRID_CPP = (
+    Step("declare", Operand("temp", 0), a=Operand("int", 1)),
+    Step("grid_output", a=Operand("temp", 0)),
 )
 
 
@@ -5089,7 +5071,7 @@ _TUNING = TuningRender(
         {"nwords": 5},
         {"dynamic": (DynamicSlot("num_warps", 8, 16, 0),)},
         {"cache_key": "d"},
-        {"tuning": dataclasses.replace(_TUNING, dep_names=("SPLIT",))},
+        {"grid_cpp": (Step("grid_output", a=Operand("int", 2)),)},
     ],
 )
 def test_value_types_compare_hash_and_serialize(differing):
@@ -5097,7 +5079,7 @@ def test_value_types_compare_hash_and_serialize(differing):
 
     A list field anywhere in it would compare fine and raise on hash().
     """
-    build = functools.partial(_make_render_key, tuning=_TUNING)
+    build = functools.partial(_make_render_key, grid_cpp=_GRID_CPP)
     one, same, other = build(), build(), build(**differing)
     assert one == same and one != other
     assert hash(one) == hash(same) and hash(one) != hash(other)
@@ -5349,7 +5331,7 @@ def test_refuses_non_jit_function():
 def test_importing_intj_imports_neither_triton_nor_torch():
     """Every module reaches them through `intj._imports`, on first use."""
     code = (
-        "import sys, intj, intj.grid, intj.heuristic, intj.tuning, "
+        "import sys, intj, intj.grid, "
         "intj.tools.check, intj.tools.abi_detect, intj.tools.cpp_detect; "
         "print(sorted({'triton', 'torch'} & set(sys.modules)))"
     )
@@ -6306,7 +6288,6 @@ for mode in (None, TorchAccessMode.STATIC_COMPILE):
     print(module_of(launch).__file__)
 print("torch.utils.cpp_extension" in sys.modules)
 print("triton.runtime.interpreter" in sys.modules)
-print("intj.tuning" in sys.modules)
 """
     run = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path / "warm_kernel.py")],
@@ -6316,7 +6297,7 @@ print("intj.tuning" in sys.modules)
         text=True,
     )
     assert run.returncode == 0, run.stderr
-    assert run.stdout.split() == [path, path, "False", "False", "False"]
+    assert run.stdout.split() == [path, path, "False", "False"]
 
 
 def test_public_torch_access_modes():

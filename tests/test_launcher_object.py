@@ -127,6 +127,28 @@ def test_check_refuses_triton_interpret_before_provisioning(monkeypatch):
     assert len(provisioned) == 1
 
 
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda k: triton.autotune(configs=[triton.Config({})], key=[])(k),
+        lambda k: triton.heuristics({})(k),
+        lambda k: triton.autotune(configs=[triton.Config({})], key=[])(
+            triton.heuristics({})(k)
+        ),
+    ],
+    ids=["autotune", "heuristics", "nested"],
+)
+def test_tuner_wrapped_kernels_are_refused_at_check(wrap):
+    launch = make_launcher(wrap(store))  # decoration refuses nothing
+    for run in (launch.__self__.check, lambda: launch(0, 0, 1, 0, 4)):
+        with pytest.raises(
+            UnsupportedKernel,
+            match="@triton.autotune and @triton.heuristics are not supported",
+        ):
+            run()
+    assert not launch.__self__._C_built
+
+
 def test_decoration_imports_no_torch(kern_dir):
     tmp_path = kern_dir
     probe = f"""

@@ -4,11 +4,11 @@ r"""Repeated per-launch timings for argument annotations and README comparisons.
 Usage:
 
     python benchmarks/bench_launch.py [--iters N] [--batches N] \
-        [--no-gpu | --readme | --sweep | --last-key | --tuned | --dynamic]
+        [--no-gpu | --readme | --sweep | --last-key | --dynamic]
 
 Without a mode flag it times the INTJ annotation matrix (`--no-gpu` keeps it to
-host-only decoding and cache work). `--readme`, `--tuned` and `--dynamic` need a
-GPU; `--sweep` and `--last-key` run on the host only.
+host-only decoding and cache work). `--readme` and `--dynamic` need a GPU;
+`--sweep` and `--last-key` run on the host only.
 
 The `--readme` rows report host time per launch for a trivial kernel:
 
@@ -342,40 +342,6 @@ def main(iters=20000, batches=7, no_gpu=False):
     )
 
 
-def bench_tuned(iters, batches):
-    """Prints launch times of a warmed autotuned launcher and a baked one.
-
-    The autotuned launcher takes its hit path; the other launches the same kernel
-    with `BLOCK` baked.
-    """
-    x = torch.zeros(1024, device="cuda")
-    device, stream = (
-        torch.cuda.current_device(),
-        torch.cuda.current_stream().cuda_stream,
-    )
-
-    def grid(n: int, BLOCK: int):
-        return (triton.cdiv(n, BLOCK) * 0 + 1,)
-
-    tuned = make_launcher(
-        triton.autotune(
-            configs=[triton.Config({"BLOCK": 64}), triton.Config({"BLOCK": 128})],
-            key=["n"],
-            do_bench=lambda call, quantiles: [call() or 1.0] * 3,
-        )(noop),
-        grid_cpp=grid,
-    )
-    plain = make_launcher(
-        noop,
-        extra_annotation={"BLOCK": Constexpr(type=tl.int32, value=64)},
-        grid_cpp=grid,
-    )
-    args = (device, stream, x, x, x, 1024, 1.0)
-    sync = torch.cuda.synchronize
-    for name, fn in (("tuned hit", tuned), ("plain", plain)):
-        print(f"{name:>10}: {bench(fn, args, iters, batches, sync):7.1f} ns/launch")
-
-
 def bench_dynamic(iters, batches):
     """Prints launch and `spec_key` times for warmed launchers.
 
@@ -430,11 +396,6 @@ if __name__ == "__main__":
         help="compare repeated and alternating keys on the host",
     )
     modes.add_argument(
-        "--tuned",
-        action="store_true",
-        help="compare a warmed autotuned launcher with the same kernel baked",
-    )
-    modes.add_argument(
         "--dynamic",
         action="store_true",
         help="warmed launchers: plain, 2 dynamic options, str constexpr",
@@ -444,16 +405,14 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.iters < 1 or options.batches < 1:
         parser.error("--iters and --batches must be positive")
-    if (options.readme or options.tuned or options.dynamic) and options.no_gpu:
-        parser.error("--readme, --tuned and --dynamic need the GPU; drop --no-gpu")
+    if (options.readme or options.dynamic) and options.no_gpu:
+        parser.error("--readme and --dynamic need the GPU; drop --no-gpu")
     if options.readme:
         bench_readme(options.iters, options.batches)
     elif options.sweep:
         bench_sweep(options.iters, options.batches)
     elif options.last_key:
         bench_last_key(options.iters, options.batches)
-    elif options.tuned:
-        bench_tuned(options.iters, options.batches)
     elif options.dynamic:
         bench_dynamic(options.iters, options.batches)
     else:

@@ -58,7 +58,6 @@ k.replace_delayed(fn)                 # new launcher whose delayed is fn (None d
 k.chain_delayed(fn)                   # new launcher running fn after delayed; fn's keywords win
 k.resolve_delayed()                   # new launcher with delayed called now and applied
 k.spec_key(device, *dynamic_options, *kernel_args)  # debug: (key bytes, nparams); builds first
-k.key_chain(device, *dynamic_options, *kernel_args) # debug: ((key bytes, ...), found); builds first
 ```
 
 The methods returning a new launcher return it unbuilt. They raise
@@ -101,7 +100,7 @@ specialization key. See
 
 ### Options passing
 
-Compile options reach a compile in four ways:
+Compile options reach a compile in three ways:
 
 - `options={"num_warps": 8, ...}`: fixed for the launcher and part of its
   module identity.
@@ -115,7 +114,6 @@ Compile options reach a compile in four ways:
   other `tl.constexpr` parameter in `options=` or `dynamic_options` is refused
   on the first call, as an unknown compile option; a runtime parameter in
   `dynamic_options` is refused at `check()`.
-- an autotune config or heuristic that assigns the option.
 
 `options` refuses `device`, `stream`, `device_type` and `warp_size`, and is
 canonicalized through the backend's `parse_options`, so spellings that mean the
@@ -127,8 +125,7 @@ still enable it.
 they need the GPU to compute. Undeclared knobs that feed options (`debug`, `instrumentation_mode`, fpsan
 casts) are read once, at the first call, and fixed for the launcher; other
 cache-invalidating knobs are not keyed (see `TODO.md`). See
-[Per-call compile options and knobs](#per-call-compile-options-and-knobs-dynamic_options)
-and [Autotune and heuristics](#autotune-and-heuristics).
+[Per-call compile options and knobs](#per-call-compile-options-and-knobs-dynamic_options).
 
 ### Argument passing
 
@@ -220,8 +217,8 @@ later); an older interpreter refuses `TSL` and `ABSL` with `UnsupportedKernel`
 `no_gpu=True` renders and times host decoding and cache lookup without a GPU
 target or driver: the call keeps its shape, but it builds for
 `intj.backend.HostBackend`, a fake driver whose launch does nothing. It accepts
-only default compile options, and refuses `dynamic_options`, autotune and
-heuristics chains, and `return_compiled`.
+only default compile options, and refuses `dynamic_options` and
+`return_compiled`.
 
 #### `verify_annotation`
 
@@ -285,7 +282,7 @@ touches no GPU and imports no torch. Its first call in a process also imports
 triton and loads `_intj_launcher_base`, the kernel-free C base every launcher
 uses, compiling it with the host C compiler unless cached. The launcher is
 only built when first called: it calls `delayed`, validates arguments and
-annotations, analyzes an autotune/heuristics chain, lowers `grid_cpp`, renders
+annotations, lowers `grid_cpp`, renders
 the launcher source code from a Jinja template, and builds it. Then the launcher is used to cache and
 launch kernels.
 
@@ -329,7 +326,7 @@ Refused at `check()`: an unknown knob path, a repeated name, a name also in
 `options=` (for a knob, the option it feeds), `device`, `stream`,
 `device_type`, `warp_size`, `instrumentation_mode` and
 `fpsan_homomorphic_casts` (a knob overwrites each: declare its knob path
-instead), a name an autotune config sets, and `no_gpu=True`.
+instead), and `no_gpu=True`.
 An unknown compile option is refused on the first call. A `tl.constexpr`
 option parameter named here is keyed exactly, takes no annotation but
 `tl.constexpr`, and cannot also be baked.
@@ -369,75 +366,6 @@ launcher = make_launcher(
 )
 launcher(device, stream, out, n, BLOCK)
 ```
-
-## Autotune and heuristics
-
-`make_launcher` accepts a `@triton.jit` function wrapped in any nesting of
-`@triton.heuristics` layers and at most one `@triton.autotune` layer:
-
-```python
-@make_launcher(grid_cpp=grid)   # grid may read tuned values such as BLOCK
-@triton.autotune(configs=[...], key=["N"])
-@triton.heuristics({"EVEN": lambda a: a["N"] % a["BLOCK"] == 0})
-@triton.jit
-def kernel(x, out, N, BLOCK: tl.constexpr, EVEN: tl.constexpr): ...
-
-kernel(device, stream, x, out, N)   # tuned and heuristic values are not passed
-```
-
-On a miss, Triton tunes and launches through intj: pruning, `reset_to_zero`,
-`restore_value`, `do_bench` and disk caching all run as usual, and
-`best_config`, `bench_time` and `configs_timings` are copied back to your
-tuners. On a hit, intj launches without calling Triton or any heuristic
-written in Python. Triton runs a `Config.pre_hook` before every launch, so a
-config with one is refused at `check()`.
-
-intj keys a hit on:
-
-- the exact value of every caller argument an autotune layer keys on, for
-  every layer, outer ones included (`int`, `bool`, or `float` by its fp64
-  bits). As in Triton, an autotune layer with a single config keys on
-  nothing. A tensor key is refused with `UnsupportedKernel`: at `check()`
-  when annotated as a tensor or pointer, else at the call;
-- the result of every heuristic that reads a caller argument nothing else
-  keys. Those heuristics are compiled to C, which accepts ints and bools, `+ - * // %`,
-  comparisons, `and/or/not`, conditional expressions, `min`, `max`,
-  `triton.cdiv`, `triton.next_power_of_2`, `x is None`, and
-  `.numel() .size(i) .shape[i] .stride(i) .dim() .element_size()
-  .is_contiguous() .data_ptr() .dtype` on tensor arguments. Scalar inputs must be `int` or
-  `bool` at runtime (`TypeError` otherwise, e.g. for a `float`), and so must
-  what a tensor method returns. Tensor attribute reads go through the
-  interpreter, so they cost more than scalar reads.
-
-Every other heuristic -- one that reads only autotune keys, tuned values or
-baked values -- runs in Python on a miss only, and its result is stored per
-key. Such a heuristic may call anything, but its result is frozen per key: do
-not read mutable globals. A heuristic whose result depends on a value only
-known after a lookup is keyed in a nested map, so one launch can take more
-than one lookup. Heuristic lambdas cannot close over locals; use module-level
-names or literals.
-
-Grids:
-
-- `grid_cpp` may read tuned values (such as `BLOCK`) but not a heuristic
-  result that is compiled to C (refused at `check()`; use `grid_py`,
-  which sees every value in `meta`). Its grid is computed after the lookup,
-  and a zero-volume result skips the launch.
-- With the default grid or `grid_arg_num`, a zero-volume grid skips the
-  launch. With `return_compiled=True`, which would still compile, a miss on
-  one raises `ValueError("intj: cannot tune on a zero-volume grid")` instead.
-
-Refused with `UnsupportedKernel`: `no_gpu=True`, bound values,
-`extra_annotation` or `options` naming a tuned value, configs with
-`num_ctas != 1` or a `pre_hook`, layers assigning a runtime (non-constexpr) parameter, a
-name assigned twice (including two nested `@triton.autotune` layers, which
-Triton itself cannot run), a heuristic or autotune key reading a value an
-inner layer assigns, heuristics outside the subset above, and a tuned value
-read by C that is not an `int` or `bool` (autotune config values at
-`check()`, heuristic results on the miss). Each launcher
-`bind_device_args(ordinal)` returns owns its own tuner caches and tunes
-again; `bind_args()` binds values, which are refused.
-Free-threaded Python builds are compile-untested.
 
 ## Argument annotations
 
@@ -649,6 +577,10 @@ first launch that hits it:
   `InterpretedFunction`, which intj cannot analyze either). Turning it on after
   the build does not stop a built launcher.
 - Unsupported parameter annotations, `*args`/`**kwargs`, keyword-only parameters.
+- `@triton.autotune` and `@triton.heuristics` wrappers. Make the launcher for
+  the `@triton.jit` function inside, and give it the values they would choose:
+  compile options through `options=` or `dynamic_options`, a `tl.constexpr`
+  as a kernel argument or a baked annotation.
 - Tuple, `tl.constexpr` object and `TensorDescriptor` arguments, and `str` /
   `tl.dtype` / JIT-function values for anything but an untyped `tl.constexpr`.
 - Tensor subclasses other than `torch.nn.Parameter` — the fast path gates on exact

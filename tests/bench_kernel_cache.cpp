@@ -44,14 +44,12 @@
 
 static void release(intj_kernel *) {}
 INTJ_DEFINE_CACHE(intj_kernel)
-INTJ_DEFINE_MAP(bench_child, 2, intj_kernel, 4)
 /* key words, a hash only above two words, the record: 32/40/72 bytes */
 #ifdef INTJ_CACHE_INTJ
 static_assert(sizeof(intj_cache_slot) ==
                   8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
               "slot layout");
 #endif
-static_assert(sizeof(bench_child_slot) == 40, "slot layout");
 
 #ifndef INTJ_CACHE_NAME
 #define INTJ_CACHE_NAME "unknown"
@@ -156,34 +154,10 @@ void hash_only(benchmark::State &state) {
   state.SetLabel(INTJ_CACHE_NAME);
 }
 
-/* A child level keyed by one computed bool, two words (value, is_bool) as
- * entry.c.jinja lays it out: what a heuristic like `N % BLOCK == 0` adds to a
- * launch after its level-0 lookup. */
-void hit_child(benchmark::State &state) {
-  bench_child map;
-  if (bench_child_init(&map) != 0) {
-    state.SkipWithError("init failed");
-    return;
-  }
-  uint64_t keys[2][2] = {{0, 1}, {1, 1}};
-  for (int i = 0; i < 2; i++) {
-    intj_kernel k = kernel(i);
-    bench_child_put(&map, keys[i], &k);
-  }
-  int i = 0;
-  for (auto _ : state) {
-    intj_kernel *found = bench_child_lookup(&map, keys[i++ & 1]);
-    benchmark::DoNotOptimize(found);
-  }
-  bench_child_free(&map, release);
-  state.SetLabel(INTJ_CACHE_NAME);
-}
-
 } // namespace
 
 BENCHMARK(hit)->Arg(1)->Arg(8)->Arg(64)->Arg(512);
 BENCHMARK(miss)->Arg(1)->Arg(8)->Arg(64)->Arg(512);
 BENCHMARK(hash_only);
-BENCHMARK(hit_child);
 
 BENCHMARK_MAIN();

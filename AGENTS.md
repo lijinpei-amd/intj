@@ -34,7 +34,7 @@ stay in `python_intf/` and `torch_intf/`. Run tools with `python -m intj.tools.<
 
 `plan.py` runs every GPU-free check, in a fixed refusal order with provisioning
 last, and returns the `BuildPlan` a build needs: the resolved option plus what
-is derived from it (key layout, complete tuning render, one `Grid`).
+is derived from it (key layout, one `Grid`).
 `launcher.py` owns the launcher object, `make_launcher` and the compile
 callback; it passes its C stub to `module.py` for module initialization. `compiler.py` turns a
 cache miss into the record C launches (`KernelCompiler`), and is the one place
@@ -46,8 +46,8 @@ key width, narrowness order, whether a value fits it, a torch dtype's name) in
 table (`KNOBS`, read by every launcher), parameter-fed
 and forbidden options, the Triton compile hooks intj refuses (`COMPILE_HOOKS`),
 and `resolve`, the one merge (base, then a call's
-overlay, then knobs) and canonicalization every compile, module key and config
-check goes through. Checked dependency provisioning is in `render/deps.py`, and
+overlay, then knobs) and canonicalization every compile and module key goes
+through. Checked dependency provisioning is in `render/deps.py`, and
 `UnsupportedKernel` in `errors.py` (re-exported by `launcher.py`, as is
 `override_compile`).
 `kernel_cache.py` holds the public `KernelCache` enum and delegates its CLI to
@@ -59,9 +59,8 @@ and choice (which decoder, which checks, the order of type tests) is a
 boolean, a `none` test, or one field against a literal, loops, interpolates, and
 spells C names (`{% set d = 'decoded_' ~ i %}`). It does no arithmetic and uses no
 filters, list building or `namespace`. A change to the template that needs a new
-value adds a field. Python expressions lowered to C (`grid_cpp`, computed
-heuristics) reach it as `key.Step` lists, which the recursive `lowered` macro
-writes.
+value adds a field. `grid_cpp`, lowered to C, reaches it as a `key.Step` list,
+which the recursive `lowered` macro writes.
 
 To check that a refactor of either side renders the same C, pickle the `RenderKey`s
 a test run builds (wrap `intj.render.build.build`), then compare the old and new
@@ -105,14 +104,12 @@ state. `test_modules_stay_out_of_the_import_system` guards both halves.
 the C base every launcher uses, follows the same rule. Every launcher is a
 `PyCFunction` over a `PyMethodDef` embedded in its launcher object
 (`intj.launcher.Launcher`, a subclass of `_intj_launcher_base.Launcher` with a
-Python `_compile_state` slot). The Python behavior bases keep `__slots__ = ()`;
+Python `_compile_state` slot). The Python behavior base keeps `__slots__ = ()`;
 `_over_stub` adds the slot to the
 concrete class so the two bases remain layout-compatible. Subclasses may append
-Python instance storage while preserving the C base layout. An
-autotune/heuristics chain gets `intj.tuning.TunedLauncher`, a `Launcher` subclass
-`make_launcher` picks from the kernel's type, which `delayed` cannot change. The first
-call runs the subclass's `_build_body`, called by name, and swaps its
-`ml_meth` from the build shim to the rendered entry. C keeps only the build
+Python instance storage while preserving the C base layout. The first call runs
+`_build_body`, called by name, and swaps its `ml_meth` from the build shim to
+the rendered entry. C keeps only the build
 lock and that swap: everything else Python does under the lock goes through
 `_C_locked(fn)`, and `_C_set_options` refuses outside it or once built. Every
 attribute and method the C type defines is `_C_*`; a public one in the
@@ -132,25 +129,20 @@ stub's C base type at load, so `_init` validates the subtype before reading the
 launcher's C fields.
 
 The rendered C miss path calls `Launcher._compile_miss(keyblob, nparams,
-device, stream, controls, *dynamic, *args)` by name through the Python C API,
-the same call from every module, and reads back `(function, block_dim, shared,
-nparams[, compiled[, deps, computed[, meta]]])`. `_build_body` stores the Python
-compile state in the launcher's `_compile_state` slot after `_init` succeeds,
-before C publishes the rendered entry: a
-`KernelCompiler` (the private compiled-kernel cache, specialization check map,
-compile options, and miss override) or, for a `TunedLauncher`, its private
-`TunedCompileState`. `Launcher._compile_miss` hands the miss to the ordinary
-state's `KernelCompiler.miss`, which applies the current compile override or
-compiles, and C launches the returned record. `TunedLauncher._compile_miss` overrides it to run the private chain,
-including the final launch; C stores the record without launching it again.
-Both compile through `KernelCompiler`. C neither stores nor exposes Python
-compile state; Python's slot traversal and clearing manage its lifetime.
-`override_compile(launcher, fn)` builds the ordinary launcher if needed and
-returns a no-argument function restoring its previous override. Siblings are
-unaffected; replacing an override keeps the private compiler alive. Rendered
-modules hold no Python compiler or compiled-kernel cache.
-An ordinary launcher is the one-level case of the tuned
-walk, so `key_chain` works on both. A cache hit skips this method.
+device, *dynamic, *args)` by name through the Python C API, the same call from
+every module, and reads back `(function, block_dim, shared, nparams[,
+compiled])`. `_build_body` stores the Python compile state in the launcher's
+`_compile_state` slot after `_init` succeeds, before C publishes the rendered
+entry: a `KernelCompiler` (the private compiled-kernel cache, specialization
+check map, compile options, and miss override). `Launcher._compile_miss` hands
+the miss to `KernelCompiler.miss`, which applies the current compile override
+or compiles; C stores the returned record and launches it. C neither stores
+nor exposes Python compile state; Python's slot traversal and clearing manage
+its lifetime. `override_compile(launcher, fn)` builds the launcher if needed
+and returns a no-argument function restoring its previous override. Siblings
+are unaffected; replacing an override keeps the private compiler alive.
+Rendered modules hold no Python compiler or compiled-kernel cache. A cache hit
+skips this method.
 
 ## The kernel cache is swappable, and intj's own is the default
 
@@ -164,7 +156,7 @@ function) and must not let an exception escape -- the C++ maps throw where intj
 returns NULL. GC never iterates a backend: a stored record's references are
 listed in the launcher's `intj_refs` (`runtime/intj_runtime.h`), whose
 traverse cannot fail. Every value stored by `INTJ_DEFINE_MAP` must read as occupied
-(a non-null pointer, or `block_dim >= 1`); a zeroed slot is what "empty" means,
+(`block_dim >= 1`); a zeroed slot is what "empty" means,
 so a value type or insert path that can store all-zero-but-live breaks every
 map. Map-only
 numbers live in `tests/bench_kernel_cache.cpp`; add a backend there when you add
@@ -216,10 +208,7 @@ miss. Never fall back to `JITFunction` silently — a silent fallback turns a
 A key finer than triton's costs a redundant compile. A key coarser than triton's
 launches the wrong binary and does not crash. Every change to argument decoding or
 key layout must keep `test_spec_key_is_never_coarser_than_triton` passing, and that
-test must be able to fail: mutate the change away and check the test catches it. For
-tuned launchers the same holds for
-`tests/test_tuned.py::test_tuned_key_chain_is_never_coarser_than_triton`, whose
-mutation test `test_tuned_invariant_catches_a_dropped_exact_key` shows it can fail.
+test must be able to fail: mutate the change away and check the test catches it.
 `tests/test_invariant_host.py` checks the invariant on `no_gpu=True` builds
 with CPU tensors, so it needs Triton but no GPU: the GPU test's kernels plus
 seeded random annotations, each under the host driver against CUDA's rules and
