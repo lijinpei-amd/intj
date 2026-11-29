@@ -13,7 +13,7 @@ import dataclasses
 import enum
 import inspect
 import struct
-import types
+import typing
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
@@ -284,6 +284,9 @@ _TYPING_FORMS = {
 _MISSING = object()
 #: aliases followed and quotes unwrapped at most, so `A = "A"` ends
 _HINT_DEPTH = 8
+#: the runtime types of `Optional[int]` and `int | None`, compared by identity:
+#: reading anything off an unknown type can run its metaclass's code
+_UNION_TYPES = (type(typing.Optional[int]), type(int | None))
 
 
 def _parsed(text: str) -> ast.expr | None:
@@ -318,7 +321,7 @@ def _dotted(node: ast.expr) -> list[str] | None:
     return parts[::-1]
 
 
-def _resolved(node: ast.expr, namespace: Mapping[str, object]) -> object:
+def resolve_dotted(node: ast.expr, namespace: Mapping[str, object]) -> object:
     """Returns what a dotted name names in `namespace`, or `_MISSING`.
 
     A global, then each attribute read from the dictionary that holds it
@@ -358,7 +361,7 @@ def _is_tensor_class(
         node = _unquoted(cast(ast.expr, value))
         if node is None:
             return False
-        value = _resolved(node, namespace)
+        value = resolve_dotted(node, namespace)
         if value is _MISSING:  # not resolvable here: go by the spelling
             parts = _dotted(node)
             return parts is not None and ".".join(parts) in _TENSOR_NAMES
@@ -374,7 +377,7 @@ def _is_none(value: object, namespace: Mapping[str, object]) -> bool:
         node = _unquoted(cast(ast.expr, value))
         if node is None or isinstance(node, ast.Constant):
             return node is not None and node.value is None
-        value = _resolved(node, namespace)
+        value = resolve_dotted(node, namespace)
     return value is None or value is type(None)
 
 
@@ -392,7 +395,7 @@ def _is_none_and_tensor(
 def _typing_form(node: ast.expr, namespace: Mapping[str, object]) -> str | None:
     import typing
 
-    found = _resolved(node, namespace)
+    found = resolve_dotted(node, namespace)
     if found is _MISSING:  # not resolvable here: go by the spelling
         parts = _dotted(node)
         return _TYPING_FORMS.get(".".join(parts)) if parts else None
@@ -424,10 +427,8 @@ def _is_tensor_hint(
     if issubclass(type(value), ast.expr):
         return _is_tensor_hint_node(cast(ast.expr, value), namespace, depth)
     kind: type[Any] = type(value)
-    if kind is types.UnionType or kind.__module__ == "typing":
-        if typing.get_origin(value) in (typing.Union, types.UnionType):
-            return _is_none_and_tensor(typing.get_args(value), namespace, depth)
-        return False
+    if any(kind is union for union in _UNION_TYPES):
+        return _is_none_and_tensor(typing.get_args(value), namespace, depth)
     return _is_tensor_class(value, namespace, depth)
 
 
@@ -448,7 +449,7 @@ def _is_tensor_hint_node(
         if form == "Union" and isinstance(inner, ast.Tuple):
             return _is_none_and_tensor(inner.elts, namespace, depth)
         return False
-    found = _resolved(node, namespace)
+    found = resolve_dotted(node, namespace)
     if found is _MISSING:  # not resolvable here: go by the spelling
         return _is_tensor_class(node, namespace, depth)
     # a tensor class, or an alias of a whole hint (`Hint = Optional[torch.Tensor]`)
@@ -538,7 +539,14 @@ def check_signature(jit_func: Any) -> None:
     signature = getattr(jit_func, "signature", None) or inspect.signature(jit_func.fn)
     for param in jit_func.params:
         raw = signature.parameters[param.name].annotation
-        if _is_inline_intj(raw, namespace):
+        inline = _inline(raw, namespace)
+        if inline is _UNRESOLVED:
+            raise UnsupportedKernel(
+                f"intj: parameter {param.name!r} is annotated {raw!r}, a name that "
+                f"does not resolve (it cycles, or chains more than {_HINT_DEPTH} "
+                "names); write the annotation itself"
+            )
+        if inline:
             raise UnsupportedKernel(
                 f"intj: parameter {param.name!r} is annotated {raw!r} in the kernel "
                 "signature; intj annotations go in "
@@ -546,31 +554,41 @@ def check_signature(jit_func: Any) -> None:
             )
 
 
-def _is_inline_intj(
-    raw: object, namespace: Mapping[str, object], depth: int = 0
-) -> bool:
+_UNRESOLVED = object()
+
+
+def _inline(
+    raw: object, namespace: Mapping[str, object], seen: tuple[str, ...] = ()
+) -> object:
     """Whether a raw annotation is an `Arg` or None: a value, a call or a name of one.
 
-    A name that holds a string is read through it, as typing would.
+    A name holding a string or a `ForwardRef` is read through it, as typing
+    would. Returns True or False, or `_UNRESOLVED` for a chain of names that
+    cycles or runs past `_HINT_DEPTH`.
     """
     if raw is None or type(raw) is Arg:
         return True
-    if type(raw) is not str or depth > _HINT_DEPTH:
+    if type(raw) is typing.ForwardRef:
+        raw = cast(Any, raw).__forward_arg__
+    if type(raw) is not str:
         return False
-    node = _parsed(raw)
+    text: str = raw
+    if text in seen or len(seen) > _HINT_DEPTH:
+        return _UNRESOLVED
+    node = _parsed(text)
     if node is None:
         return False
     if isinstance(node, ast.Constant):
         return node.value is None
     if isinstance(node, ast.Call):
-        found = _resolved(node.func, namespace)
+        found = resolve_dotted(node.func, namespace)
         if found is _MISSING:  # not resolvable here: go by the spelling
             parts = _dotted(node.func)
             return parts is not None and parts[-1] == "Arg"
         return found is Arg
-    found = _resolved(node, namespace)
-    if type(found) is str:
-        return _is_inline_intj(found, namespace, depth + 1)
+    found = resolve_dotted(node, namespace)
+    if type(found) is str or type(found) is typing.ForwardRef:
+        return _inline(found, namespace, (*seen, text))
     return found is None or type(found) is Arg
 
 

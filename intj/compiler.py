@@ -41,9 +41,12 @@ def triton_load(
 ) -> CompiledKernel:
     """Compiles with Triton and loads the binary on the current device."""
     _imports.ensure_triton_imported()
+    src = source.ast_source(jit_func)
+    # what the frontend runs with before Triton's cache lookup (`src.hash()`)
+    src.intj_frontend = (target, canonical_options.__dict__)
     # through the module, so a patched `triton.compiler.compile` is the one called
     kernel = _imports.triton.compiler.compile(
-        source.ast_source(jit_func),
+        src,
         target=target,
         options=canonical_options.__dict__,
     )

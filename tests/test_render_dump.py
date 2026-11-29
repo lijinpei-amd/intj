@@ -253,7 +253,7 @@ def test_an_edit_is_changed(tmp_path):
 
 _C = (
     "#ifndef NDEBUG\n#define NDEBUG\n#endif\n"
-    'void *h = intj_dlopen("/a/b.so");\n'
+    '  void *gpu = intj_dlopen("/a/b.so");\n'
     "#if defined(A) && \\\n    defined(B)\nint x;\n#endif\n"
     "bound->intern = Py_NewRef(interner);\n"
 )
@@ -290,6 +290,19 @@ def test_a_blank_line_ending_a_continued_directive_counts(tmp_path):
     split = _C.replace("&& \\\n    defined(B)", "&& \\\n\n    defined(B)")
     assert split != _C
     assert _verdict(tmp_path, split) == "changed"
+
+
+@pytest.mark.parametrize(
+    "literal",
+    ['"/mnt\\000/b.so"', '"/a/b.so" "x"', '""', '"/a/\\"b.so"', '"/a/b.so"  '],
+    ids=["nul-escape", "concatenated", "empty", "escaped-quote", "trailing-space"],
+)
+def test_only_a_plain_driver_path_is_normalized(tmp_path, literal):
+    """The generated `intj_dlopen` statement is normalized only around a plain path:
+    `"/mnt\\000/b.so"` is a C string that ends at `/mnt`."""
+    edited = _C.replace('intj_dlopen("/a/b.so");', f"intj_dlopen({literal});")
+    assert edited != _C
+    assert _verdict(tmp_path, edited) == "changed"
 
 
 def test_a_harmless_blank_line_and_a_driver_path_are_the_same(tmp_path):

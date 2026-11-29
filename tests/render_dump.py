@@ -287,13 +287,19 @@ def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
 
 # A module dlopens its driver by absolute path: the launcher base's digest
 # directory, or a pytest tmp dir. Neither says anything about the render.
-_DLOPEN = re.compile(r'intj_dlopen\("[^"]*"\)')
+#: the generated driver load around a plain path or soname: no quote,
+#: backslash or control character, so the C string is the text between quotes
+_DLOPEN = re.compile(r'^  void \*gpu = intj_dlopen\("[^"\\\x00-\x1f\x7f]+"\);$')
+_DLOPEN_LINE = '  void *gpu = intj_dlopen("<path>");'
 #: what C reads as whitespace inside a line
 _C_SPACE = " \t\v\f\r"
 
 
 def lines(path: Path) -> list[str]:
-    """Returns a dump's lines as C reads them, blanks dropped and driver paths normalized.
+    """Returns a dump's lines as C reads them, blanks dropped and the driver path normalized.
+
+    Only the generated `intj_dlopen` statement with a plain path is normalized:
+    an escape such as `\\000` would change the string `dlopen` receives.
 
     Only a newline ends a C line: `str.splitlines` also splits at `\\v`, `\\f`
     and other separators that C reads as whitespace inside one line. A line is
@@ -306,7 +312,7 @@ def lines(path: Path) -> list[str]:
     previous = ""
     for line in path.read_text().split("\n"):
         if line.strip(_C_SPACE) or previous.rstrip(_C_SPACE).endswith("\\"):
-            kept.append(_DLOPEN.sub('intj_dlopen("<path>")', line))
+            kept.append(_DLOPEN_LINE if _DLOPEN.match(line) else line)
         previous = line
     return kept
 

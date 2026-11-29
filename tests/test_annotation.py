@@ -590,13 +590,17 @@ _HOOKED = (
     "        CALLS.append('__class__')\n        return object\n\n"
     "class Holder:\n    @property\n    def prop(self):\n        CALLS.append('prop')\n\n"
     "    disguised = _Disguised()\n\n"
+    "class _Meta(type):\n    def __getattribute__(cls, name):\n"
+    "        CALLS.append(name)\n        raise RuntimeError(name)\n\n"
+    "class _Unusual(metaclass=_Meta):\n    pass\n\n"
+    "Holder.unusual = object.__new__(_Unusual)\n\n"
 )
 
 
 @pytest.mark.parametrize(
     "hint",
-    ["'hooked.anything'", "'Holder.prop'", "'Holder.disguised'"],
-    ids=["module-hook", "property", "disguised-class"],
+    ["'hooked.anything'", "'Holder.prop'", "'Holder.disguised'", "'Holder.unusual'"],
+    ids=["module-hook", "property", "disguised-class", "metaclass-hook"],
 )
 def test_a_name_lookup_runs_no_hook_or_descriptor(tmp_path, hint):
     """Names are read from dictionaries, and what they name is classified by its exact
@@ -1048,6 +1052,59 @@ def test_a_global_a_closure_helper_shares_hashes_as_in_triton(tmp_path):
     view = kernel_view(kernel)
     assert view.cache_key == kernel.cache_key  # Triton's own, on the user's object
     assert [name for name, _ in view.used_global_vals] == ["G"]
+
+
+def test_a_module_attribute_a_walked_helper_reads_is_a_global(tmp_path):
+    """`cfg.G` is refused by default, as a named global is."""
+    kernel = kernel_from_source(
+        tmp_path,
+        _HINT_IMPORTS
+        + "import types\ncfg = types.ModuleType('cfg')\ncfg.G = tl.constexpr(7)\n\n"
+        "@triton.jit\ndef helper(v: Optional[tl.tensor]):\n    return v + cfg.G\n\n"
+        "@triton.jit\ndef kernel(x, o):\n    tl.store(o, helper(tl.load(x)))\n",
+    )
+    for _ in range(2):
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            _check(kernel)
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
+
+
+_UNRESOLVED = (
+    "import typing\nimport intj\nimport triton\n\n"
+    "fwd_arg = typing.ForwardRef(\"intj.Arg(value='constexpr')\")\n"
+    "fwd_none = typing.ForwardRef('None')\n"
+    + "".join(f"constexpr_chain{i} = 'constexpr_chain{i + 1}'\n" for i in range(12))
+    + "constexpr_chain12 = \"intj.Arg(value='constexpr')\"\n"
+    "constexpr_cycle = 'constexpr_cycle'\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+@pytest.mark.parametrize(
+    "hint,match",
+    [
+        ("fwd_arg", r"annotations=\{'x': Arg"),
+        ("fwd_none", r"annotations=\{'x': Arg"),
+        ("'constexpr_chain0'", "does not resolve"),
+        ("'constexpr_cycle'", "does not resolve"),
+    ],
+    ids=["forward-ref-arg", "forward-ref-none", "long-chain", "cycle"],
+)
+def test_an_annotation_reference_is_resolved_or_refused(tmp_path, future, hint, match):
+    """A ForwardRef is read like the string it holds; a chain that never ends is refused."""
+    kernel = kernel_from_source(
+        tmp_path,
+        future + _UNRESOLVED + f"@triton.jit\ndef kernel(x: {hint}, y):\n    pass\n",
+    )
+    with pytest.raises(UnsupportedKernel, match=match):
+        _check(kernel)
+    with pytest.raises(UnsupportedKernel, match=match):
+        intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
 
 
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):

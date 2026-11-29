@@ -41,7 +41,9 @@ SELECT = (
     " or test_verify_annotation_checks_an_assumed_fact or test_optional_and_union"
     " or test_a_hinted_helper or (test_spec_key_is_never_coarser_than_triton and plain)"
     " or test_a_constexpr_function_sees or test_a_module_qualified_hinted_helper"
-    " or test_a_callee_the_check_never_walked"
+    " or test_a_callee_the_check_never_walked or test_a_callee_selected_by_codegen"
+    " or test_a_module_attribute_a_walked or test_callees_selected_by_codegen"
+    " or test_a_gluon_kernel_compiles_a_hinted_helper"
 )
 
 
@@ -480,6 +482,168 @@ def test_a_callee_the_check_never_walked_compiles_as_triton_compiles_it(
     ours = torch.empty_like(x)
     make_launcher(plain.late_store, return_compiled=True)(*_gpu_controls(), ours, x, 16)
     torch.testing.assert_close(ours, x * 5)
+
+
+def _first_call(call):
+    try:
+        call()
+    except Exception:  # only the render matters: Task 6 compiles as it did
+        pass
+
+
+_LATE_RETURN = """
+import types
+import triton
+import triton.language as tl
+
+@triton.jit
+def hidden(v):
+    return v + 7
+
+@triton.jit
+def plain(v):
+    return v * 5
+
+config = types.ModuleType("config")
+config.helper = {helper}
+
+@triton.jit
+def late_return_store(out):
+    tl.store(out, getattr(config, "helper")(3))
+"""
+
+
+@pytest.mark.parametrize("first", ["native", "intj"])
+def test_a_callee_selected_by_codegen_is_validated_before_the_cache_lookup(
+    tmp_path, monkeypatch, first
+):
+    """The Task 7 test's two launchers, rendered by Task 6 in the same order."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "h").mkdir()
+    (tmp_path / "p").mkdir()
+    hidden = _oracle_module(
+        tmp_path / "h" / "late_return_store.py", _LATE_RETURN.format(helper="hidden")
+    )
+    plain = _oracle_module(
+        tmp_path / "p" / "late_return_store.py", _LATE_RETURN.format(helper="plain")
+    )
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _first_call(lambda: make_launcher(hidden.late_return_store)(*_gpu_controls(), out))
+    _first_call(
+        lambda: make_launcher(plain.late_return_store, return_compiled=True)(
+            *_gpu_controls(), out
+        )
+    )
+
+
+_ATTRIBUTE_STORE = """
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = tl.constexpr({value})
+
+@triton.jit
+def helper(v):
+    return v + cfg.G
+
+@triton.jit
+def attribute_store(out):
+    tl.store(out, helper(3))
+"""
+
+
+def test_a_module_attribute_a_walked_helper_reads_is_in_its_identity(
+    tmp_path, monkeypatch
+):
+    """The Task 7 test's two assume_constant_globals launchers, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    for value in (7, 29):
+        (tmp_path / str(value)).mkdir()
+        module = _oracle_module(
+            tmp_path / str(value) / "attribute_store.py",
+            _ATTRIBUTE_STORE.format(value=value),
+        )
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        _first_call(
+            lambda: make_launcher(module.attribute_store, assume_constant_globals=True)(
+                *_gpu_controls(), out
+            )
+        )
+
+
+_SELECTED = """
+import types
+import triton
+import triton.language as tl
+
+@triton.jit
+def _scale(v):
+    return v * 5
+
+cfg = types.ModuleType("cfg")
+cfg.scale = _scale
+
+@triton.jit
+def aliased_store(out):
+    local_cfg: tl.constexpr = cfg
+    tl.store(out, local_cfg.scale(3))
+
+@triton.jit
+def passed_store(out, FN: tl.constexpr):
+    tl.store(out, FN(3))
+"""
+
+
+@pytest.mark.parametrize("form", ["local-alias", "constexpr-argument"])
+def test_callees_selected_by_codegen_are_checked_as_triton_checks_them(tmp_path, form):
+    """The Task 7 test's hinted, then plain launcher, on Task 6 (both unhinted)."""
+    for name in ("h", "p"):
+        (tmp_path / name).mkdir()
+        module = _oracle_module(tmp_path / name / "selected.py", _SELECTED)
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        if form == "local-alias":
+            _first_call(lambda: make_launcher(module.aliased_store)(*_gpu_controls(), out))
+        else:
+            _first_call(
+                lambda: make_launcher(module.passed_store)(
+                    *_gpu_controls(), out, module._scale
+                )
+            )
+
+
+_GLUON_SCALED = """
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+
+@gluon.jit
+def gluon_scale(v, s):
+    return v * s
+
+@gluon.jit
+def gluon_scaled_copy(x, o, n, BLOCK: gl.constexpr, WARP: gl.constexpr):
+    off = gl.program_id(0) * BLOCK + gl.arange(
+        0, BLOCK, layout=gl.BlockedLayout([1], [WARP], [4], [0])
+    )
+    gl.store(o + off, gluon_scale(gl.load(x + off, mask=off < n, other=0), 2.0), mask=off < n)
+"""
+
+
+def test_a_gluon_kernel_compiles_a_hinted_helper_from_its_view(tmp_path):
+    """The Gluon kernel with its helper unhinted, on Task 6."""
+    module = _oracle_module(tmp_path / "gluon_scaled.py", _GLUON_SCALED)
+    target = triton.runtime.driver.active.get_current_target()
+    n, block = 257, 256
+    x = torch.arange(n, device="cuda", dtype=torch.float32)
+    o = torch.empty_like(x)
+    launch(
+        make_launcher(module.gluon_scaled_copy),
+        (triton.cdiv(n, block),),
+        x, o, n, block, target.warp_size,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, x * 2.0)
 ''',
     )
 

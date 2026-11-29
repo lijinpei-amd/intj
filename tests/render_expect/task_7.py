@@ -175,6 +175,25 @@ ADDED = (
         f"{_L}a_callee_the_check_never_walked_compiles_as_triton_compiles_it__late_store__{n}.c"
         for n in (0, 1)
     ),
+    # Round 13: callees codegen selects, a module attribute, a Gluon helper
+    *(
+        f"{_L}a_callee_selected_by_codegen_is_validated_before_the_cache_lookup_{first}___late_return_store__{n}.c"
+        for first in ("native", "intj")
+        for n in (0, 1)
+    ),
+    *(
+        f"{_L}a_module_attribute_a_walked_helper_reads_is_in_its_identity__attribute_store__{n}.c"
+        for n in (0, 1)
+    ),
+    *(
+        f"{_L}callees_selected_by_codegen_are_checked_as_triton_checks_them_{form}___{kernel}__{n}.c"
+        for form, kernel in (
+            ("local-alias", "aliased_store"),
+            ("constexpr-argument", "passed_store"),
+        )
+        for n in (0, 1)
+    ),
+    f"{_L}a_gluon_kernel_compiles_a_hinted_helper_from_its_view__gluon_scaled_copy__0.c",
     *(
         f"{_L}optional_and_union_hints_compile_and_launch_{future}___hinted_store__0.c"
         for future in ("evaluated", "postponed")

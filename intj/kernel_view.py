@@ -29,21 +29,30 @@ Triton shows it.
 
 from __future__ import annotations
 
+import ast
 import builtins
 import functools
+import hashlib
 import inspect
 import threading
 import types
+from collections.abc import Mapping
 from typing import Any, cast
 
 from . import _imports
-from .annotation import ignored_params
+from .annotation import ignored_params, resolve_dotted
 from .errors import UnsupportedKernel
 
 
-def kernel_view(jit_func: Any) -> Any:
-    """Returns a fresh intj view of `jit_func`, and of each JIT function it reaches."""
-    return _Views().of(jit_func)
+def kernel_view(jit_func: Any, assume_constant_globals: bool = False) -> Any:
+    """Returns a fresh intj view of `jit_func`, and of each JIT function it reaches.
+
+    `assume_constant_globals` is the launcher's promise, which also covers the
+    globals of a callee only codegen selects (`ast_source_type`).
+    """
+    view = _Views().of(jit_func)
+    view.intj_assume_constant_globals = assume_constant_globals
+    return view
 
 
 class _Views:
@@ -215,6 +224,14 @@ def _view_finder() -> type:
             super().__init__(name=name, globals=globals, nonlocals=nonlocals, src=src)
             if nonlocals:  # codegen's capture scope: the closure shadows the module
                 self.globals = _Lexical(globals, nonlocals)
+            self.attributes: list[ast.Attribute] = []
+
+        def visit_Attribute(self, node: ast.Attribute) -> Any:
+            self.attributes.append(node)
+            try:
+                return super().visit_Attribute(node)
+            finally:
+                self.attributes.pop()
 
         def record_reference(
             self, val: Any, var_dict: Any = None, name: str | None = None
@@ -223,6 +240,15 @@ def _view_finder() -> type:
             # Triton records it: a global shared with a callee is one entry
             if isinstance(var_dict, _Lexical):
                 var_dict = var_dict.holder(cast(str, name))
+            elif var_dict is None and self.attributes:
+                # `module.attr`, which Triton records under no dict: a global
+                # of that module, for the refusal and the hash alike
+                node = self.attributes[-1]
+                # `resolve_dotted` reads only `.get`, which `_Lexical` has
+                scope = cast("Mapping[str, object]", self.globals)
+                owner = resolve_dotted(node.value, scope)
+                if issubclass(type(owner), types.ModuleType):
+                    var_dict, name = vars(owner), node.attr
             super().record_reference(val, var_dict, name)
 
         def _update_hash(self, func: Any) -> None:
@@ -241,9 +267,17 @@ _FINDER: list[type] = []
 
 @functools.cache
 def ast_source_type(gluon: bool) -> type:
-    """Returns the `ASTSource` (`GluonASTSource`) whose compile goes through the views.
+    """Returns the `ASTSource` (`GluonASTSource`) a launcher compiles with.
 
-    Its `make_ir` is Triton's, reading `_ast_to_ttir()` for `ast_to_ttir`.
+    Triton reads `hash()` before it looks up its disk cache. With the target and
+    options `compiler.triton_load` sets as `intj_frontend`, `hash()` runs the
+    frontend first, and checks each JIT callee codegen selects as it selects it
+    (`_Frontend`). A callee the check walked compiles from its view. Any other
+    is walked afresh, as Triton's lookup walks it: what Triton refuses is
+    refused, and its globals meet the launcher's global policy. An input that
+    strips a hint, or selects a callee no identity covers, gets an identity of
+    its own naming each one, so no other input shares its binary. Any other
+    input keeps Triton's identity. A miss lowers the IR the frontend built.
     """
     base = _imports.ASTSource
     if gluon:
@@ -254,7 +288,131 @@ def ast_source_type(gluon: bool) -> type:
     make_ir = _importing(
         base.make_ir, _imports.code_generator(), ast_to_ttir=_ast_to_ttir()
     )
-    return type(base.__name__, (base,), {"__module__": __name__, "make_ir": make_ir})
+
+    def frontend_make_ir(self: Any, *args: Any) -> Any:
+        prepared = self.__dict__.pop("intj_module", None)
+        if prepared is not None:
+            return prepared
+        return _Frontend.run(self, make_ir, *args)[0]
+
+    def hash(self: Any) -> str:
+        identity = self.__dict__.get("intj_identity")
+        if identity is None:
+            identity = self.intj_identity = _identity(self, base.hash(self), make_ir)
+        return cast(str, identity)
+
+    return type(
+        base.__name__,
+        (base,),
+        {"__module__": __name__, "make_ir": frontend_make_ir, "hash": hash},
+    )
+
+
+class _Frontend:
+    """The JIT callees one compile's codegen selects, each checked as selected."""
+
+    def __init__(self, views: _Views | None) -> None:
+        self.views = views
+        # id -> (callee, the walk's view or None, a fresh probe view or None)
+        self.selected: dict[int, tuple[Any, Any, Any]] = {}
+
+    @staticmethod
+    def run(src: Any, make_ir: Any, *args: Any) -> tuple[Any, _Frontend]:
+        """Runs `make_ir` with this thread's codegen checking what it selects."""
+        frontend = _Frontend(getattr(src.fn, "intj_views", None))
+        outer = getattr(_CODEGEN, "frontend", None)
+        _CODEGEN.frontend = frontend
+        try:
+            return make_ir(src, *args), frontend
+        finally:
+            _CODEGEN.frontend = outer
+
+    def check(self, fn: Any) -> Any:
+        """Returns the walk's view of `fn`, or None once a fresh walk accepts it.
+
+        The fresh walk is Triton's own lookup, which hashes a called JIT
+        function, made on a copy: the user's object keeps its state.
+        """
+        target = fn if hasattr(fn, "fn") else fn.__func__  # a bound constexpr_function
+        known = self.selected.get(id(target))
+        if known is not None:
+            return known[1]
+        view = None if self.views is None else self.views.walked(target)
+        probe = None
+        if view is None:
+            probe = _Views().of(target)
+            probe.cache_key  # raises what Triton's lookup raises
+        self.selected[id(target)] = (target, view, probe)
+        return view
+
+
+#: the `_Frontend` of the compile running on this thread
+_CODEGEN = threading.local()
+
+
+def _identity(src: Any, native: str, make_ir: Any) -> str:
+    """Runs `src`'s frontend and returns the identity its dependencies need."""
+    frontend = src.__dict__.get("intj_frontend")
+    if frontend is None or not hasattr(src.fn, "intj_views"):
+        return native
+    target, options = frontend
+    _imports.ensure_triton_imported()
+    ir = _imports.ir
+    backend = _imports.make_backend(target)
+    parsed = backend.parse_options(dict(options, **src.parse_options()))
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    module, codegen = _Frontend.run(
+        src,
+        make_ir,
+        target,
+        parsed,
+        backend.get_codegen_implementation(parsed),
+        backend.get_module_map(),
+        context,
+    )
+    src.intj_context = context  # Triton lowers a miss's module in it
+    src.intj_module = module
+    adapted = bool(src.fn.intj_ignored)
+    parts = [f"root {sorted(src.fn.intj_ignored)}"]
+    constants = [value for value in src.constants.values()]
+    for fn, view, probe in codegen.selected.values():
+        name = f"{fn.__module__}.{fn.__qualname__}"
+        if view is not None:
+            adapted |= bool(view.intj_ignored)
+            parts.append(f"walked {name} {view.cache_key} {sorted(view.intj_ignored)}")
+            continue
+        values = _late_globals(name, probe, src.fn)
+        # a constexpr argument's key is already Triton's identity
+        if values or not any(fn is value for value in constants):
+            adapted = True
+            parts.append(f"selected {name} {probe.cache_key} {values}")
+    if not adapted:
+        return native
+    text = "\n".join(["intj-adapted-1", native, *sorted(parts)])
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _late_globals(name: str, probe: Any, root: Any) -> tuple[object, ...]:
+    """Applies the launcher's global policy to a callee only codegen selected.
+
+    Returns the globals' canonical values, which `assume_constant_globals` lets
+    into the identity.
+    """
+    if not probe.used_global_vals:
+        return ()
+    if not getattr(root, "intj_assume_constant_globals", False):
+        names = sorted({var for var, _ in probe.used_global_vals})
+        raise UnsupportedKernel(
+            f"intj: {name}, which codegen selects outside check()'s walk "
+            f"(getattr, a local alias or an argument), reads global variable(s) "
+            f"{names}, which intj cannot revalidate; pass them as arguments "
+            "instead, or promise they never change with assume_constant_globals=True"
+        )
+    from . import plan
+
+    return plan._global_values(probe)  # pyright: ignore[reportPrivateUsage]  # the launcher's canonical form
 
 
 def _importing(func: Any, module: types.ModuleType, **names: object) -> Any:
@@ -292,10 +450,14 @@ def _ast_to_ttir() -> Any:
     base: Any = code_generator.CodeGenerator
 
     class _Builtins(dict):  # pyright: ignore[reportMissingTypeArgument]  # Triton's table
-        # a JIT function is never a key: looking one up would hash it, which
-        # walks the user's object through Triton's own cache_key
+        # A JIT function is never a key. Looking one up hashes it, which is
+        # Triton's check of a called JIT function; the compile's `_Frontend`
+        # makes that check on a copy, so the user's object keeps its state.
         def get(self, key: object, default: Any = None) -> Any:
-            if isinstance(key, _imports.JITCallable):
+            if issubclass(type(key), _imports.JITCallable):
+                frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
+                if frontend is not None:
+                    frontend.check(key)
                 return default
             return super().get(key, default)
 
@@ -310,8 +472,8 @@ def _ast_to_ttir() -> Any:
         # a callee the check walked compiles from its view; any other compiles
         # as native Triton compiles it. The values the code reads stay the
         # user's objects.
-        views: _Views | None = getattr(self.jit_fn, "intj_views", None)
-        view = None if views is None else views.walked(fn)
+        frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
+        view = None if frontend is None else frontend.check(fn)
         return call(self, fn if view is None else view, *args, **kwargs)
 
     _Generator.call_JitFunction = call_JitFunction

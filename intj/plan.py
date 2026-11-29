@@ -270,7 +270,7 @@ def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
     if isinstance(kernel, _imports.JITFunction):
         check_signature(kernel)
         # what the dependency walk, the build and the compiler all read
-        kernel = kernel_view(kernel)
+        kernel = kernel_view(kernel, option.assume_constant_globals)
     return kernel
 
 

@@ -3966,10 +3966,10 @@ def test_a_callee_the_check_never_walked_compiles_as_triton_compiles_it(
 ):
     """Only a function the check walked compiles through its intj view.
 
-    `getattr(cfg, "scale")` hides the helper from Triton's walk and intj's
-    alike, so it compiles as native Triton compiles it. Hinted, that fails, and
-    caches nothing for the same source with another helper. Unhinted, intj
-    builds native Triton's binary under its hash.
+    `getattr(cfg, "scale")` hides the helper from both walks, so it compiles
+    as native Triton compiles it. Hinted, that fails and caches nothing for the
+    same source with another helper. Unhinted, it compiles under an intj
+    identity that names the helper, which Triton's own identity does not.
     """
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     (tmp_path / "hinted").mkdir()
@@ -3997,7 +3997,213 @@ def test_a_callee_the_check_never_walked_compiles_as_triton_compiles_it(
     torch.cuda.synchronize()
     torch.testing.assert_close(ours, x * 5)
     torch.testing.assert_close(theirs, x * 5)
-    assert compiled.hash == native.hash
+    assert compiled.hash != native.hash
+
+
+_LATE_RETURN = """
+import types
+import typing
+import triton
+import triton.language as tl
+
+BAD_GLOBAL = tl.constexpr(7)
+
+@triton.jit
+def hidden(v) -> typing.Optional[tl.tensor]:
+    return v + BAD_GLOBAL
+
+@triton.jit
+def plain(v):
+    return v * 5
+
+config = types.ModuleType("config")
+config.helper = {helper}
+
+@triton.jit
+def late_return_store(out):
+    tl.store(out, getattr(config, "helper")(3))
+"""
+
+
+@pytest.mark.parametrize("first", ["native", "intj"])
+def test_a_callee_selected_by_codegen_is_validated_before_the_cache_lookup(
+    tmp_path, monkeypatch, first
+):
+    """`getattr(config, "helper")` is chosen by codegen, after the check's walk.
+
+    intj runs the frontend before Triton looks up its disk cache. The hidden
+    helper (an Optional return hint, a global) is refused, as native Triton
+    refuses it cold, whatever binary the cache holds for the same source. The
+    plain helper compiles under an identity that names it.
+    """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "h").mkdir()
+    (tmp_path / "p").mkdir()
+    hidden = _module_from_source(
+        tmp_path / "h" / "late_return_store.py", _LATE_RETURN.format(helper="hidden")
+    )
+    plain = _module_from_source(
+        tmp_path / "p" / "late_return_store.py", _LATE_RETURN.format(helper="plain")
+    )
+    ours = torch.zeros(1, dtype=torch.int32, device="cuda")
+    theirs = torch.zeros(1, dtype=torch.int32, device="cuda")
+
+    def refused():
+        launch = make_launcher(hidden.late_return_store)
+        for _ in range(2):  # fresh and repeated
+            with pytest.raises(Exception):
+                launch(*_gpu_controls(), ours)
+        torch.cuda.synchronize()
+        assert ours.item() == 0
+
+    if first == "native":
+        native = plain.late_return_store[(1,)](theirs)
+        refused()
+    else:
+        refused()
+        native = plain.late_return_store[(1,)](theirs)
+    compiled = make_launcher(plain.late_return_store, return_compiled=True)(
+        *_gpu_controls(), ours
+    )
+    torch.cuda.synchronize()
+    assert (theirs.item(), ours.item()) == (15, 15)
+    assert compiled.hash != native.hash  # intj's identity names the helper
+
+
+_ATTRIBUTE_STORE = """
+import types
+from typing import Optional
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = tl.constexpr({value})
+
+@triton.jit
+def helper(v: Optional[tl.tensor]):
+    return v + cfg.G
+
+@triton.jit
+def attribute_store(out):
+    tl.store(out, helper(3))
+"""
+
+
+def test_a_module_attribute_a_walked_helper_reads_is_in_its_identity(
+    tmp_path, monkeypatch
+):
+    """`cfg.G` is a global of `cfg`: refused by default, and part of the identity.
+
+    The two values share every other byte of source, so in one cache each must
+    still get its own binary.
+    """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    for value, expected in ((7, 10), (29, 32)):
+        (tmp_path / str(value)).mkdir()
+        module = _module_from_source(
+            tmp_path / str(value) / "attribute_store.py",
+            _ATTRIBUTE_STORE.format(value=value),
+        )
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            make_launcher(module.attribute_store).__self__.check()
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        launch = make_launcher(module.attribute_store, assume_constant_globals=True)
+        launch(*_gpu_controls(), out)
+        torch.cuda.synchronize()
+        assert out.item() == expected
+
+
+_SELECTED = """
+import types
+import typing
+import triton
+import triton.language as tl
+
+@triton.jit
+def _scale(v){ret}:
+    return v * 5
+
+cfg = types.ModuleType("cfg")
+cfg.scale = _scale
+
+@triton.jit
+def aliased_store(out):
+    local_cfg: tl.constexpr = cfg
+    tl.store(out, local_cfg.scale(3))
+
+@triton.jit
+def passed_store(out, FN: tl.constexpr):
+    tl.store(out, FN(3))
+"""
+
+
+@pytest.mark.parametrize("form", ["local-alias", "constexpr-argument"])
+def test_callees_selected_by_codegen_are_checked_as_triton_checks_them(tmp_path, form):
+    """A local alias and a constexpr argument: a hinted helper is refused, a plain one runs."""
+    (tmp_path / "h").mkdir()
+    (tmp_path / "p").mkdir()
+    hinted = _module_from_source(
+        tmp_path / "h" / "selected.py",
+        _SELECTED.format(ret=" -> typing.Optional[tl.tensor]"),
+    )
+    plain = _module_from_source(
+        tmp_path / "p" / "selected.py", _SELECTED.format(ret="")
+    )
+    for module, refused in ((hinted, True), (plain, False)):
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        if form == "local-alias":
+            call = lambda: make_launcher(module.aliased_store)(*_gpu_controls(), out)
+        else:
+            call = lambda: make_launcher(module.passed_store)(
+                *_gpu_controls(), out, module._scale
+            )
+        if refused:
+            with pytest.raises(Exception):
+                call()
+        else:
+            call()
+            torch.cuda.synchronize()
+            assert out.item() == 15
+
+
+_GLUON_SCALED = """
+from typing import Optional
+import torch
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+
+@gluon.jit
+def gluon_scale(v: Optional[torch.Tensor], s):
+    return v * s
+
+@gluon.jit
+def gluon_scaled_copy(x, o, n, BLOCK: gl.constexpr, WARP: gl.constexpr):
+    off = gl.program_id(0) * BLOCK + gl.arange(
+        0, BLOCK, layout=gl.BlockedLayout([1], [WARP], [4], [0])
+    )
+    gl.store(o + off, gluon_scale(gl.load(x + off, mask=off < n, other=0), 2.0), mask=off < n)
+"""
+
+
+def test_a_gluon_kernel_compiles_a_hinted_helper_from_its_view(tmp_path):
+    module = _module_from_source(tmp_path / "gluon_scaled.py", _GLUON_SCALED)
+    target = triton.runtime.driver.active.get_current_target()
+    assert target is not None
+    n, block = 257, 256
+    x = torch.arange(n, device="cuda", dtype=torch.float32)
+    o = torch.empty_like(x)
+    launch(
+        make_launcher(module.gluon_scaled_copy),
+        (triton.cdiv(n, block),),
+        x,
+        o,
+        n,
+        block,
+        target.warp_size,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(o, x * 2.0)
+    assert module.gluon_scale.hash is None
 
 
 @pytest.mark.parametrize("kernel", [axpy_tensor, axpy_optional])
