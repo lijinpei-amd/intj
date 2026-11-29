@@ -75,9 +75,10 @@ def _no_splice(text: str, start: int, end: int) -> None:
     """Refuses a backslash or `??/` line continuation in `text[start:end]`.
 
     The preprocessor joins spliced lines before it tokenizes, so a splice can
-    hide a directive (or rebuild a name) from the scan.
+    hide a directive (or rebuild a name) from the scan. GCC and Clang also
+    splice when horizontal whitespace separates the backslash from the newline.
     """
-    splice = re.search(r"(\\|\?\?/)\n", text[start:end])
+    splice = re.search(r"(\\|\?\?/)[ \t\f\v\r]*\n", text[start:end])
     if splice:
         raise ValueError(
             f"line continuation {splice.group(1)!r} in the replaced region"

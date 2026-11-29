@@ -494,6 +494,31 @@ def _edit(text, old, new):
             ),
             "continuation",
         ),
+        # GCC and Clang splice across trailing horizontal whitespace too
+        (
+            _edit(
+                _REGION,
+                "static PyObject *g",
+                "%\\ \n:define UNPLANNED 1\nstatic PyObject *g",
+            ),
+            "continuation",
+        ),
+        (
+            _edit(
+                _REGION,
+                "static PyObject *g",
+                "%\\\t\n:define UNPLANNED 1\nstatic PyObject *g",
+            ),
+            "continuation",
+        ),
+        (
+            _edit(
+                _REGION,
+                "static PyObject *g",
+                "%??/ \n:define UNPLANNED 1\nstatic PyObject *g",
+            ),
+            "continuation",
+        ),
         # a pragma operator acts like a directive, from inside a body too
         (
             _edit(_REGION, "  return x;", '  _Pragma("GCC poison g")\n  return x;'),
@@ -532,6 +557,9 @@ def _edit(text, old, new):
         "directive-in-body",
         "spliced-digraph",
         "trigraph-splice",
+        "spaced-splice",
+        "tabbed-splice",
+        "spaced-trigraph-splice",
         "pragma-operator",
         "second-declarator",
         "missing-body",
