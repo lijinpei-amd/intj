@@ -9,7 +9,7 @@ run() { py -m pytest -q -p no:cacheprovider -m 'not gpu' "${@/#/$ROOT/tests/}"; 
 run test_runtime.py test_scalar_types.py
 tests=(test_python_compat.py)
 if py -c 'import importlib.util as u, sys; sys.exit(u.find_spec("triton") is None)' >/dev/null; then
-  tests+=(test_annotation.py test_compat.py test_compile_options.py test_delayed.py
+  tests+=(test_annotation.py test_compile_options.py test_delayed.py
     test_grid.py test_invariant_host.py test_launcher_object.py test_tuning.py)
 fi
 run "${tests[@]}"

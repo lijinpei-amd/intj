@@ -5349,7 +5349,7 @@ def test_refuses_non_jit_function():
 def test_importing_intj_imports_neither_triton_nor_torch():
     """Every module reaches them through `intj._imports`, on first use."""
     code = (
-        "import sys, intj, intj.compat, intj.grid, intj.heuristic, intj.tuning, "
+        "import sys, intj, intj.grid, intj.heuristic, intj.tuning, "
         "intj.tools.check, intj.tools.abi_detect, intj.tools.cpp_detect; "
         "print(sorted({'triton', 'torch'} & set(sys.modules)))"
     )

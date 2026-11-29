@@ -41,7 +41,7 @@ class Knob:
 
 
 #: Every knob Triton turns into a compile option. A launcher reads them at its
-#: first call, and compat keys its launchers on all of them.
+#: first call.
 KNOBS = (
     Knob("knobs.runtime.debug", "debug", "or", False),
     Knob(

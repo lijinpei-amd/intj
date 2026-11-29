@@ -12,9 +12,8 @@ from triton import knobs  # noqa: E402
 from triton.backends.compiler import GPUTarget  # noqa: E402
 from triton.compiler import make_backend  # noqa: E402
 
-from intj import compat, compile_options  # noqa: E402
+from intj import compile_options  # noqa: E402
 from intj.compile_options import (  # noqa: E402
-    Knob,
     knob_options,
     parameter_options,
     resolve,
@@ -85,21 +84,6 @@ def test_only_constexpr_parameters_named_like_options_feed_them():
     assert parameter_options(make_backend(TARGET), params) == ("num_warps",)
 
 
-def test_compat_keys_on_every_knob_in_the_table(monkeypatch):
-    # a new row reaches compat's launcher key with no other edit
-    row = Knob("knobs.compilation.always_compile", "always_compile", "overwrite", None)
-    monkeypatch.setattr(compile_options, "KNOBS", (*compile_options.KNOBS, row))
-    for knob in compile_options.KNOBS:
-        _, group, name = knob.path.split(".")
-        owner = getattr(knobs, group)
-        if name not in type(owner).__dict__:
-            continue  # not in this triton
-        before = compat._knob_key()
-        old = getattr(owner, name)
-        monkeypatch.setattr(owner, name, "on" if isinstance(old, str) else not old)
-        assert compat._knob_key() != before, knob.path
-
-
 @pytest.mark.parametrize("hook", compile_options.COMPILE_HOOKS)
 def test_a_compile_hook_is_refused_at_check(monkeypatch, hook):
     import triton
@@ -114,6 +98,4 @@ def test_a_compile_hook_is_refused_at_check(monkeypatch, hook):
     monkeypatch.setattr(knobs.runtime, hook, lambda *args, **kwargs: None)
     with pytest.raises(UnsupportedKernel, match=f"knobs.runtime.{hook}"):
         make_launcher(k).__self__.check()
-    with pytest.raises(UnsupportedKernel, match=f"knobs.runtime.{hook}"):
-        compat.launch(k, (1,), None, 32)
     make_launcher(k, no_gpu=True).__self__.check()  # compiles nothing

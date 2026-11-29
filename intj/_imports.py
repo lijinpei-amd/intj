@@ -25,16 +25,12 @@ build: Any = None
 ASTSource: Any = None
 make_backend: Any = None
 JITFunction: Any = None
-TensorWrapper: Any = None
 Autotuner: Any = None
 Heuristics: Any = None
-canonicalize_dtype: Any = None
 type_canonicalisation_dict: Any = None
 native_specialize_impl: Any = None
 #: `triton.cdiv` as first imported, so a later replacement can be told apart
 cdiv: Any = None
-#: stays None on a triton without the compile-warmup test runtime
-is_compile_warmup: Any = None
 
 torch: Any = None
 
@@ -48,9 +44,8 @@ def ensure_triton_imported() -> None:
             again.
     """
     global triton, knobs, tl, driver, build, ASTSource, make_backend
-    global JITFunction, TensorWrapper, Autotuner, Heuristics
-    global canonicalize_dtype, type_canonicalisation_dict
-    global native_specialize_impl, cdiv, is_compile_warmup
+    global JITFunction, Autotuner, Heuristics, type_canonicalisation_dict
+    global native_specialize_impl, cdiv
     if triton is not None:
         return
     found = _find_triton()
@@ -61,17 +56,13 @@ def ensure_triton_imported() -> None:
     import triton.language as tl
     from triton import knobs
     from triton._C.libtriton import native_specialize_impl
-    from triton._utils import canonicalize_dtype, type_canonicalisation_dict
+    from triton._utils import type_canonicalisation_dict
     from triton.compiler import ASTSource, make_backend
     from triton.runtime import build
     from triton.runtime.autotuner import Autotuner, Heuristics
     from triton.runtime.driver import driver
-    from triton.runtime.jit import JITFunction, TensorWrapper
+    from triton.runtime.jit import JITFunction
 
-    try:
-        from triton._compile_warmup_state import is_compile_warmup  # pyright: ignore[reportMissingImports]  # optional Triton test runtime
-    except ImportError:  # Triton versions without compile-warmup mode
-        is_compile_warmup = None
     cdiv = found.cdiv
     triton = found  # last: once it is set, so is every name above
 

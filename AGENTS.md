@@ -43,7 +43,7 @@ invariant (key fields, call and key layout, compiler input) live in
 `specialization.py`, and every question asked of a scalar type name (its kind,
 key width, narrowness order, whether a value fits it, a torch dtype's name) in
 `scalar_types.py`. Compile options live in `compile_options.py`: the knob
-table (`KNOBS`, read by both launchers and compat's launcher key), parameter-fed
+table (`KNOBS`, read by every launcher), parameter-fed
 and forbidden options, the Triton compile hooks intj refuses (`COMPILE_HOOKS`),
 and `resolve`, the one merge (base, then a call's
 overlay, then knobs) and canonicalization every compile, module key and config

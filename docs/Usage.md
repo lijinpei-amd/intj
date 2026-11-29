@@ -634,42 +634,6 @@ The other modes hold a bound tensor's Python object; `STATIC_COMPILE` holds an
 the tensor's Python object refers back to the launcher, the cycle keeps both
 alive until that reference is cleared (`tensor.bound = None`); untested.
 
-## Triton-style migration bridge: `intj.compat`
-
-`intj.compat.launch(kernel, grid, /, *args, return_compiled=False, **kwargs)`
-launches a plain `@triton.jit` function as `kernel[grid](*args, **kwargs)`
-would: kernel arguments by position or keyword, parameter defaults applied,
-and any other keyword as a compile option. `grid` is an int, a 1–3 element
-tuple/list, or a callable given the kernel's values as a `meta` dict:
-
-```python
-from intj.compat import launch
-
-launch(kernel, (triton.cdiv(n, BLOCK),), out, n=n, BLOCK=BLOCK, num_warps=4)
-```
-
-Each call binds the Python arguments and reads the current device and stream,
-then reuses a launcher it cached for that kernel and those options; call
-`make_launcher` yourself for hot loops. A `str`, `tl.dtype` or JIT-function
-constexpr is baked into the launcher it selects, and a `TensorWrapper`
-(`triton.reinterpret`) passes its base tensor typed as the wrapper's dtype. As
-in Triton, a keyword naming both a `tl.constexpr` parameter and a compile
-option (`num_warps=8` for a `num_warps: tl.constexpr` kernel) sets both.
-`return_compiled=True` returns the cached Triton `CompiledKernel`.
-
-Nothing falls back to Triton: it raises `UnsupportedKernel` for what
-`make_launcher` refuses, for `@triton.autotune` and `@triton.heuristics`
-wrappers (give those to `make_launcher`, see
-[Autotune and heuristics](#autotune-and-heuristics)), and while a Triton launch
-enter or exit hook is registered, checked on every call. An unpinned CPU tensor
-raises `ValueError`. It cannot pass `assume_constant_globals`, so a kernel that
-reads globals stays refused. Two modes run Triton itself, by design: Triton's
-compile-warmup test mode, and `intj.compat.launch_or_interpret`, which takes
-the same arguments and calls `kernel[grid]` while Triton's interpreter is on.
-
-Launchers from `make_launcher` never run Triton's launch hooks; leave
-hook-sensitive launches on Triton.
-
 ## Not supported
 
 Everything below is refused at `check()` (the first call runs it), or on the
@@ -694,9 +658,8 @@ first launch that hits it:
   unless `assume_constant_globals=True` promises they never change.
 - Triton's compile hooks `knobs.runtime.add_stages_inspection_hook`,
   `jit_cache_hook` and `jit_post_compile_hook`: intj neither keys its kernels
-  on them nor calls them. Refused at `check()` and before every compile
-  (`intj.compat.launch`: every call); a hook set later does not stop the
-  launches of kernels already compiled.
+  on them nor calls them. Refused at `check()` and before every compile; a
+  hook set later does not stop the launches of kernels already compiled.
 - Kernels with pre-run hooks, `num_ctas > 1`, cooperative launches, or non-zero
   global/profile scratch.
 
