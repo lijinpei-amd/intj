@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from intj import Argument, Constexpr, NEVER, make_launcher
+from intj import DIV16, NEVER, RANGE32, Arg, make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
 
 
@@ -22,6 +22,16 @@ GLOBAL_GRID_OFFSET = 1
 
 @triton.jit
 def write_programs(out, X, Y):
+    x = tl.program_id(0)
+    y = tl.program_id(1)
+    z = tl.program_id(2)
+    tl.store(out + x + X * (y + Y * z), 1)
+
+
+# `write_programs` with `X` a tl.constexpr, for the tests that bake it: an
+# annotation no longer turns a runtime parameter into a constexpr
+@triton.jit
+def write_programs_baked(out, X: tl.constexpr, Y):
     x = tl.program_id(0)
     y = tl.program_id(1)
     z = tl.program_id(2)
@@ -192,10 +202,10 @@ def test_grid_py_receives_baked_values():
         return (0,)
 
     launch = make_launcher(
-        write_programs,
+        write_programs_baked,
         grid_py=grid,
         no_gpu=True,
-        extra_annotation={"X": Constexpr(value=3)},
+        annotations={"X": Arg(value=3)},
     )
     launch.__self__.build()  # the build sets the signature
     assert tuple(inspect.signature(launch).parameters) == (
@@ -308,12 +318,14 @@ def test_grid_cpp_reuses_baked_value_and_prepends_extra():
         return (X + Y - cap,)
 
     launch = make_launcher(
-        write_programs,
+        write_programs_baked,
         grid_cpp=grid,
         no_gpu=True,
-        extra_annotation={
-            "out": Argument(type=tl.pointer_type(tl.int32), specialize=NEVER),
-            "X": Constexpr(value=3),
+        annotations={
+            "out": Arg(
+                type=tl.pointer_type(tl.int32), spec={DIV16: NEVER, RANGE32: NEVER}
+            ),
+            "X": Arg(value=3),
         },
     )
     launch.__self__.build()  # the build sets the signature

@@ -31,16 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
-from intj import (
-    Annotation,
-    Argument,
-    Assume,
-    Aligned,
-    Constexpr,
-    NEVER,
-    PointerRange,
-    make_launcher,
-)
+from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, Arg, make_launcher
 from intj.launcher import module_of
 
 
@@ -206,17 +197,18 @@ def main(iters=20000, batches=7, no_gpu=False):
     stream = 0 if no_gpu else torch.cuda.current_stream().cuda_stream
     sync = (lambda: None) if no_gpu else torch.cuda.synchronize
     pointer = tl.pointer_type(tl.float32)
-    fixed: dict[str, Annotation] = {
-        name: Argument(type=pointer, specialize=Assume(Aligned(16), PointerRange(32)))
+    fixed: dict[str, Arg] = {
+        name: Arg(type=pointer, spec={DIV16: ASSUME, RANGE32: ASSUME})
         for name in ("x", "y", "o")
     }
     fixed.update(
-        n=Argument(type=tl.int32, specialize=NEVER),
-        a=Argument(type=tl.float32, specialize=NEVER),
-        BLOCK=Constexpr(type=tl.int32),
+        n=Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+        a=Arg(type=tl.float32),  # a float holds no fact: NEVER already
+        BLOCK=Arg(type=tl.int32),
     )
-    reduced: dict[str, Annotation] = {
-        name: Argument(type=pointer, specialize=NEVER) for name in ("x", "y", "o")
+    reduced: dict[str, Arg] = {
+        name: Arg(type=pointer, spec={DIV16: NEVER, RANGE32: NEVER})
+        for name in ("x", "y", "o")
     }
     reduced.update(n=fixed["n"], a=fixed["a"], BLOCK=fixed["BLOCK"])
 
@@ -230,7 +222,7 @@ def main(iters=20000, batches=7, no_gpu=False):
         start = time.perf_counter_ns()
         launcher = make_launcher(
             noop,
-            extra_annotation=annotation,
+            annotations=annotation,
             no_gpu=no_gpu,
             verify_annotation=verify,
         )
@@ -253,12 +245,8 @@ def main(iters=20000, batches=7, no_gpu=False):
         return elapsed
 
     auto_ns = row("auto map")
-    # `torch.Tensor` pointers decode tensor-only; same key as unannotated
-    tensors: dict[str, object] = {name: torch.Tensor for name in ("x", "y", "o")}
-    row("tensor annotated", tensors)
-    typed_n: dict[str, object] = {"n": Argument(type=tl.int32)}  # the generic path
+    typed_n = {"n": Arg(type=tl.int32)}  # the generic path
     row("generic", typed_n)
-    row("generic tensor ann", {**typed_n, **tensors})
     row("reduced key", reduced)
     row("verify off", fixed)
     row("verify on", fixed, verify=True)
@@ -266,8 +254,8 @@ def main(iters=20000, batches=7, no_gpu=False):
         "baked",
         {
             **fixed,
-            "n": Argument(type=tl.int32, specialize=NEVER, value=n),
-            "BLOCK": Constexpr(type=tl.int32, value=128),
+            "n": Arg(type=tl.int32, value=n, spec={ONE: NEVER, DIV16: NEVER}),
+            "BLOCK": Arg(type=tl.int32, value=128),
         },
         baked_n=True,
         baked_block=True,

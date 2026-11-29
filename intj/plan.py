@@ -17,10 +17,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _imports
 from .annotation import (
-    Constexpr,
+    Arg,
     ResolvedParam,
+    Spec,
     canonical_value,
-    _merge_annotations,  # pyright: ignore[reportPrivateUsage]  # private merge before target lookup
+    check_signature,
+    resolve_annotations,
 )
 from .compile_options import (
     FORBIDDEN_OPTIONS,
@@ -120,7 +122,7 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
     if not option.no_gpu:  # a host build compiles nothing
         refuse_compile_hooks()
     global_values = _global_values(kernel) if option.assume_constant_globals else ()
-    baked_options = _baked_options(options, kernel, option.extra_annotation)
+    baked_options = _baked_options(options, kernel, option.annotations)
     resolved = _annotate(option, kernel, baked_options)
     _check_dynamic(dynamic, options, kernel)
     resolved = _mark_dynamic(resolved, dynamic)
@@ -173,7 +175,7 @@ def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
         if type(flag) is not bool:
             raise TypeError(f"intj: {name} must be a bool, got {flag!r}")
     mappings: dict[str, object] = {
-        "extra_annotation": option.extra_annotation,
+        "annotations": option.annotations,
         "options": option.options,
     }
     for name, mapping in mappings.items():
@@ -181,6 +183,22 @@ def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
             isinstance(mapping, Mapping) and all(type(k) is str for k in mapping)
         ):
             raise TypeError(f"intj: {name} must be None or a mapping keyed by str")
+    if isinstance(option.annotations, Mapping):
+        for name, arg in cast("Mapping[str, object]", option.annotations).items():
+            if type(arg) is not Arg:
+                raise TypeError(
+                    f"intj: annotations[{name!r}] must be an Arg, got {arg!r}"
+                )
+    spec_default: object = option.spec_default
+    if type(spec_default) is not Spec:
+        raise TypeError(
+            f"intj: spec_default must be RUNTIME or NEVER, got {spec_default!r}"
+        )
+    if spec_default is Spec.ASSUME:
+        raise ValueError(
+            "intj: spec_default=ASSUME is refused: it would compile every integer "
+            "argument as the constant 1; use RUNTIME or NEVER"
+        )
     if isinstance(dynamic_options, str):
         raise TypeError("intj: dynamic_options is a sequence of names, not one string")
     try:
@@ -220,7 +238,8 @@ _PYTHONS = ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14))
 
 
 def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
-    """Returns `option.jit_func` unless it is interpreted or a tuner wrapper."""
+    """Returns `option.jit_func` unless it is interpreted, a tuner wrapper, or
+    annotated by intj in its signature."""
     _imports.ensure_triton_imported()
     # Decoration never gets here, so a module-level `@make_launcher` still
     # imports under the interpreter; check() and the first call refuse.
@@ -245,6 +264,10 @@ def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
         # `@triton.jit` returned an InterpretedFunction, not a JITFunction,
         # with none of the attributes the analysis below needs
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
+    # before anything reads Triton's constexpr classification of the signature;
+    # a non-JIT callable is refused by `_check_kernel`
+    if isinstance(kernel, _imports.JITFunction):
+        check_signature(kernel)
     return kernel
 
 
@@ -255,15 +278,15 @@ def _annotate(
 ) -> tuple[ResolvedParam, ...]:
     """Returns the kernel's merged annotations.
 
-    `baked_options` bake their parameters as `Constexpr(value=...)` would.
+    `baked_options` bake their parameters as `Arg(value=...)` would.
     """
-    extra = option.extra_annotation
+    annotations = option.annotations
     if baked_options:
-        extra = {
-            **(extra or {}),
-            **{n: Constexpr(value=v) for n, v in baked_options.items()},
+        annotations = {
+            **(annotations or {}),
+            **{n: Arg(value=v) for n, v in baked_options.items()},
         }
-    resolved = _merge_annotations(kernel, extra)
+    resolved = resolve_annotations(kernel, annotations, option.spec_default)
     for p in kernel.params:
         kind = p._param.kind
         if kind not in (
@@ -277,7 +300,7 @@ def _annotate(
 
 
 def _baked_options(
-    options: Mapping[str, Any], kernel: JitFunction, extra_annotation: object
+    options: Mapping[str, Any], kernel: JitFunction, annotations: object
 ) -> dict[str, Any]:
     """Returns the `options` naming a tl.constexpr parameter, which bakes it.
 
@@ -285,18 +308,18 @@ def _baked_options(
     compile option.  Whether the name is a compile option waits for the target.
 
     Raises:
-        UnsupportedKernel: `extra_annotation` names one of them too.
+        UnsupportedKernel: `annotations` names one of them too.
     """
     constexprs = {p.name for p in kernel.params if p.is_constexpr}
     baked = {n: v for n, v in options.items() if n in constexprs}
     twice = (
-        sorted(set(baked) & set(cast("Mapping[str, object]", extra_annotation)))
-        if isinstance(extra_annotation, Mapping)
+        sorted(set(baked) & set(cast("Mapping[str, object]", annotations)))
+        if isinstance(annotations, Mapping)
         else []
     )
     if twice:
         raise UnsupportedKernel(
-            f"intj: options {twice} also named in extra_annotation; give a "
+            f"intj: options {twice} also named in annotations; give a "
             "tl.constexpr parameter's value in one of them"
         )
     return baked
@@ -317,7 +340,7 @@ def _mark_dynamic(
         if p.name in dynamic:
             if a.baked_value:
                 raise UnsupportedKernel(
-                    f"intj: dynamic option {p.name!r} is also baked by extra_annotation"
+                    f"intj: dynamic option {p.name!r} is also baked by annotations"
                 )
             if a.types is not None or a.power_of_two_or_zero:
                 raise UnsupportedKernel(

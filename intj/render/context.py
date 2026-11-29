@@ -12,7 +12,7 @@ import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..annotation import CacheKeyField, CanonicalAnnotation
+from ..annotation import CacheKeyField, CanonicalAnnotation, Spec
 from ..scalar_types import SCALARS, is_float, is_integer, is_pointer, narrowness
 from .key import DynamicSlot, Param, RenderKey, Step
 
@@ -96,12 +96,10 @@ class ParamView:
     #: `intj_pack` decodes it: dynamic values and baked constexprs are not
     decoded: bool
     #: which reader decodes it on the generic path: "baked", "constexpr_memo",
-    #: "constexpr", "tensor", "pointer" (declared one pointer type: refuses
+    #: "constexpr", "pointer" (declared one pointer type: refuses
     #: what Triton's launcher refuses as an address), "typed_float",
     #: "typed_int" or "argument"
     decoder: str
-    tensor_only: bool  # it takes only a tensor ...
-    none_ok: bool  # ... or None
     #: keys its power-of-two-or-zero code, from the value's magnitude and sign
     pow2_code: bool
     #: a scalar Triton annotation of an unsigned type: the value converts the
@@ -229,7 +227,7 @@ class RenderContext:
             p
             for p in key.params
             if p.annotation.ptr_range
-            and p.annotation.pointer_range_32 == "auto"
+            and p.annotation.pointer_range_32 is Spec.RUNTIME
             and key.spec_pointer_range
         ]
         params = tuple(
@@ -298,9 +296,9 @@ def _needs_generic_decode(a: CanonicalAnnotation) -> bool:
         or (
             a.kind == "argument"
             and (
-                a.equal_to_one != "auto"
-                or a.aligned_16 != "auto"
-                or a.pointer_range_32 != "auto"
+                a.equal_to_one is not Spec.RUNTIME
+                or a.aligned_16 is not Spec.RUNTIME
+                or a.pointer_range_32 is not Spec.RUNTIME
             )
         )
     )
@@ -413,8 +411,8 @@ def _param_view(
     else:
         type_from = "infer"
     descriptor = fields.get("descriptor")
-    range_check = (a.pointer_range_32 == "auto" and spec_pointer_range) or (
-        a.pointer_range_32 == "assume" and verify
+    range_check = (a.pointer_range_32 is Spec.RUNTIME and spec_pointer_range) or (
+        a.pointer_range_32 is Spec.ASSUME and verify
     )
     return ParamView(
         name=p.name,
@@ -424,8 +422,6 @@ def _param_view(
         constexpr=constexpr,
         decoded=not a.dynamic and (not constexpr or not a.baked_value),
         decoder=_decoder(p, typed),
-        tensor_only=a.tensor_only,
-        none_ok=a.none_ok,
         pow2_code=a.power_of_two_or_zero,
         typed_unsigned=typed is not None and typed.startswith("u"),
         baked_tag=baked_tag,
@@ -447,10 +443,10 @@ def _param_view(
         if type_from == "choices"
         else (),
         checks=_checks(a, verify, codes),
-        one_code=a.equal_to_one != "never",
-        one_tests_value=a.equal_to_one == "auto",
-        align_code=a.aligned_16 == "auto",
-        range_code=a.pointer_range_32 == "auto" and spec_pointer_range,
+        one_code=a.equal_to_one is not Spec.NEVER,
+        one_tests_value=a.equal_to_one is Spec.RUNTIME,
+        align_code=a.aligned_16 is Spec.RUNTIME,
+        range_code=a.pointer_range_32 is Spec.RUNTIME and spec_pointer_range,
         range_slot=range_slot,
         descriptor=_write(descriptor),
         descriptor_part=KeyWrite.into_part(descriptor.offset) if descriptor else None,
@@ -470,8 +466,6 @@ def _decoder(p: Param, typed: str | None) -> str:
         return "baked"
     if a.kind == "constexpr":
         return "constexpr_memo" if p.memo is not None else "constexpr"
-    if a.tensor_only:
-        return "tensor"
     if a.types is not None and len(a.types) == 1 and is_pointer(a.types[0]):
         return "pointer"
     if is_float(typed):
@@ -525,6 +519,6 @@ def _checks(
         checks.append(Check("power_of_two", "power_of_two_or_zero", "ValueError"))
     if a.kind == "argument":
         for fact, mode in a.fact_modes():
-            if mode == "assume":
+            if mode is Spec.ASSUME:
                 checks.append(Check(fact, fact, "ValueError"))
     return tuple(checks)

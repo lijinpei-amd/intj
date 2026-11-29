@@ -329,8 +329,8 @@ def make_launcher(
     it -- and `stream` is a raw stream handle (both ints). The default `grid`
     is an int or a tuple/list of up to 3 ints. Declared `dynamic_options`
     values follow the grid controls. The remaining call arguments are the
-    kernel's public parameters, positionally, in declaration order. Baked
-    Argument and Constexpr values are omitted.
+    kernel's public parameters, positionally, in declaration order.
+    Parameters baked with `Arg(value=...)` are omitted.
 
     Args:
         jit_func: A `@triton.jit` kernel; `check()` refuses one wrapped in
@@ -350,8 +350,11 @@ def make_launcher(
         grid_py: A callable given a fresh dict of JIT inputs on every launch,
             returning the grid. `grid_arg_num`, `grid_cpp` and `grid_py` are
             mutually exclusive.
-        extra_annotation: Parameter name -> annotation or shorthand: fixes
-            types or specialization facts, or bakes values.
+        annotations: Parameter name -> `Arg`: types, specialization facts
+            (`spec`), baked values, `ptr_range` and `power_of_two_or_zero`.
+        spec_default: The behavior of every fact that neither Triton's
+            `do_not_specialize*`, a Triton type nor an `Arg.spec` entry
+            decides: `RUNTIME` (the default) or `NEVER`.
         no_gpu: Decode and cache on the host without compiling or launching a
             GPU kernel.
         verify_annotation: Check declared types, ranges and assumed facts;

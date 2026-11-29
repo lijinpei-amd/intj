@@ -17,6 +17,7 @@ import itertools
 import json
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -41,17 +42,7 @@ import intj
 import intj.backend
 from intj import compile_options, compiler, launcher, make_launcher
 from intj import backend as backends
-from intj import (
-    AUTO,
-    NEVER,
-    Aligned,
-    Argument,
-    Assume,
-    Constexpr,
-    EqualTo,
-    Exactly,
-    PointerRange,
-)
+from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, RUNTIME, Arg
 from intj.annotation import CanonicalAnnotation
 from intj.launcher import (
     UnsupportedKernel,
@@ -235,6 +226,53 @@ def _kernel_from_source(tmp_path, name, signature):
     return getattr(module, name)
 
 
+@dataclasses.dataclass(frozen=True)
+class _OnConstexpr:
+    """A table row's `Arg` for a kernel whose `x` is declared `tl.constexpr`.
+
+    The kind now comes only from the signature: a row that annotated a runtime
+    `x` with the old `Constexpr` takes its kernel through `_with_constexpr`.
+    """
+
+    arg: Arg
+
+
+def _with_constexpr(jit_func, tmp_path, name="x"):
+    """Returns `jit_func` with parameter `name` declared `tl.constexpr`.
+
+    Written to a module named like the kernel's own, under the same function
+    name, so its render, and its render-dump file, pair with what the old
+    `Constexpr` annotation made of the original.
+    """
+    import importlib.util
+    import inspect
+
+    fn = jit_func.fn
+    source, count = re.subn(
+        rf"(def {fn.__name__}\([^)]*?\b){name}\b(?!:)",
+        rf"\1{name}: tl.constexpr",
+        inspect.getsource(fn),
+        count=1,
+    )
+    assert count == 1, f"no plain parameter {name!r} in {fn.__name__}"
+    directory = tmp_path / "constexpr"
+    directory.mkdir(exist_ok=True)
+    path = directory / f"{fn.__module__}.py"
+    path.write_text("import triton\nimport triton.language as tl\n\n" + source)
+    spec = importlib.util.spec_from_file_location(fn.__module__, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return getattr(module, fn.__name__)
+
+
+def _unwrap(kernel, annotation, tmp_path):
+    """Returns the kernel and `Arg` a table row means."""
+    if isinstance(annotation, _OnConstexpr):
+        return _with_constexpr(kernel, tmp_path), annotation.arg
+    return kernel, annotation
+
+
 def _launcher_module(launcher):
     return module_of(launcher)
 
@@ -246,7 +284,7 @@ def scalar_kernel(tmp_path):
 
 @pytest.fixture
 def power_kernel(tmp_path):
-    return _kernel_from_source(tmp_path, "power_kernel", "N")
+    return _kernel_from_source(tmp_path, "power_kernel", "N: triton.language.constexpr")
 
 
 @pytest.fixture
@@ -264,11 +302,15 @@ def pointer_kernel(tmp_path):
     return _kernel_from_source(tmp_path, "pointer_kernel", "x")
 
 
-def test_repeated_key_uses_last_lookup_before_hash(device_kernel):
+def test_repeated_key_uses_last_lookup_before_hash(tmp_path):
+    # the same kernel name as the fixture, with `x` a tl.constexpr
+    device_kernel = _kernel_from_source(
+        tmp_path, "device_kernel", "x: triton.language.constexpr"
+    )
     launch = make_launcher(
         device_kernel,
         no_gpu=True,
-        extra_annotation={"x": Constexpr(type=tl.int32)},
+        annotations={"x": Arg(type=tl.int32)},
     )
     module = module_of(launch)
     compiled = []
@@ -300,11 +342,14 @@ def test_repeated_key_uses_last_lookup_before_hash(device_kernel):
     assert "intj_hash(key)" not in call and "intj_hash(key)" not in walk_body
 
 
-def test_retry_and_reentrant_miss(device_kernel):
+def test_retry_and_reentrant_miss(tmp_path):
+    device_kernel = _kernel_from_source(
+        tmp_path, "device_kernel", "x: triton.language.constexpr"
+    )
     launch = make_launcher(
         device_kernel,
         no_gpu=True,
-        extra_annotation={"x": Constexpr(type=tl.int32)},
+        annotations={"x": Arg(type=tl.int32)},
     )
     calls = []
 
@@ -335,15 +380,16 @@ def test_retry_and_reentrant_miss(device_kernel):
 def test_template_backend_branches_compile(
     tmp_path, device_kernel, backend_name, return_compiled
 ):
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import BACKENDS, HOST
     from intj.specialization import call_layout, key_layout
 
     backend = BACKENDS.get(backend_name, HOST)
     layout = key_layout(
         call_layout(
-            _merge_annotations(
-                device_kernel, {"x": Argument(type=tl.int32, specialize=NEVER)}
+            resolve_annotations(
+                device_kernel,
+                {"x": Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER})},
             )
         )
     )
@@ -425,24 +471,27 @@ def test_signature_control_names_avoid_kernel_names(
 
 
 @pytest.mark.parametrize(
-    "annotation,bad,error,constraint",
+    "signature,annotation,bad,error,constraint",
     [
-        (Argument(type=tl.int8, specialize=NEVER), True, TypeError, "type"),
-        (Argument(type=tl.int8, specialize=NEVER), 128, OverflowError, "range"),
         (
-            Argument(type=tl.int32, specialize=Assume(EqualTo(1))),
-            2,
-            ValueError,
-            "equal_to_one",
+            "x",
+            Arg(type=tl.int8, spec={ONE: NEVER, DIV16: NEVER}),
+            True,
+            TypeError,
+            "type",
         ),
         (
-            Argument(type=tl.int32, specialize=Assume(Aligned(16))),
-            17,
-            ValueError,
-            "aligned_16",
+            "x",
+            Arg(type=tl.int8, spec={ONE: NEVER, DIV16: NEVER}),
+            128,
+            OverflowError,
+            "range",
         ),
+        ("x", Arg(type=tl.int32, spec={ONE: ASSUME}), 2, ValueError, "equal_to_one"),
+        ("x", Arg(type=tl.int32, spec={DIV16: ASSUME}), 17, ValueError, "aligned_16"),
         (
-            Constexpr(type=tl.int8, power_of_two_or_zero=True),
+            "x: triton.language.constexpr",
+            Arg(type=tl.int8, power_of_two_or_zero=True),
             3,
             ValueError,
             "power_of_two_or_zero",
@@ -450,19 +499,12 @@ def test_signature_control_names_avoid_kernel_names(
     ],
 )
 def test_checked_failures_precede_cold_and_hot_lookup(
-    scalar_kernel,
-    monkeypatch,
-    annotation,
-    bad,
-    error,
-    constraint,
+    tmp_path, monkeypatch, signature, annotation, bad, error, constraint
 ):
     monkeypatch.setattr("intj.render.module._LOADED", {})
+    kernel = _kernel_from_source(tmp_path, "scalar_kernel", signature)
     launch = make_launcher(
-        scalar_kernel,
-        extra_annotation={"x": annotation},
-        no_gpu=True,
-        verify_annotation=True,
+        kernel, annotations={"x": annotation}, no_gpu=True, verify_annotation=True
     )
     calls = []
 
@@ -482,23 +524,27 @@ def test_checked_failures_precede_cold_and_hot_lookup(
 
 @pytest.mark.parametrize("verify", [False, True])
 @pytest.mark.parametrize(
-    "annotation,constraint",
+    "signature,annotation,constraint",
     [
-        (Argument(type=tl.int8, specialize=NEVER, value=128), "fit type"),
         (
-            Argument(type=tl.int32, specialize=Assume(EqualTo(1)), value=2),
-            "equal_to_one",
+            "x",
+            Arg(type=tl.int8, value=128, spec={ONE: NEVER, DIV16: NEVER}),
+            "fit type",
         ),
+        ("x", Arg(type=tl.int32, spec={ONE: ASSUME}, value=2), "equal_to_one"),
+        ("x", Arg(type=tl.int32, spec={DIV16: ASSUME}, value=17), "aligned_16"),
         (
-            Argument(type=tl.int32, specialize=Assume(Aligned(16)), value=17),
-            "aligned_16",
+            "x: triton.language.constexpr",
+            Arg(type=tl.int8, value=3, power_of_two_or_zero=True),
+            "power of two",
         ),
-        (Constexpr(type=tl.int8, power_of_two_or_zero=True, value=3), "power of two"),
     ],
 )
 def test_baked_constraints_fail_before_materialization(
-    scalar_kernel, monkeypatch, verify, annotation, constraint
+    tmp_path, monkeypatch, verify, signature, annotation, constraint
 ):
+    scalar_kernel = _kernel_from_source(tmp_path, "scalar_kernel", signature)
+
     def forbidden(*args, **kwargs):
         pytest.fail("invalid baked value reached module materialization")
 
@@ -506,7 +552,7 @@ def test_baked_constraints_fail_before_materialization(
     with pytest.raises(ValueError, match=f"x.*{constraint}"):
         make_launcher(
             scalar_kernel,
-            extra_annotation={"x": annotation},
+            annotations={"x": annotation},
             no_gpu=True,
             verify_annotation=verify,
         ).__self__.check()
@@ -515,8 +561,10 @@ def test_baked_constraints_fail_before_materialization(
 def test_hot_fastcall_creates_no_python_frame(pointer_kernel):
     launch = make_launcher(
         pointer_kernel,
-        extra_annotation={
-            "x": Argument(type=tl.pointer_type(tl.float32), specialize=NEVER)
+        annotations={
+            "x": Arg(
+                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+            )
         },
         no_gpu=True,
     )
@@ -551,9 +599,7 @@ def test_hot_fastcall_creates_no_python_frame(pointer_kernel):
 def test_power_of_two_or_zero_encoding(power_kernel, value, encoded):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={
-            "N": Constexpr(type=(tl.int64, tl.uint64), power_of_two_or_zero=True)
-        },
+        annotations={"N": Arg(type=(tl.int64, tl.uint64), power_of_two_or_zero=True)},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -566,14 +612,14 @@ def test_power_of_two_or_zero_encoding(power_kernel, value, encoded):
 @pytest.mark.parametrize(
     "annotation",
     [
-        Constexpr(power_of_two_or_zero=True),
-        Constexpr(type=(tl.int64, tl.uint64), power_of_two_or_zero=True),
+        Arg(power_of_two_or_zero=True),
+        Arg(type=(tl.int64, tl.uint64), power_of_two_or_zero=True),
     ],
 )
 def test_power_of_two_full_signed_domain(power_kernel, annotation):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": annotation},
+        annotations={"N": annotation},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -593,7 +639,7 @@ def test_typed_constexpr_integer_widths(power_kernel, signed, width):
     high = (1 << (width - int(signed))) - 1
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=dtype)},
+        annotations={"N": Arg(type=dtype)},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -611,10 +657,12 @@ def test_typed_constexpr_integer_widths(power_kernel, signed, width):
             launch(0, 0, 1, value)
 
 
-@pytest.mark.parametrize("annotation", [tl.constexpr, Constexpr()])
+@pytest.mark.parametrize("annotation", [None, Arg()])
 def test_bare_constexpr_preserves_descriptor_and_binary64(power_kernel, annotation):
     launch = make_launcher(
-        power_kernel, extra_annotation={"N": annotation}, no_gpu=True
+        power_kernel,
+        annotations=None if annotation is None else {"N": annotation},
+        no_gpu=True,
     )
     module = module_of(launch)
     values = [
@@ -647,7 +695,7 @@ def test_bare_constexpr_preserves_descriptor_and_binary64(power_kernel, annotati
 def test_constexpr_type_list_selects_smallest_then_name(power_kernel, choices):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=choices)},
+        annotations={"N": Arg(type=choices)},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -667,7 +715,7 @@ def test_constexpr_type_list_selects_smallest_then_name(power_kernel, choices):
 def test_constexpr_type_list_distinguishes_python_kinds(power_kernel):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=(None, tl.int1, tl.int8, tl.float64))},
+        annotations={"N": Arg(type=(None, tl.int1, tl.int8, tl.float64))},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -687,7 +735,7 @@ def test_constexpr_type_list_distinguishes_python_kinds(power_kernel):
 def test_constexpr_byte_list_uses_placed_descriptor_and_payload(power_kernel):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=(None, tl.int1, tl.int8, tl.uint8))},
+        annotations={"N": Arg(type=(None, tl.int1, tl.int8, tl.uint8))},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -707,7 +755,7 @@ def test_constexpr_byte_list_uses_placed_descriptor_and_payload(power_kernel):
 def test_constexpr_exact_none_stays_public(power_kernel):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=None)},
+        annotations={"N": Arg(type=None)},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -722,10 +770,13 @@ def test_constexpr_exact_none_stays_public(power_kernel):
 
 
 @pytest.mark.parametrize("value", [None, True, 17, 2**64 - 1, -0.0])
-def test_baked_constexpr_removes_public_value_and_key(bound_kernel, value):
+def test_baked_constexpr_removes_public_value_and_key(tmp_path, value):
+    bound_kernel = _kernel_from_source(
+        tmp_path, "bound_kernel", "x, p: triton.language.constexpr, n"
+    )
     launch = make_launcher(
         bound_kernel,
-        extra_annotation={"p": Constexpr(value=value)},
+        annotations={"p": Arg(value=value)},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -741,14 +792,14 @@ def test_baked_constexpr_removes_public_value_and_key(bound_kernel, value):
 @pytest.mark.parametrize(
     "annotation,values",
     [
-        (Constexpr(type=tl.int1), (False, True)),
-        (Constexpr(type=tl.float64), (-0.0, 0.0, 1.0, 1.0 + 2**-52)),
+        (Arg(type=tl.int1), (False, True)),
+        (Arg(type=tl.float64), (-0.0, 0.0, 1.0, 1.0 + 2**-52)),
     ],
 )
 def test_typed_constexpr_bool_and_float_bits(power_kernel, annotation, values):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": annotation},
+        annotations={"N": annotation},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -770,7 +821,7 @@ def test_typed_constexpr_bool_and_float_bits(power_kernel, annotation, values):
 def test_constexpr_binary64_preserves_nonfinite_bits(power_kernel):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=tl.float64)},
+        annotations={"N": Arg(type=tl.float64)},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -791,7 +842,7 @@ def test_constexpr_rejects_lower_precision_float_types(power_kernel, name):
     with pytest.raises(ValueError, match="unsupported constexpr type"):
         make_launcher(
             power_kernel,
-            extra_annotation={"N": Constexpr(type=tl.dtype(name))},
+            annotations={"N": Arg(type=tl.dtype(name))},
             no_gpu=True,
         ).__self__.check()
 
@@ -808,7 +859,7 @@ def test_constexpr_rejects_lower_precision_float_types(power_kernel, name):
 def test_power_of_two_checked_before_cache_lookup(power_kernel, dtype, bad):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=dtype, power_of_two_or_zero=True)},
+        annotations={"N": Arg(type=dtype, power_of_two_or_zero=True)},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -823,7 +874,7 @@ def test_power_of_two_checked_before_cache_lookup(power_kernel, dtype, bad):
 def test_power_of_two_unchecked_can_alias_but_keeps_structural_checks(power_kernel):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=tl.int8, power_of_two_or_zero=True)},
+        annotations={"N": Arg(type=tl.int8, power_of_two_or_zero=True)},
         no_gpu=True,
     )
     module = module_of(launch)
@@ -839,20 +890,20 @@ def test_power_of_two_unchecked_can_alias_but_keeps_structural_checks(power_kern
 @pytest.mark.parametrize(
     "annotation",
     [
-        Constexpr(value=2**64),
-        Constexpr(value=-(2**63) - 1),
-        Constexpr(type=tl.int8, value=128),
-        Constexpr(type=tl.uint8, value=-1),
-        Constexpr(type=tl.int8, power_of_two_or_zero=True, value=3),
-        Constexpr(power_of_two_or_zero=True, value=True),
-        Constexpr(power_of_two_or_zero=True, value=2**64),
+        Arg(value=2**64),
+        Arg(value=-(2**63) - 1),
+        Arg(type=tl.int8, value=128),
+        Arg(type=tl.uint8, value=-1),
+        Arg(type=tl.int8, value=3, power_of_two_or_zero=True),
+        Arg(value=True, power_of_two_or_zero=True),
+        Arg(value=2**64, power_of_two_or_zero=True),
     ],
 )
 def test_baked_constexpr_invalid_at_creation(power_kernel, annotation, verify):
     with pytest.raises((ValueError, OverflowError), match="range|fit|power of two"):
         make_launcher(
             power_kernel,
-            extra_annotation={"N": annotation},
+            annotations={"N": annotation},
             verify_annotation=verify,
             no_gpu=True,
         ).__self__.check()
@@ -863,8 +914,8 @@ def test_constexpr_checked_source_has_one_predicted_branch(power_kernel):
         module = module_of(
             make_launcher(
                 power_kernel,
-                extra_annotation={
-                    "N": Constexpr(type=(tl.int8, tl.uint64), power_of_two_or_zero=True)
+                annotations={
+                    "N": Arg(type=(tl.int8, tl.uint64), power_of_two_or_zero=True)
                 },
                 verify_annotation=verify,
                 no_gpu=True,
@@ -881,7 +932,7 @@ def test_constexpr_checked_source_has_one_predicted_branch(power_kernel):
 def test_constexpr_callback_receives_original_objects(power_kernel):
     launch = make_launcher(
         power_kernel,
-        extra_annotation={"N": Constexpr(type=(tl.int8, tl.int64, tl.float64))},
+        annotations={"N": Arg(type=(tl.int8, tl.int64, tl.float64))},
         no_gpu=True,
     )
     seen = []
@@ -899,17 +950,17 @@ def test_constexpr_callback_receives_original_objects(power_kernel):
 @pytest.mark.parametrize(
     "annotation,good,bad",
     [
-        (Argument(type=tl.int32, specialize=NEVER), 7, 2**31),
-        (Argument(type=tl.int1, specialize=NEVER), True, 1),
-        (Argument(type=tl.float64, specialize=NEVER), 1.25, 1),
-        (Argument(type=None, specialize=NEVER), None, 0),
-        (Argument(type=(tl.int32, tl.float32), specialize=NEVER), 7, None),
+        (Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), 7, 2**31),
+        (Arg(type=tl.int1), True, 1),
+        (Arg(type=tl.float64), 1.25, 1),
+        (Arg(type=None), None, 0),
+        (Arg(type=(tl.int32, tl.float32), spec={ONE: NEVER, DIV16: NEVER}), 7, None),
     ],
 )
 def test_checked_ordinary_types(annotation, good, bad, scalar_kernel):
     launch = make_launcher(
         scalar_kernel,
-        extra_annotation={"x": annotation},
+        annotations={"x": annotation},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -926,7 +977,7 @@ def test_checked_ordinary_integer_widths(scalar_kernel, signed, width):
     high = (1 << (width - int(signed))) - 1
     launch = make_launcher(
         scalar_kernel,
-        extra_annotation={"x": Argument(type=dtype, specialize=NEVER)},
+        annotations={"x": Arg(type=dtype, spec={ONE: NEVER, DIV16: NEVER})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -941,7 +992,7 @@ def test_checked_ordinary_integer_widths(scalar_kernel, signed, width):
 def test_checked_ordinary_reports_type_and_range_separately(scalar_kernel):
     launch = make_launcher(
         scalar_kernel,
-        extra_annotation={"x": Argument(type=tl.int8, specialize=NEVER)},
+        annotations={"x": Arg(type=tl.int8, spec={ONE: NEVER, DIV16: NEVER})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -954,8 +1005,10 @@ def test_checked_ordinary_reports_type_and_range_separately(scalar_kernel):
 def test_checked_ordinary_allowlist_is_not_coercion(scalar_kernel):
     launch = make_launcher(
         scalar_kernel,
-        extra_annotation={
-            "x": Argument(type=(tl.int8, tl.int64, tl.float64), specialize=NEVER)
+        annotations={
+            "x": Arg(
+                type=(tl.int8, tl.int64, tl.float64), spec={ONE: NEVER, DIV16: NEVER}
+            )
         },
         verify_annotation=True,
         no_gpu=True,
@@ -969,7 +1022,7 @@ def test_checked_ordinary_allowlist_is_not_coercion(scalar_kernel):
 def test_unchecked_ordinary_keeps_only_structural_checks(scalar_kernel):
     launch = make_launcher(
         scalar_kernel,
-        extra_annotation={"x": Argument(type=tl.int8, specialize=Assume(Aligned(16)))},
+        annotations={"x": Arg(type=tl.int8, spec={DIV16: ASSUME})},
         no_gpu=True,
     )
     for value in (129, 17, None, True):
@@ -982,8 +1035,10 @@ def test_unchecked_ordinary_keeps_only_structural_checks(scalar_kernel):
 def test_checked_ordinary_pointer_null_and_dtype(pointer_kernel):
     launch = make_launcher(
         pointer_kernel,
-        extra_annotation={
-            "x": Argument(type=tl.pointer_type(tl.float32), specialize=NEVER)
+        annotations={
+            "x": Arg(
+                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+            )
         },
         verify_annotation=True,
         no_gpu=True,
@@ -1002,9 +1057,10 @@ def test_checked_ordinary_pointer_allowlist_rejects_missing_torch_dtype(pointer_
     # accidentally match the first compact dtype index (uint8).
     launch = make_launcher(
         pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=(tl.pointer_type(tl.float8e4b15), tl.int32), specialize=NEVER
+        annotations={
+            "x": Arg(
+                type=(tl.pointer_type(tl.float8e4b15), tl.int32),
+                spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER},
             )
         },
         verify_annotation=True,
@@ -1020,7 +1076,7 @@ def test_ordinary_unannotated_none_and_never(scalar_kernel):
     auto = module_of(launch)
     never_launch = make_launcher(
         scalar_kernel,
-        extra_annotation={"x": Argument(specialize=NEVER)},
+        annotations={"x": Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER})},
         no_gpu=True,
     )
     never = module_of(never_launch)
@@ -1039,10 +1095,10 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
     # touching the bytes or requiring a GPU/backend initialization.
     small = torch.empty(2**31 - 1, dtype=torch.uint8)
     large = torch.empty(2**31, dtype=torch.uint8)
-    for specialization in (AUTO, NEVER):
+    for spec in ({}, {ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}):
         launch = make_launcher(
             pointer_kernel,
-            extra_annotation={"x": Argument(specialize=specialization)},
+            annotations={"x": Arg(spec=spec)},
             no_gpu=True,
         )
         assert launch.__self__.spec_key(0, small) == launch.__self__.spec_key(0, large)
@@ -1050,12 +1106,12 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
             ranged_backend.setattr(backends.HOST, "pointer_range", True)
             ranged_launch = make_launcher(
                 pointer_kernel,
-                extra_annotation={"x": Argument(specialize=specialization)},
+                annotations={"x": Arg(spec=spec)},
                 no_gpu=True,
             )
             small_key = ranged_launch.__self__.spec_key(0, small)
             large_key = ranged_launch.__self__.spec_key(0, large)
-        if specialization is AUTO:
+        if not spec:
             assert small_key != large_key
             assert large_key == launch.__self__.spec_key(0, large)
         else:
@@ -1063,7 +1119,7 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
 
 
 def test_ptr_range_annotation_keys_ptr_range_as_triton(pointer_kernel, monkeypatch):
-    """`Argument(ptr_range=True)`: a tensor's `ptr_range()` decides its range bit."""
+    """`Arg(ptr_range=True)`: a tensor's `ptr_range()` decides its range bit."""
     monkeypatch.setattr(backends.HOST, "pointer_range", True)
     # CPU storage is virtual: neither tensor's bytes are touched
     small = torch.empty(16, dtype=torch.uint8)
@@ -1078,7 +1134,7 @@ def test_ptr_range_annotation_keys_ptr_range_as_triton(pointer_kernel, monkeypat
     plain, ranged = (
         make_launcher(
             pointer_kernel,
-            extra_annotation={"x": Argument(ptr_range=on)},
+            annotations={"x": Arg(ptr_range=on)},
             no_gpu=True,
         )
         for on in (False, True)
@@ -1106,14 +1162,12 @@ def test_checked_ordinary_assumed_facts(scalar_kernel, pointer_kernel):
     with pytest.raises(ValueError, match="impossible"):
         make_launcher(
             scalar_kernel,
-            extra_annotation={
-                "x": Argument(specialize=Assume(EqualTo(1), Aligned(16)))
-            },
+            annotations={"x": Arg(spec={ONE: ASSUME, DIV16: ASSUME})},
             no_gpu=True,
         ).__self__.check()
     equal = make_launcher(
         scalar_kernel,
-        extra_annotation={"x": Argument(type=tl.int32, specialize=Assume(EqualTo(1)))},
+        annotations={"x": Arg(type=tl.int32, spec={ONE: ASSUME})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -1122,10 +1176,9 @@ def test_checked_ordinary_assumed_facts(scalar_kernel, pointer_kernel):
         equal(0, 0, 1, 2)
     pointer = make_launcher(
         pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=Assume(Aligned(16), PointerRange(32)),
+        annotations={
+            "x": Arg(
+                type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME, RANGE32: ASSUME}
             )
         },
         verify_annotation=True,
@@ -1143,7 +1196,13 @@ def test_checked_ordinary_assumed_facts(scalar_kernel, pointer_kernel):
 def test_baked_argument_removes_public_value_and_key(bound_kernel, value, slots):
     launch = make_launcher(
         bound_kernel,
-        extra_annotation={"p": Argument(value=value, specialize=NEVER)},
+        # NEVER for each fact the baked value's type holds: an int's two
+        annotations={
+            "p": Arg(
+                value=value,
+                spec={ONE: NEVER, DIV16: NEVER} if type(value) is int else {},
+            )
+        },
         no_gpu=True,
     )
     assert launch(0, 0, 1, 7, 17) is None
@@ -1161,9 +1220,7 @@ def test_baked_argument_removes_public_value_and_key(bound_kernel, value, slots)
 def test_baked_argument_preserves_float_bits(scalar_kernel, value, bits):
     launch = make_launcher(
         scalar_kernel,
-        extra_annotation={
-            "x": Argument(type=tl.float64, value=value, specialize=NEVER)
-        },
+        annotations={"x": Arg(type=tl.float64, value=value)},
         no_gpu=True,
     )
     assert launch(0, 0, 1) is None
@@ -1174,13 +1231,13 @@ def test_baked_argument_preserves_float_bits(scalar_kernel, value, bits):
 
 def test_annotation_module_identity(scalar_kernel):
     annotations = [
-        Argument(type=(tl.int32, tl.float32), specialize=NEVER),
-        Argument(type=(tl.float32, tl.int32, tl.int32), specialize=NEVER),
-        Argument(type=tl.int32, specialize=NEVER),
+        Arg(type=(tl.int32, tl.float32), spec={ONE: NEVER, DIV16: NEVER}),
+        Arg(type=(tl.float32, tl.int32, tl.int32), spec={ONE: NEVER, DIV16: NEVER}),
+        Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
     ]
     paths = [
         module_of(
-            make_launcher(scalar_kernel, extra_annotation={"x": a}, no_gpu=True)
+            make_launcher(scalar_kernel, annotations={"x": a}, no_gpu=True)
         ).__file__
         for a in annotations
     ]
@@ -1188,7 +1245,7 @@ def test_annotation_module_identity(scalar_kernel):
     assert paths[0] != paths[2]
     checked = make_launcher(
         scalar_kernel,
-        extra_annotation={"x": annotations[0]},
+        annotations={"x": annotations[0]},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -1239,9 +1296,7 @@ def test_checked_source_has_one_predicted_branch_per_argument(scalar_kernel):
     for verify in (True, False):
         launch = make_launcher(
             scalar_kernel,
-            extra_annotation={
-                "x": Argument(type=tl.int32, specialize=Assume(Aligned(16)))
-            },
+            annotations={"x": Arg(type=tl.int32, spec={DIV16: ASSUME})},
             verify_annotation=verify,
             no_gpu=True,
         )
@@ -1391,7 +1446,7 @@ def test_none_kernel_is_rejected_not_a_decorator_factory():
         ({"assume_constant_globals": None}, "assume_constant_globals must be a bool"),
         ({"ndebug": 0}, "ndebug must be a bool"),
         ({"options": [("num_warps", 4)]}, "options must be None or a mapping"),
-        ({"extra_annotation": {0: int}}, "extra_annotation must be None or a mapping"),
+        ({"annotations": {0: int}}, "annotations must be None or a mapping"),
         ({"dynamic_options": ("num_warps", 4)}, "names must be str"),
         ({"dynamic_options": 4}, "dynamic_options must be a sequence"),
     ],
@@ -1806,12 +1861,8 @@ def test_one_module_per_key():
 
 
 def test_compile_override_is_private_and_restores_built_launcher(power_kernel):
-    first = make_launcher(
-        power_kernel, no_gpu=True, extra_annotation={"N": Constexpr()}
-    )
-    second = make_launcher(
-        power_kernel, no_gpu=True, extra_annotation={"N": Constexpr()}
-    )
+    first = make_launcher(power_kernel, no_gpu=True, annotations={"N": Arg()})
+    second = make_launcher(power_kernel, no_gpu=True, annotations={"N": Arg()})
     module = module_of(first)
     assert module_of(second) is module
     calls = []
@@ -1962,19 +2013,20 @@ def test_int_boundaries_match_triton(axpy_launcher):
     "kernel",
     [
         "plain",
+        "plain_generic",
         "tensor_annotated",
         "tensor_generic",
         "optional_annotated",
         "optional_generic",
     ],
 )
-def test_spec_key_is_never_coarser_than_triton(axpy_launcher, kernel):
+def test_spec_key_is_never_coarser_than_triton(kernel):
     """The load-bearing invariant: same intj key => same triton specialization.
 
     A coarser key is the failure mode that does not crash -- it launches, say, a
     tt.divisibility=16 binary on an unaligned pointer. `tensor_annotated` is
-    `axpy` with `torch.Tensor` / `tl.tensor` pointers (tensor-only decode, auto
-    path); `tensor_generic` adds an explicit `n` type to force the generic path.
+    `axpy` with `torch.Tensor` / `tl.tensor` pointers (hints Triton and intj
+    ignore); `*_generic` adds an explicit `n` type to force the generic path.
     `optional_*` annotate `y` and `o` `... | None` and also pass None there.
     All must compile exactly what the unannotated `axpy` does, as in Triton.
     """
@@ -1982,23 +2034,20 @@ def test_spec_key_is_never_coarser_than_triton(axpy_launcher, kernel):
         kernel.split("_")[0]
     ]
     extra = (
-        {"n": Argument(type=(tl.int32, tl.int64, tl.uint64))}
+        {"n": Arg(type=(tl.int32, tl.int64, tl.uint64))}
         if kernel.endswith("_generic")
         else None
     )
-    launch = (
-        axpy_launcher
-        if kernel == "plain"
-        else make_launcher(jit, extra_annotation=extra)
-    )
+    # its own launcher, plain too: a hinted case renders as its plain twin
+    launch = make_launcher(jit, annotations=extra)
     module = module_of(launch)
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.specialization import call_layout, compiler_input
     from triton.compiler import make_backend
 
-    params = call_layout(_merge_annotations(jit, extra))
-    plain_params = call_layout(_merge_annotations(axpy, extra))
+    params = call_layout(resolve_annotations(jit, extra))
+    plain_params = call_layout(resolve_annotations(axpy, extra))
     backend = make_backend(current_target())
     base = torch.randn(4096, device="cuda")
     tensors = [
@@ -2061,14 +2110,14 @@ def test_python_annotated_params_compile_like_triton():
     divisibility survives), `float`/`bool` are never specialized, and the
     unannotated `m` still folds 1 -- intj must hand the compiler exactly that.
     """
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.specialization import call_layout, compiler_input
     from triton.compiler import make_backend
 
     launch = make_launcher(python_annotated)
     module = module_of(launch)
-    params = call_layout(_merge_annotations(python_annotated, None))
+    params = call_layout(resolve_annotations(python_annotated, None))
     backend = make_backend(current_target())
     o = torch.zeros(1, device="cuda")
     seen = {}
@@ -2152,29 +2201,42 @@ def _triton_facts(jit_func, args):
     for name in ("x", "s"):
         ty, desc = spec[jit_func.arg_names.index(name)]
         if ty == "constexpr":
-            facts[name] = (EqualTo(1),)  # an integer 1, folded
+            facts[name] = (ONE,)  # an integer 1, folded
         elif isinstance(desc, str):
-            by_char = {"D": Aligned(16), "S": PointerRange(32)}
-            facts[name] = tuple(by_char[char] for char in desc)
+            facts[name] = tuple({"D": DIV16, "S": RANGE32}[char] for char in desc)
         else:
             facts[name] = ()
     return facts
 
 
-def _parity_annotations(facts):
-    # AUTO, then the facts Triton gives x and s: assumed, exactly, or NEVER
-    # where it gives none
+def _exactly(jit_func, name, held, **fields):
+    """`Arg` assuming `held` and NEVER for every other fact the parameter's type holds."""
+    from intj.scalar_types import fact_applies, inferred_type
+
+    param = jit_func.params[jit_func.arg_names.index(name)]
+    ty = param.annotation_type or (
+        inferred_type(fields["value"]) if "value" in fields else None
+    )
+    holds = [
+        f for f in (ONE, DIV16, RANGE32) if ty is None or fact_applies(ty, f.value)
+    ]
+    return Arg(spec={f: ASSUME if f in held else NEVER for f in holds}, **fields)
+
+
+def _parity_annotations(jit_func, facts):
+    # RUNTIME, then the facts Triton gives x and s: assumed, assumed with every
+    # other fact NEVER, or NEVER where it gives none
     yield None
-    yield {name: Argument(specialize=Assume(*held)) for name, held in facts.items()}
+    yield {name: Arg(spec=dict.fromkeys(held, ASSUME)) for name, held in facts.items()}
     yield {
-        "f": Argument(specialize=Exactly()),
-        **{name: Argument(specialize=Exactly(*held)) for name, held in facts.items()},
+        "f": _exactly(jit_func, "f", ()),
+        **{name: _exactly(jit_func, name, held) for name, held in facts.items()},
     }
     unspecialized = [name for name, held in facts.items() if not held]
     if unspecialized:
         yield {
-            "f": Argument(specialize=NEVER),
-            **{name: Argument(specialize=NEVER) for name in unspecialized},
+            "f": _exactly(jit_func, "f", ()),
+            **{name: _exactly(jit_func, name, ()) for name in unspecialized},
         }
 
 
@@ -2188,15 +2250,15 @@ def test_ast_source_hashes_as_triton_launch(kernel):
     """
     from triton.compiler import make_backend
 
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.specialization import call_layout, compiler_input
 
     jit = PARITY_KERNELS[kernel]
     backend = make_backend(current_target())
     for args in _parity_calls():
-        for extra in _parity_annotations(_triton_facts(jit, args)):
-            params = call_layout(_merge_annotations(jit, extra))
+        for extra in _parity_annotations(jit, _triton_facts(jit, args)):
+            params = call_layout(resolve_annotations(jit, extra))
             source = compiler_input(jit, params, args, backend)
             check_same_ast_source(jit, source, args)
 
@@ -2221,12 +2283,12 @@ def test_compiled_kernel_hash_matches_triton_launch(kernel):
         else:
             first[key] = compiled
             assert compiled.hash == expected.hash, args[2:]
-    # one annotated launcher per kernel: the Assume of an aligned x and s = 16
+    # one annotated launcher per kernel: an aligned x and s = 16, assumed
     args = next(a for a in _parity_calls() if a[2] == 16)
     facts = _triton_facts(jit, args)
     annotated = make_launcher(
         jit,
-        extra_annotation={n: Argument(specialize=Assume(*f)) for n, f in facts.items()},
+        annotations={n: Arg(spec=dict.fromkeys(f, ASSUME)) for n, f in facts.items()},
         return_compiled=True,
     )
     assert annotated(*_gpu_controls(), *args).hash == jit[(1,)](*args).hash
@@ -2267,24 +2329,25 @@ BAKED_VALUES = {
 
 
 def _baked_annotations(jit_func, args):
-    # bake s = args[2]: AUTO, then the facts Triton gives it, assumed or exactly
+    # bake s = args[2]: RUNTIME, then the facts Triton gives it, assumed alone
+    # or with every other fact NEVER
     value, facts = args[2], _triton_facts(jit_func, args)["s"]
-    yield Argument(value=value)
-    yield Argument(value=value, specialize=Assume(*facts))
-    yield Argument(value=value, specialize=Exactly(*facts))
+    yield Arg(value=value)
+    yield Arg(value=value, spec=dict.fromkeys(facts, ASSUME))
+    yield _exactly(jit_func, "s", facts, value=value)
 
 
 @pytest.mark.parametrize("kernel", BAKED_VALUES)
 def test_baked_int_specializes_like_triton(kernel):
     """A baked `s` compiles what Triton's launch passing it compiles.
 
-    Its AUTO facts resolve from the value at `check()`: 1 folds into a
+    Its RUNTIME facts resolve from the value at `check()`: 1 folds into a
     constexpr unless typed or `do_not_specialize`, and a multiple of 16 is
     divisible unless `do_not_specialize*` -- the hash matches too.
     """
     from triton.compiler import make_backend
 
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.specialization import call_layout, compiler_input
 
@@ -2294,7 +2357,7 @@ def test_baked_int_specializes_like_triton(kernel):
     for value in BAKED_VALUES[kernel]:
         args = (o, x, value, 1.5, 4)
         for annotation in _baked_annotations(jit, args):
-            params = call_layout(_merge_annotations(jit, {"s": annotation}))
+            params = call_layout(resolve_annotations(jit, {"s": annotation}))
             source = compiler_input(
                 jit, params, (o, x, 1.5, 4), backend, baked_values={2: value}
             )
@@ -2303,7 +2366,7 @@ def test_baked_int_specializes_like_triton(kernel):
 
 @pytest.mark.parametrize("kernel", ["untyped", "typed", "dns", "dnsa"])
 def test_baked_int_launches_like_triton(kernel):
-    """A baked AUTO `s` launches Triton's binary for its value, hash and result."""
+    """A baked RUNTIME `s` launches Triton's binary for its value, hash and result."""
     jit = PARITY_KERNELS[kernel]
     x = torch.ones(64, device="cuda")
     for value in (0, 1, 3):
@@ -2311,7 +2374,7 @@ def test_baked_int_launches_like_triton(kernel):
         actual = torch.zeros_like(expected)
         reference = jit[(1,)](expected, x, value, 1.5, 4)
         launch = make_launcher(
-            jit, extra_annotation={"s": Argument(value=value)}, return_compiled=True
+            jit, annotations={"s": Arg(value=value)}, return_compiled=True
         )
         compiled = launch(*_gpu_controls(), actual, x, 1.5, 4)
         torch.cuda.synchronize()
@@ -2327,37 +2390,35 @@ def store_one(p):
 
 @needs_pointer_range
 def test_exactly_compiles_only_its_facts():
-    """`Exactly` states what a hand-written ASTSource attrs entry does.
+    """Every fact fixed states what a hand-written ASTSource attrs entry does.
 
-    `Assume(PointerRange(32))` still measures divisibility and finds it on an
-    aligned tensor; `Exactly(PointerRange(32))` compiles pointer_range alone,
-    for any tensor, under the hand-written source's hash.
+    `{RANGE32: ASSUME}` alone still measures divisibility and finds it on an
+    aligned tensor; `{DIV16: NEVER, RANGE32: ASSUME}` compiles pointer_range
+    alone, for any tensor, under the hand-written source's hash.
     """
     from triton.compiler import ASTSource
 
     x = torch.zeros(4, dtype=torch.int32, device="cuda")
-    extra = {"p": Argument(type=tl.pointer_type(tl.int32))}
+    extra = {"p": Arg(type=tl.pointer_type(tl.int32))}
 
-    def compiled(specialize, tensor):
-        annotation = {"p": dataclasses.replace(extra["p"], specialize=specialize)}
-        launch = make_launcher(
-            store_one, extra_annotation=annotation, return_compiled=True
-        )
+    def compiled(spec, tensor):
+        annotation = {"p": dataclasses.replace(extra["p"], spec=spec)}
+        launch = make_launcher(store_one, annotations=annotation, return_compiled=True)
         return launch(*_gpu_controls(), tensor)
 
     exact = ASTSource(store_one, {"p": "*i32"}, {}, {(0,): [["tt.pointer_range", 32]]})
     for tensor in (x, x[1:]):
-        kernel = compiled(Exactly(PointerRange(32)), tensor)
+        kernel = compiled({DIV16: NEVER, RANGE32: ASSUME}, tensor)
         assert kernel.src.attrs == exact.attrs
         assert kernel.src.hash() == exact.hash()
-    assert compiled(Assume(PointerRange(32)), x).src.attrs == {
+    assert compiled({RANGE32: ASSUME}, x).src.attrs == {
         (0,): [["tt.divisibility", 16], ["tt.pointer_range", 32]]
     }
 
 
 @needs_pointer_range
 def test_ptr_range_annotation_compiles_ptr_range():
-    """`Argument(ptr_range=True)` compiles the range `ptr_range()` reports.
+    """`Arg(ptr_range=True)` compiles the range `ptr_range()` reports.
 
     Off, the storage size decides, ptr_range() or not.
     """
@@ -2372,7 +2433,7 @@ def test_ptr_range_annotation_compiles_ptr_range():
     def ranged(on, tensor):
         launch = make_launcher(
             store_one,
-            extra_annotation={"p": Argument(ptr_range=on)},
+            annotations={"p": Arg(ptr_range=on)},
             return_compiled=True,
         )
         attrs = launch(*_gpu_controls(), tensor).src.attrs
@@ -2403,7 +2464,7 @@ def test_ptr_range_miss_compiles_the_range_its_key_measured():
     x.ptr_range = ptr_range  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as Triton reads it
     launch = make_launcher(
         store_one,
-        extra_annotation={"p": Argument(ptr_range=True)},
+        annotations={"p": Arg(ptr_range=True)},
         return_compiled=True,
     )
     missed = launch(*_gpu_controls(), x)
@@ -2516,14 +2577,14 @@ def test_object_constexpr_key_is_never_coarser_than_triton():
 
     This is the invariant for interned values, whichever object carries them.
     """
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.specialization import call_layout, compiler_input
     from triton.compiler import make_backend
 
     launch = make_launcher(act_store)
     module = module_of(launch)
-    params = call_layout(_merge_annotations(act_store, None))
+    params = call_layout(resolve_annotations(act_store, None))
     backend = make_backend(current_target())
     o = torch.zeros(1, device="cuda")
     values = [
@@ -2847,26 +2908,24 @@ def annotated_null(o, x):
 
 
 @triton.jit
-def annotated_baked(x, BLOCK, o, bias):
+def annotated_baked(x, BLOCK: tl.constexpr, o, bias):
     tl.store(o, x + BLOCK + bias)
 
 
 def test_annotated_cuda_compile_only():
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.specialization import call_layout, compiler_input
     from triton.backends.compiler import GPUTarget
     from triton.compiler import compile as triton_compile, make_backend
 
     target = GPUTarget("cuda", 80, 32)
-    resolved = _merge_annotations(
+    resolved = resolve_annotations(
         annotated_baked,
         {
-            "x": Argument(type=tl.float64, value=2.5, specialize=NEVER),
-            "BLOCK": Constexpr(type=tl.int16, value=128),
-            "o": Argument(
-                type=tl.pointer_type(tl.float64), specialize=Assume(Aligned(16))
-            ),
-            "bias": Argument(type=tl.int32, specialize=NEVER),
+            "x": Arg(type=tl.float64, value=2.5),
+            "BLOCK": Arg(type=tl.int16, value=128),
+            "o": Arg(type=tl.pointer_type(tl.float64), spec={DIV16: ASSUME}),
+            "bias": Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
         },
     )
     params = call_layout(resolved)
@@ -2884,50 +2943,78 @@ def test_annotated_cuda_compile_only():
 @pytest.mark.parametrize(
     "annotation,values,signature,output_dtype",
     [
-        (Argument(type=tl.int32, specialize=NEVER), (1, 17, -31), "i32", torch.int64),
-        (Argument(type=tl.float64), (1.0 + 2**-40, -0.5), "fp64", torch.float64),
-        (Argument(specialize=NEVER), (1, 17), "i32", torch.int64),
-        (Argument(), (1,), "constexpr", torch.int64),
         (
-            Argument(type=tl.int32, specialize=Assume(EqualTo(1))),
+            Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            (1, 17, -31),
+            "i32",
+            torch.int64,
+        ),
+        (Arg(type=tl.float64), (1.0 + 2**-40, -0.5), "fp64", torch.float64),
+        (
+            Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            (1, 17),
+            "i32",
+            torch.int64,
+        ),
+        (Arg(), (1,), "constexpr", torch.int64),
+        (
+            Arg(type=tl.int32, spec={ONE: ASSUME}),
             (1,),
             "constexpr",
             torch.int64,
         ),
         (
-            Argument(type=tl.int32, specialize=Assume(Aligned(16))),
+            Arg(type=tl.int32, spec={DIV16: ASSUME}),
             (16, 32),
             "i32",
             torch.int64,
         ),
-        (Constexpr(type=tl.int8), (-128, 127), "constexpr", torch.int64),
-        (Constexpr(type=tl.uint16), (0, 2**16 - 1), "constexpr", torch.int64),
-        (Constexpr(type=tl.int32), (-(2**31), 2**31 - 1), "constexpr", torch.int64),
-        (Constexpr(type=tl.int64), (-(2**63), 2**63 - 1), "constexpr", torch.int64),
-        (Constexpr(type=tl.float64), (1.0 + 2**-40, -1.5), "constexpr", torch.float64),
+        (_OnConstexpr(Arg(type=tl.int8)), (-128, 127), "constexpr", torch.int64),
+        (_OnConstexpr(Arg(type=tl.uint16)), (0, 2**16 - 1), "constexpr", torch.int64),
         (
-            Constexpr(type=tl.int64, power_of_two_or_zero=True),
+            _OnConstexpr(Arg(type=tl.int32)),
+            (-(2**31), 2**31 - 1),
+            "constexpr",
+            torch.int64,
+        ),
+        (
+            _OnConstexpr(Arg(type=tl.int64)),
+            (-(2**63), 2**63 - 1),
+            "constexpr",
+            torch.int64,
+        ),
+        (
+            _OnConstexpr(Arg(type=tl.float64)),
+            (1.0 + 2**-40, -1.5),
+            "constexpr",
+            torch.float64,
+        ),
+        (
+            _OnConstexpr(Arg(type=tl.int64, power_of_two_or_zero=True)),
             (0, 1, -1, 2**32, -(2**32), -(2**63)),
             "constexpr",
             torch.int64,
         ),
     ],
 )
-def test_annotated_scalar_matches_triton(annotation, values, signature, output_dtype):
+def test_annotated_scalar_matches_triton(
+    tmp_path, annotation, values, signature, output_dtype
+):
     from triton.compiler import ASTSource, compile as triton_compile
 
+    kernel, annotation = _unwrap(annotated_store, annotation, tmp_path)
     reference = torch.empty(1, device="cuda", dtype=output_dtype)
     actual = torch.empty_like(reference)
     pointer = "*fp64" if output_dtype == torch.float64 else "*i64"
     launcher = make_launcher(
-        annotated_store,
-        extra_annotation={"x": annotation},
+        kernel,
+        annotations={"x": annotation},
         verify_annotation=True,
     )
     for value in values:
         expected = triton_compile(
             ASTSource(
-                annotated_store,
+                kernel,
                 {"o": pointer, "x": signature},
                 {(1,): value} if signature == "constexpr" else {},
             )
@@ -2947,8 +3034,10 @@ def test_annotated_null_pointer_matches_triton(null):
     expected[(1, 1, 1)](reference, None)
     launcher = make_launcher(
         annotated_null,
-        extra_annotation={
-            "x": Argument(type=tl.pointer_type(tl.float32), specialize=NEVER),
+        annotations={
+            "x": Arg(
+                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+            ),
         },
         verify_annotation=True,
     )
@@ -2958,17 +3047,18 @@ def test_annotated_null_pointer_matches_triton(null):
 
 
 @pytest.mark.parametrize(
-    "specialize", [AUTO, NEVER, Assume(Aligned(16), PointerRange(32))]
+    "specialize",
+    [{}, {DIV16: NEVER, RANGE32: NEVER}, {DIV16: ASSUME, RANGE32: ASSUME}],
 )
 def test_annotated_tensor_matches_triton(specialize):
     x = torch.randn(128, device="cuda", dtype=torch.float64)
     out = torch.empty_like(x)
     launcher = make_launcher(
         scale,
-        extra_annotation={
-            "x": Argument(type=tl.pointer_type(tl.float64), specialize=specialize),
-            "o": Argument(type=tl.pointer_type(tl.float64), specialize=specialize),
-            "s": Argument(type=tl.float64),
+        annotations={
+            "x": Arg(type=tl.pointer_type(tl.float64), spec=specialize),
+            "o": Arg(type=tl.pointer_type(tl.float64), spec=specialize),
+            "s": Arg(type=tl.float64),
         },
         verify_annotation=True,
     )
@@ -2997,10 +3087,10 @@ def test_annotated_baked_arguments_compile_without_jit_state(monkeypatch):
     caches = dict(annotated_baked.device_caches)
     launcher = make_launcher(
         annotated_baked,
-        extra_annotation={
-            "x": Argument(type=tl.float64, value=2.5, specialize=NEVER),
-            "BLOCK": Constexpr(type=tl.int16, value=128),
-            "bias": Argument(type=tl.int32, specialize=NEVER),
+        annotations={
+            "x": Arg(type=tl.float64, value=2.5),
+            "BLOCK": Arg(type=tl.int16, value=128),
+            "bias": Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
         },
         verify_annotation=True,
     )
@@ -3012,45 +3102,49 @@ def test_annotated_baked_arguments_compile_without_jit_state(monkeypatch):
 @pytest.mark.parametrize(
     "annotation,values",
     [
-        (Argument(), (None, False, True, 0, 1, 16, 17, 2**31, 2**63, 1.0)),
+        (Arg(), (None, False, True, 0, 1, 16, 17, 2**31, 2**63, 1.0)),
         (
-            Argument(type=(tl.int32, tl.int64, tl.uint64), specialize=NEVER),
+            Arg(type=(tl.int32, tl.int64, tl.uint64), spec={ONE: NEVER, DIV16: NEVER}),
             (1, 2**31, 2**63),
         ),
-        (Argument(type=tl.int32), (1, 16, 17)),
-        (Argument(type=tl.int32, specialize=NEVER), (1, 16, 17)),
-        (Argument(type=tl.int32, specialize=Assume(Aligned(16))), (16, 32)),
-        (Argument(type=tl.int32, specialize=Assume(EqualTo(1))), (1,)),
-        (Argument(type=tl.int32, specialize=Exactly(Aligned(16))), (16, 32)),
-        (Argument(specialize=Exactly(EqualTo(1))), (1, 1.0, None)),
-        (Argument(specialize=Exactly()), (None, False, True, 0, 1, 16, 17, 2**63)),
-        (Constexpr(), (None, False, True, 0, 1, 0.0, -0.0, 1.0, 2**31, 2**63)),
-        (Constexpr(type=(tl.int8, tl.int64)), (-128, 127, 128, 2**32)),
-        (Constexpr(type=(tl.int8, tl.uint8)), (-128, 0, 127, 128, 255)),
+        (Arg(type=tl.int32), (1, 16, 17)),
+        (Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), (1, 16, 17)),
+        (Arg(type=tl.int32, spec={DIV16: ASSUME}), (16, 32)),
+        (Arg(type=tl.int32, spec={ONE: ASSUME}), (1,)),
+        (Arg(type=tl.int32, spec={ONE: NEVER, DIV16: ASSUME}), (16, 32)),
+        (Arg(spec={ONE: ASSUME, DIV16: NEVER, RANGE32: NEVER}), (1, 1.0, None)),
         (
-            Constexpr(type=(tl.int1, tl.int32, tl.float64)),
+            Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            (None, False, True, 0, 1, 16, 17, 2**63),
+        ),
+        (_OnConstexpr(Arg()), (None, False, True, 0, 1, 0.0, -0.0, 1.0, 2**31, 2**63)),
+        (_OnConstexpr(Arg(type=(tl.int8, tl.int64))), (-128, 127, 128, 2**32)),
+        (_OnConstexpr(Arg(type=(tl.int8, tl.uint8))), (-128, 0, 127, 128, 255)),
+        (
+            _OnConstexpr(Arg(type=(tl.int1, tl.int32, tl.float64))),
             (False, 0, 0.0, True, 1, 1.0),
         ),
         (
-            Constexpr(type=tl.int64, power_of_two_or_zero=True),
+            _OnConstexpr(Arg(type=tl.int64, power_of_two_or_zero=True)),
             (0, 1, -1, 2, -2, 2**32, -(2**32)),
         ),
     ],
 )
 def test_annotated_spec_key_is_never_coarser_than_triton(
-    scalar_kernel, annotation, values
+    tmp_path, scalar_kernel, annotation, values
 ):
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.specialization import call_layout, compiler_input
     from triton.compiler import make_backend
 
+    scalar_kernel, annotation = _unwrap(scalar_kernel, annotation, tmp_path)
     extra = {"x": annotation}
-    params = call_layout(_merge_annotations(scalar_kernel, extra))
+    params = call_layout(resolve_annotations(scalar_kernel, extra))
     backend = make_backend(current_target())
     launch = make_launcher(
         scalar_kernel,
-        extra_annotation=extra,
+        annotations=extra,
         verify_annotation=True,
     )
     module = module_of(launch)
@@ -3067,30 +3161,30 @@ def test_annotated_spec_key_is_never_coarser_than_triton(
 @pytest.mark.parametrize(
     "specialize",
     [
-        AUTO,
-        NEVER,
-        Assume(Aligned(16), PointerRange(32)),
-        Assume(PointerRange(32)),
-        Exactly(PointerRange(32)),
-        Exactly(Aligned(16)),
+        {},
+        {DIV16: NEVER, RANGE32: NEVER},
+        {DIV16: ASSUME, RANGE32: ASSUME},
+        {RANGE32: ASSUME},
+        {DIV16: NEVER, RANGE32: ASSUME},
+        {DIV16: ASSUME, RANGE32: NEVER},
     ],
 )
 def test_annotated_pointer_spec_key_is_never_coarser_than_triton(
     pointer_kernel, specialize
 ):
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.specialization import call_layout, compiler_input
     from triton.compiler import make_backend
 
     base = torch.empty(16, device="cuda")
     large = torch.empty(2**29 + 8, device="cuda")
-    extra = {"x": Argument(type=tl.pointer_type(tl.float32), specialize=specialize)}
-    params = call_layout(_merge_annotations(pointer_kernel, extra))
+    extra = {"x": Arg(type=tl.pointer_type(tl.float32), spec=specialize)}
+    params = call_layout(resolve_annotations(pointer_kernel, extra))
     backend = make_backend(current_target())
     launch = make_launcher(
         pointer_kernel,
-        extra_annotation=extra,
+        annotations=extra,
     )
     module = module_of(launch)
     seen = {}
@@ -3105,7 +3199,7 @@ def test_annotated_pointer_spec_key_is_never_coarser_than_triton(
 
 @pytest.mark.parametrize("key", [b"", b"\x00" * 8])
 def test_annotated_cold_invariant_checks_final_compiler_input(power_kernel, key):
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.compiler import KernelCompiler
     from intj.specialization import call_layout
 
@@ -3122,7 +3216,7 @@ def test_annotated_cold_invariant_checks_final_compiler_input(power_kernel, key)
         src = types.SimpleNamespace(signature=dict(source.signature))
         return types.SimpleNamespace(metadata=md, src=src, function=0)
 
-    params = call_layout(_merge_annotations(power_kernel, {"N": Constexpr()}))
+    params = call_layout(resolve_annotations(power_kernel, {"N": Arg()}))
     state = KernelCompiler(
         power_kernel, {}, compile_options.live_knobs(), params=params, load=fake_load
     )
@@ -3161,7 +3255,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
     monkeypatch.setattr("intj.render.module._LOADED", {})
     native = make_launcher(
         kernel,
-        extra_annotation={"x": annotation},
+        annotations={"x": annotation},
         no_gpu=no_gpu,
         verify_annotation=True,
     )
@@ -3196,35 +3290,33 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
     "annotation,groups,field",
     [
         pytest.param(
-            Argument(specialize=NEVER),
+            Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
             ((2, 3), (2**31, 2**31 + 1), (2**63, 2**63 + 1)),
             "signature",
             id="ordinary-descriptor",
         ),
+        pytest.param(Arg(type=tl.int32), ((1, 1), (2, 3)), "signature", id="equal-one"),
         pytest.param(
-            Argument(type=tl.int32), ((1, 1), (2, 3)), "signature", id="equal-one"
-        ),
-        pytest.param(
-            Argument(type=tl.int32),
+            Arg(type=tl.int32),
             ((16, 32), (17, 33)),
             "attrs",
             id="scalar-alignment",
         ),
         pytest.param(
-            Constexpr(),
+            _OnConstexpr(Arg()),
             ((False, False), (0, 0), (0.0, 0.0)),
             "constants",
             id="constexpr-descriptor",
         ),
         pytest.param(
-            Constexpr(type=tl.float64),
+            _OnConstexpr(Arg(type=tl.float64)),
             ((0.0, 0.0), (-0.0, -0.0)),
             "constants",
             id="float64-sign",
         ),
         *[
             pytest.param(
-                Constexpr(type=getattr(tl, f"int{width}")),
+                _OnConstexpr(Arg(type=getattr(tl, f"int{width}"))),
                 ((1, 1), (2, 2)),
                 "constants",
                 id=f"payload-{width}",
@@ -3232,7 +3324,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
             for width in (8, 16, 32, 64)
         ],
         pytest.param(
-            Constexpr(type=tl.int64, power_of_two_or_zero=True),
+            _OnConstexpr(Arg(type=tl.int64, power_of_two_or_zero=True)),
             ((0, 0), (1, 1), (-1, -1), (2, 2)),
             "constants",
             id="power-payload",
@@ -3240,6 +3332,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
     ],
 )
 def test_runtime_compiler_input_invariant(
+    tmp_path,
     scalar_kernel,
     monkeypatch,
     no_gpu,
@@ -3247,6 +3340,7 @@ def test_runtime_compiler_input_invariant(
     groups,
     field,
 ):
+    scalar_kernel, annotation = _unwrap(scalar_kernel, annotation, tmp_path)
     native, compiler_input, calls = _recording_input_launcher(
         scalar_kernel, annotation, no_gpu=no_gpu, monkeypatch=monkeypatch
     )
@@ -3282,7 +3376,9 @@ def test_runtime_compiler_input_invariant(
         pytest.param("range", marks=needs_pointer_range),
     ],
 )
-def test_runtime_pointer_compiler_input_invariant(pointer_kernel, monkeypatch, fact):
+def test_runtime_pointer_compiler_input_invariant(
+    tmp_path, pointer_kernel, monkeypatch, fact
+):
     from triton import knobs
 
     # Keep the range expectation independent of the caller's environment.
@@ -3299,14 +3395,14 @@ def test_runtime_pointer_compiler_input_invariant(pointer_kernel, monkeypatch, f
         groups = ((base, base[4:]), (large[:4], large[4:8]))
         field = "attrs"
     test_runtime_compiler_input_invariant(
-        pointer_kernel, monkeypatch, False, Argument(), groups, field
+        tmp_path, pointer_kernel, monkeypatch, False, Arg(), groups, field
     )
 
 
 def _attrs_for_backend(attrs, no_gpu):
     """Drops `tt.pointer_range` where the launcher's backend does not specialize on it.
 
-    An `Assume(PointerRange(...))` is parsed by the triton backend itself, and
+    An assumed `RANGE32` is parsed by the triton backend itself, and
     one without `pointer_range` (NVIDIA) does not know the `S` descriptor: the
     annotation is accepted and contributes no attribute. A path left with no
     attributes is omitted, as `compiler_input` omits it.
@@ -3327,27 +3423,41 @@ def _attrs_for_backend(attrs, no_gpu):
 @pytest.mark.parametrize(
     "annotation,values,signature,constants,attrs",
     [
-        (Argument(type=tl.int32, specialize=NEVER), (7, 9), "i32", (), ()),
-        (Argument(type=tl.float64, specialize=NEVER), (1.25, 2.5), "fp64", (), ()),
+        (Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), (7, 9), "i32", (), ()),
+        (Arg(type=tl.float64), (1.25, 2.5), "fp64", (), ()),
         (
-            Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=Assume(Aligned(16), PointerRange(32)),
+            Arg(
+                type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME, RANGE32: ASSUME}
             ),
             (None, 0),
             "*fp32",
             (),
             (((0,), (("tt.divisibility", 16), ("tt.pointer_range", 32))),),
         ),
-        (Constexpr(type=None), (None, None), "constexpr", (((0,), ("none",)),), ()),
+        (
+            _OnConstexpr(Arg(type=None)),
+            (None, None),
+            "constexpr",
+            (((0,), ("none",)),),
+            (),
+        ),
     ],
 )
 def test_device_only_key_compiler_input_invariant(
-    scalar_kernel, monkeypatch, no_gpu, annotation, values, signature, constants, attrs
+    tmp_path,
+    scalar_kernel,
+    monkeypatch,
+    no_gpu,
+    annotation,
+    values,
+    signature,
+    constants,
+    attrs,
 ):
     """A key holding only the device byte compiles once, with the declared input."""
     from intj.specialization import CompilerInput
 
+    scalar_kernel, annotation = _unwrap(scalar_kernel, annotation, tmp_path)
     native, compiler_input, calls = _recording_input_launcher(
         scalar_kernel, annotation, no_gpu=no_gpu, monkeypatch=monkeypatch
     )
@@ -3378,7 +3488,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     """The 7/8 parameter cases straddle the device byte's word boundary."""
     import importlib.util
 
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.specialization import call_layout, key_layout
 
     names = [f"p{i}" for i in range(nparams)]
@@ -3394,7 +3504,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    layout = key_layout(call_layout(_merge_annotations(module.k, None)))
+    layout = key_layout(call_layout(resolve_annotations(module.k, None)))
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
 
     assert [p.name for p in params] == names + cxnames
@@ -3416,10 +3526,22 @@ def _make_render_key(**overrides):
     from intj.specialization import call_layout, key_layout
 
     ordinary = CanonicalAnnotation(
-        "argument", None, "auto", "auto", "auto", (), False, ()
+        kind="argument",
+        types=None,
+        equal_to_one=RUNTIME,
+        aligned_16=RUNTIME,
+        pointer_range_32=RUNTIME,
+        facts=(),
+        power_of_two_or_zero=False,
+        baked_value=(),
     )
-    constexpr = CanonicalAnnotation(
-        "constexpr", None, "auto", "auto", "auto", (), False, ()
+    # what resolve_annotations gives a constexpr: no fact applies
+    constexpr = dataclasses.replace(
+        ordinary,
+        kind="constexpr",
+        equal_to_one=NEVER,
+        aligned_16=NEVER,
+        pointer_range_32=NEVER,
     )
     layout = key_layout(
         call_layout(
@@ -3616,7 +3738,7 @@ def test_one_word_map_survives_rehash():
     launch = make_launcher(
         keyed_store,
         no_gpu=True,
-        extra_annotation={"K": Constexpr(type=tl.int8)},
+        annotations={"K": Arg(type=tl.int8)},
     )
     so = pathlib.Path(str(module_of(launch).__file__))
     stem = so.name.split(".")[0]
@@ -3687,48 +3809,23 @@ def test_refuses_kernel_reading_globals():
         make_launcher(uses_global).__self__.check()
 
 
-@pytest.mark.parametrize("path", ["auto", "generic"])
-def test_tensor_annotated_param_takes_only_a_tensor(path):
-    """`x: torch.Tensor` / `y: tl.tensor` decode through the tensor-only path.
-
-    A tensor or `nn.Parameter` launches like an unannotated one; anything else,
-    `None` included, is a TypeError (Triton would take `None` as a constexpr).
-    """
-    extra = {"n": Argument(type=tl.int32)} if path == "generic" else None
-    launch = make_launcher(axpy_tensor, extra_annotation=extra)
+@pytest.mark.parametrize("kernel", [axpy_tensor, axpy_optional])
+def test_tensor_hints_are_ignored_at_launch(kernel):
+    """A tensor-hinted parameter keys and launches as an unhinted one, ints too."""
+    hinted, plain = make_launcher(kernel), make_launcher(axpy)
     x = torch.randn(64, device="cuda")
     y = torch.nn.Parameter(torch.randn(64, device="cuda"))
     o = torch.empty(64, device="cuda")
-    launch(0, 0, 1, x, y, o, 64, 2.0, True, None, 64)
+    hinted(0, 0, 1, x, y, o, 64, 2.0, True, None, 64)
     torch.testing.assert_close(o, 2.0 * x + y.detach())
-    for bad in (None, 0, 1, 16, 2.5, True, x.cpu().numpy()):
-        with pytest.raises(TypeError, match="'y' is annotated as a tensor"):
-            launch(0, 0, 1, x, bad, o, 64, 2.0, True, None, 64)
-
-
-@pytest.mark.parametrize("path", ["auto", "generic"])
-def test_optional_tensor_param_takes_a_tensor_or_none(path):
-    """`y: torch.Tensor | None` / `o: tl.tensor | None` take a tensor or None.
-
-    Each is launched as Triton would; anything else is a TypeError.
-    """
-    extra = {"n": Argument(type=tl.int32)} if path == "generic" else None
-    launch = make_launcher(axpy_optional, extra_annotation=extra)
-    x = torch.randn(64, device="cuda")
-    y = torch.nn.Parameter(torch.randn(64, device="cuda"))
-    o = torch.empty(64, device="cuda")
-    launch(0, 0, 1, x, y, o, 64, 2.0, True, None, 64)
-    torch.testing.assert_close(o, 2.0 * x + y.detach())
-    launch(0, 0, 1, x, None, o, 64, 3.0, True, None, 64)
-    torch.testing.assert_close(o, 3.0 * x)
-    launch(0, 0, 1, x, y, None, 64, 3.0, True, None, 64)
-    for bad in (0, 1, 16, 2.5, True, x.cpu().numpy()):
-        with pytest.raises(TypeError, match="'y' is annotated as a tensor or None"):
-            launch(0, 0, 1, x, bad, o, 64, 2.0, True, None, 64)
-        with pytest.raises(TypeError, match="'o' is annotated as a tensor or None"):
-            launch(0, 0, 1, x, y, bad, 64, 2.0, True, None, 64)
-    with pytest.raises(TypeError, match="'x' is annotated as a tensor; got NoneType"):
-        launch(0, 0, 1, None, y, o, 64, 2.0, True, None, 64)
+    device = torch.cuda.current_device()
+    for args in (
+        (x, y, o, 64, 2.0, True, None, 64),
+        (x, 16, o, 64, 2.0, False, None, 64),
+    ):
+        assert hinted.__self__.spec_key(device, *args) == plain.__self__.spec_key(
+            device, *args
+        )
 
 
 CONSTEXPR_GLOBAL = tl.constexpr(3)
@@ -4178,10 +4275,9 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams):
     spec.loader.exec_module(kernel)
 
     annotation = {
-        f"C{bits}": intj.Constexpr(type=getattr(tl, f"int{bits}"))
-        for bits in (64, 32, 16, 8)
+        f"C{bits}": intj.Arg(type=getattr(tl, f"int{bits}")) for bits in (64, 32, 16, 8)
     }
-    launch = make_launcher(kernel.k, extra_annotation=annotation)
+    launch = make_launcher(kernel.k, annotations=annotation)
     module = module_of(launch)
     key = next(key for key, loaded in render_module._LOADED.items() if loaded is module)
     source = pathlib.Path(str(module.__file__)).with_name("k.cpp").read_text()
@@ -4803,7 +4899,7 @@ def check_dynamic_invariant():
 
     from triton.compiler import make_backend
 
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compile_options import canonical_options, knob_options, live_knobs
     from intj.compiler import _split_dynamic
@@ -4811,7 +4907,7 @@ def check_dynamic_invariant():
 
     launch = make_launcher(dyn_axpy, dynamic_options=_DYNAMIC)
     module, device = module_of(launch), torch.cuda.current_device()
-    params = call_layout(_merge_annotations(dyn_axpy, None))
+    params = call_layout(resolve_annotations(dyn_axpy, None))
     target = current_target()
     backend, knobs_now = make_backend(target), live_knobs()
     x = torch.randn(64, device="cuda")
@@ -4902,7 +4998,7 @@ def test_constexpr_option_parameter_feeds_the_option(declared):
 def test_baked_constexpr_option_parameter_feeds_its_value():
     launch = make_launcher(
         warps_store,
-        extra_annotation={"num_warps": Constexpr(value=8)},
+        annotations={"num_warps": Arg(value=8)},
         return_compiled=True,
     )
     o = torch.zeros(64, device="cuda", dtype=torch.int32)
@@ -4943,21 +5039,21 @@ def test_constexpr_that_is_no_compile_option_is_refused_as_one(given):
         (
             {
                 "options": {"num_warps": 8},
-                "extra_annotation": {"num_warps": Constexpr(value=4)},
+                "annotations": {"num_warps": Arg(value=4)},
             },
-            r"options \['num_warps'\] also named in extra_annotation",
+            r"options \['num_warps'\] also named in annotations",
         ),
         (
             {
                 "dynamic_options": ("num_warps",),
-                "extra_annotation": {"num_warps": Constexpr(value=4)},
+                "annotations": {"num_warps": Arg(value=4)},
             },
             "'num_warps' is also baked",
         ),
         (
             {
                 "dynamic_options": ("num_warps",),
-                "extra_annotation": {"num_warps": Constexpr(type=tl.int32)},
+                "annotations": {"num_warps": Arg(type=tl.int32)},
             },
             "'num_warps' takes no annotation",
         ),
@@ -5016,14 +5112,14 @@ def check_option_parameter_invariant(dynamic=()):
     """
     from triton.compiler import make_backend
 
-    from intj.annotation import _merge_annotations
+    from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compile_options import canonical_options, knob_options, live_knobs
     from intj.specialization import call_layout, compiler_input
 
     launch = make_launcher(option_axpy, dynamic_options=dynamic, return_compiled=True)
     module, device = module_of(launch), torch.cuda.current_device()
-    params = call_layout(_merge_annotations(option_axpy, None))
+    params = call_layout(resolve_annotations(option_axpy, None))
     names = option_axpy.arg_names
     target = current_target()
     backend, knobs_now = make_backend(target), live_knobs()

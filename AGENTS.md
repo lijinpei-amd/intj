@@ -223,7 +223,9 @@ test must be able to fail: mutate the change away and check the test catches it.
 with CPU tensors, so it needs Triton but no GPU: the GPU test's kernels plus
 seeded random annotations, each under the host driver against CUDA's rules and
 under a host driver keying the pointer range against HIP's. Its
-`test_host_invariant_catches_*` tests are the mutation proofs.
+`test_host_invariant_catches_*` tests are the mutation proofs. Its binder cases `untyped_dns` and
+`typed_int_dns` fail if `spec_default` ever outranks `do_not_specialize`.
+To see it, delete the `do_not_specialize` line of `annotation._fixed_facts`.
 
 ## Types
 

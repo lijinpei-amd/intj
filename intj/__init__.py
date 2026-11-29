@@ -4,8 +4,9 @@ Exports:
     make_launcher: builds a launcher for a kernel.
     MakeLauncherOption: every make_launcher keyword, as one value.
     ClassGlobalWarning: the warning for class-valued globals.
-    Annotation, Argument, Constexpr, SpecializationPolicy, AUTO, NEVER, Assume,
-        Exactly, Fact, EqualTo, Aligned, PointerRange: per-argument annotations.
+    Arg: a per-parameter annotation, given in `make_launcher(annotations=)`.
+    RUNTIME, ASSUME, NEVER: how a fact specializes (`intj.annotation.Spec`).
+    ONE, DIV16, RANGE32: the facts (`intj.annotation.Fact`).
     INT_TYPES, FLOAT_TYPES: scalar type names, loaded lazily from `annotation`.
     __version__: the package version.
 """
@@ -15,20 +16,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ._version import __version__
-from .annotation import (
-    AUTO,
-    NEVER,
-    Aligned,
-    Annotation,
-    Argument,
-    Assume,
-    Constexpr,
-    EqualTo,
-    Exactly,
-    Fact,
-    PointerRange,
-    SpecializationPolicy,
-)
+from .annotation import ASSUME, DIV16, NEVER, ONE, RANGE32, RUNTIME, Arg
 from .launcher import make_launcher
 from .plan import ClassGlobalWarning
 from .options import MakeLauncherOption
@@ -54,18 +42,13 @@ __all__ = [
     "make_launcher",
     "MakeLauncherOption",
     "ClassGlobalWarning",
-    "Annotation",
-    "Argument",
-    "Constexpr",
-    "SpecializationPolicy",
-    "AUTO",
+    "Arg",
+    "RUNTIME",
+    "ASSUME",
     "NEVER",
-    "Assume",
-    "Exactly",
-    "Fact",
-    "EqualTo",
-    "Aligned",
-    "PointerRange",
+    "ONE",
+    "DIV16",
+    "RANGE32",
     "INT_TYPES",
     "FLOAT_TYPES",
     "__version__",

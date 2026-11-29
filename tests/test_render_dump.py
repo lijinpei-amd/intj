@@ -324,6 +324,14 @@ def expected_added(name):
         ({"also.c": None}, {"keep.c": ["a", "B"]}, {}, 1, "missing-old also.c"),
         # OLD holds a file the parent inventory does not
         ({}, {"keep.c": ["a", "B"]}, {"stray": "stray.c"}, 1, "extra-old stray.c"),
+        # a removed file's name taken by a shifted successor of another file
+        (
+            {"next.c": ["a", "b"]},
+            {"keep.c": ["a", "B"], "gone.c": ["a", "B"]},
+            {"renames": {"next.c": "gone.c"}},
+            0,
+            "as-expected=2",
+        ),
     ],
     ids=[
         "planned",
@@ -338,6 +346,7 @@ def expected_added(name):
         "wrong-addition",
         "paired-omission",
         "extra-old",
+        "reused-removed-name",
     ],
 )
 def test_expect_checks_each_file_and_the_inventory(
@@ -362,6 +371,29 @@ def test_expect_checks_each_file_and_the_inventory(
     got_code, out = _compare(old, new, "--expect", path, "--inventory", inventory)
     assert got_code == code, out
     assert any(report in line for line in out), out
+
+
+@pytest.mark.parametrize("hinted,code", [("b", 0), ("c", 1)])
+def test_expect_may_read_either_dump_through_bind(tmp_path, hinted, code):
+    """`bind(old, new)` lets an expectation require a render to equal a twin."""
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write(old, "hinted.c", "x")
+    _write(old, "twin.c", "a")
+    _write(new, "hinted.c", hinted)
+    _write(new, "twin.c", "b")
+    inventory = tmp_path / "old.inventory"
+    inventory.write_text("hinted.c\ntwin.c\n")
+    path = tmp_path / "expect.py"
+    path.write_text(
+        "ONLY_OLD = ()\nREMOVED = ()\nDIRS = {}\n\n"
+        "def bind(old, new):\n    DIRS.update(old=old, new=new)\n\n"
+        "def expected(name, old):\n"
+        "    if name == 'hinted.c':\n"
+        "        return (DIRS['new'] / 'twin.c').read_text().split()\n"
+        "    return ['b']\n"
+    )
+    got, out = _compare(old, new, "--expect", path, "--inventory", inventory)
+    assert got == code, out
 
 
 def test_expect_requires_the_parent_inventory(tmp_path):

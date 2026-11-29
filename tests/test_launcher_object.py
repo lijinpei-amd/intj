@@ -16,7 +16,7 @@ import triton
 import triton.language as tl
 
 from intj import MakeLauncherOption, compiler, make_launcher
-from intj.annotation import Constexpr
+from intj import Arg
 from intj.launcher import Launcher, UnsupportedKernel
 from intj.options import OPTION_FIELDS, MakeLauncherKwargs
 
@@ -207,16 +207,16 @@ def test_kwargs_typeddict_matches_the_dataclass():
 
 
 def test_decoration_snapshots_mutable_arguments():
-    annotations: dict[str, object] = {}
+    annotations: dict[str, Arg] = {}
     dynamic = []
     launch = make_launcher(
-        store, extra_annotation=annotations, dynamic_options=dynamic, **_HOST
+        store, annotations=annotations, dynamic_options=dynamic, **_HOST
     )
-    annotations["n"] = Constexpr(value=5)  # would conflict: n is not a constexpr
+    annotations["n"] = Arg(value=5)  # would bake n, dropping it from the call
     dynamic.append("num_warps")  # would be refused: no_gpu compiles nothing
     assert launch(0, 0, 1, 0, 4) is None
     option = _option(launch)
-    assert option.extra_annotation == {} and option.dynamic_options == ()
+    assert option.annotations == {} and option.dynamic_options == ()
 
 
 def test_concurrent_first_decorations_share_one_stub(kern_dir):

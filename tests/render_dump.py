@@ -28,12 +28,15 @@ must hold, verified apart from the comparison (two capture runs agree); OLD
 must hold exactly those and NEW exactly their planned successors. FILE may
 define `expected_added(name) -> new_lines` to check a planned addition's
 content too. FILE defines `expected(name, old_lines) -> new_lines` (raising
-`ValueError` where a planned hunk does not apply as planned), `REMOVED`, the
+`ValueError` where a planned hunk does not apply as planned) and, to read
+another file of either dump (a twin a render must equal), `bind(old, new)`,
+called with both directories once the names check out; `REMOVED`, the
 exact names of the files deleted tests leave behind (established by a capture
 run of only those tests, not read from OLD), and `ONLY_OLD`, regexes every
 `REMOVED` name must match; it may define `ADDED`, the exact names of planned
 new-only files, and `rename(name) -> name`. Every `REMOVED` file must be in OLD
-and gone from NEW; every other OLD file must reach its own NEW file with
+and gone from NEW, unless its name is another file's rename target (a test's
+renders shift when one it made goes); every other OLD file must reach its own NEW file with
 exactly the expected lines; every `ADDED` file must be new; nothing else may
 appear, and neither dump may be empty. It exits 1 otherwise.
 """
@@ -403,12 +406,14 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
         errors.append(f"empty-inventory {inventory_path}")
     errors += [f"missing-old {name}" for name in sorted(inventory - old_names)]
     errors += [f"extra-old {name}" for name in sorted(old_names - inventory)]
+    # a removed file's name may come back only as another file's successor
+    targets = {rename(name) for name in inventory - removed}
     for name in sorted(removed):
         if not any(p.search(name) for p in only_old):
             errors.append(f"ineligible-removal {name}")
         if name not in inventory or name not in old_names:
             errors.append(f"missing-removed {name}")  # a deleted test's file is absent
-        elif name in new_names:
+        elif name in new_names and name not in targets:
             errors.append(f"unexpected-present {name}")
     sources: dict[str, str] = {}
     for name in sorted(inventory - removed):
@@ -431,6 +436,9 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
         return 1
 
     # contents
+    bind = getattr(expect, "bind", None)
+    if bind is not None:
+        bind(old, new)
     for name in sorted(removed):
         print("removed", name)
     counts["removed"] = len(removed)

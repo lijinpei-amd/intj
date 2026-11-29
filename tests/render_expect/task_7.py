@@ -1,0 +1,339 @@
+# pyright: standard
+"""Task 7 (`Arg`/`Spec`): the parent's renders with Step 24's changes, predicted per file.
+
+A fact the parameter's type cannot hold now reaches the C as `NEVER` instead of
+`"auto"`, so its dead code drops out. For every decoded parameter `i` the type
+set is read off the parent render itself (`intj_infer_type` is untyped and
+holds every fact; a fixed `INTJ_B_*`, a baked value's kind or the `type_i =`
+choice list names the types), and exactly these hunks are applied:
+
+- `ONE` not held: the `if (intj_integer_type(type_i)...) { code_i = INTJ_B_ONE; } else`
+  arm goes.
+- `DIV16` not held: the `if ((decoded_i.bits & 15u) == 0...) {...}` block goes.
+- `RANGE32` not held: the storage-size block `if (type_i < INTJ_B_I32 &&
+  decoded_i.kind == INTJ_VALUE_TENSOR && ...) code_i |= 1u;` goes, and an
+  `intj_decode_argument` call for `decoded_i` passes `want_size` 0 instead of 1.
+
+Nothing else may change. On top of that, by name:
+
+- Tensor-hinted kernels (Step 12) render their unhinted twin's C, which the
+  same test renders in the new dump (`plain` / `plain_generic`), with only the
+  kernel's name (module name and qualified name) differing.
+- `tests/test_grid.py`'s two baked-`X` tests use `write_programs_baked`
+  (`X: tl.constexpr`): the parent's render with that kernel name.
+- `test_random_annotations_key_as_triton_compiles[*]`: the seeded draw changed
+  with `_SPECS` (Step 4); these renders are listed and taken as drawn.
+
+`task_7.removed` is a capture run, on the parent tree (c479d88), of only the
+test ids Task 7 deletes or renames; `ADDED` lists the new ids' files.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+_L = "tests_test_launcher.py_test_"
+_H = "tests_test_invariant_host.py_test_"
+_BENCH = f"{_L}benchmark_matrix_runs_without_gpu_False___noop__sub0_"
+
+#: `bench_launch.py --no-gpu` no longer times the two tensor-hinted rows
+#: (Step 20): the 2nd and 4th launcher it built. The rows after them shift down.
+_IN_TEST_REMOVED = (f"{_BENCH}1.c", f"{_BENCH}3.c")
+
+REMOVED = (
+    *Path(__file__).with_suffix(".removed").read_text().split(),
+    *_IN_TEST_REMOVED,
+)
+
+ONLY_OLD = (
+    r"^tests_test_launcher\.py_test_(tensor_annotated_param_takes_only_a_tensor"
+    r"|optional_tensor_param_takes_a_tensor_or_none)_(auto|generic)___",
+    r"^tests_test_launcher\.py_test_benchmark_matrix_runs_without_gpu_False___noop__sub0_[13]\.c$",
+)
+
+_RENAMES: tuple[tuple[str, str], ...] = (
+    # Step 19: X is a tl.constexpr of its own kernel now
+    (
+        r"^(tests_test_grid\.py_test_grid_(?:cpp_reuses_baked_value_and_prepends_extra|py_receives_baked_values))__write_programs__0\.c$",
+        r"\1__write_programs_baked__0.c",
+    ),
+    # Step 19: the signature column
+    (
+        r"^(tests_test_launcher\.py_test_checked_failures_precede_cold_and_hot_lookup_)(annotation[0-3]-)",
+        r"\1x-\2",
+    ),
+    (
+        r"^(tests_test_launcher\.py_test_checked_failures_precede_cold_and_hot_lookup_)(annotation4-)",
+        r"\1x_triton.language.constexpr-\2",
+    ),
+    # Step 19 rewrite 4: `[None, Arg()]` for `[tl.constexpr, Constexpr()]`
+    (
+        r"^(tests_test_launcher\.py_test_bare_constexpr_preserves_descriptor_and_binary64_)constexpr___",
+        r"\1None___",
+    ),
+    # the shifted benchmark rows
+    *(
+        (rf"^{re.escape(_BENCH)}{a}\.c$", f"{_BENCH}{b}.c")
+        for a, b in ((2, 1), (4, 2), (5, 3), (6, 4), (7, 5))
+    ),
+)
+
+#: new ids (Steps 1, 4 and 19, and the unhinted twins of the tensor-hinted cases)
+ADDED = (
+    "tests_test_annotation.py_test_spec_default_never_keys_no_fact__kernel__0.c",
+    "tests_test_annotation.py_test_spec_default_never_keys_no_fact__kernel__1.c",
+    "tests_test_annotation.py_test_tensor_hints_are_ignored_evaluated___kernel__0.c",
+    "tests_test_annotation.py_test_tensor_hints_are_ignored_postponed___kernel__0.c",
+    "tests_test_annotation.py_test_verify_annotation_checks_an_assumed_fact__kernel__0.c",
+    *(
+        f"{_H}{name}"
+        for truth in ("host-cuda", "range-hip")
+        for name in (
+            f"keys_and_compiles_as_tritons_binder_specializes_{truth}-spec_default_never___one_pointer__0.c",
+            f"keys_and_compiles_as_tritons_binder_specializes_{truth}-untyped_dns___untyped_dns__0.c",
+            f"one_assumed_under_do_not_specialize_on_alignment_{truth}___untyped_dnsa__0.c",
+            f"axpy_keys_as_triton_compiles_{truth}-plain_generic___axpy__0.c",
+        )
+    ),
+    *(
+        f"{_L}tensor_hints_are_ignored_at_launch_{kernel}___{name}__0.c"
+        for kernel in ("axpy_tensor", "axpy_optional")
+        for name in ("axpy", kernel)
+    ),
+    f"{_L}spec_key_is_never_coarser_than_triton_plain___axpy__0.c",
+    f"{_L}spec_key_is_never_coarser_than_triton_plain_generic___axpy__0.c",
+)
+
+#: renders whose parent test now draws other annotations (Step 4's `_SPECS`)
+_REDRAWN = tuple(
+    f"tests_test_invariant_host.py_test_random_annotations_key_as_triton_compiles_{truth}-{seed}___mixed__0.c"
+    for truth in ("host-cuda", "range-hip")
+    for seed in range(4)
+)
+
+#: tensor-hinted render -> (its unhinted twin in the new dump, kernel names)
+_TWINS: dict[str, tuple[str, str, str]] = {
+    **{
+        f"{_H}axpy_keys_as_triton_compiles_{truth}-{kind}_{path}___{kernel}__0.c": (
+            f"{_H}axpy_keys_as_triton_compiles_{truth}-{twin}___axpy__0.c",
+            "axpy",
+            kernel,
+        )
+        for truth in ("host-cuda", "range-hip")
+        for kind, kernel in (("tensor", "axpy_tensor"), ("optional", "axpy_optional"))
+        for path, twin in (("annotated", "plain"), ("generic", "plain_generic"))
+    },
+    **{
+        f"{_L}spec_key_is_never_coarser_than_triton_{kind}_{path}___{kernel}__0.c": (
+            f"{_L}spec_key_is_never_coarser_than_triton_{twin}___axpy__0.c",
+            "axpy",
+            kernel,
+        )
+        for kind, kernel in (("tensor", "axpy_tensor"), ("optional", "axpy_optional"))
+        for path, twin in (("annotated", "plain"), ("generic", "plain_generic"))
+    },
+    **{
+        f"{_L}tensor_hints_are_ignored_at_launch_{kernel}___{kernel}__0.c": (
+            f"{_L}tensor_hints_are_ignored_at_launch_{kernel}___axpy__0.c",
+            "axpy",
+            kernel,
+        )
+        for kernel in ("axpy_tensor", "axpy_optional")
+    },
+}
+
+_DIRS: dict[str, Path] = {}
+
+
+def bind(old: Path, new: Path) -> None:
+    _DIRS.update(old=old, new=new)
+
+
+def rename(name: str) -> str:
+    for pattern, replacement in _RENAMES:
+        new, n = re.subn(pattern, replacement, name)
+        if n:
+            return new
+    return name
+
+
+def _lines(path: Path) -> list[str]:
+    # as render_dump.lines: blank lines dropped, driver paths normalized
+    return [
+        re.sub(r'intj_dlopen\("[^"]*"\)', 'intj_dlopen("<path>")', line)
+        for line in path.read_text().splitlines()
+        if line.strip()
+    ]
+
+
+_TYPE_LINE = re.compile(r"^  uint32_t type_(\d+) = (.+);$")
+_CHOICE_LINE = re.compile(r"^  (?:else )?if \(.*\) type_(\d+) = (.+);$")
+_BAKED_KIND = re.compile(r"^  decoded_(\d+)\.kind = INTJ_VALUE_(\w+);$")
+
+
+def _kind(code: str) -> str:
+    if code.startswith("INTJ_B_PTR("):
+        return "pointer"
+    if code == "INTJ_B_NONE":
+        return "none"
+    if code in ("INTJ_B_FP32", "INTJ_B_FP64"):
+        return "float"
+    if code == "INTJ_B_U1":
+        return "bool"
+    if re.fullmatch(r"INTJ_B_[IU]\d+", code):
+        return "integer"
+    raise ValueError(f"unknown type code {code!r}")
+
+
+_BAKED_KINDS = {
+    "I64": "integer",
+    "U64": "integer",
+    "FP64": "float",
+    "BOOL": "bool",
+    "NONE": "none",
+}
+_HOLDS = {
+    "untyped": {"ONE", "DIV16", "RANGE32"},
+    "integer": {"ONE", "DIV16"},
+    "pointer": {"DIV16", "RANGE32"},
+    "float": set(),
+    "bool": set(),
+    "none": set(),
+}
+
+
+def _holds(old: list[str]) -> dict[str, set[str]]:
+    """Each decoded runtime parameter's held facts, read off the render."""
+    kinds: dict[str, set[str]] = {}
+    baked: dict[str, str] = {}
+    for line in old:
+        if m := _BAKED_KIND.match(line):
+            baked[m.group(1)] = _BAKED_KINDS[m.group(2)]
+    for line in old:
+        if m := _TYPE_LINE.match(line):
+            index, value = m.groups()
+            if value.startswith("intj_constexpr_type("):
+                continue  # no fact applies to a constexpr
+            if value.startswith("intj_infer_type("):
+                kind = {baked[index]} if index in baked else {"untyped"}
+            elif value == "0":
+                continue  # the choice lines below name the types
+            else:
+                kind = {_kind(value)}
+            kinds.setdefault(index, set()).update(kind)
+        elif m := _CHOICE_LINE.match(line):
+            kinds.setdefault(m.group(1), set()).add(_kind(m.group(2)))
+    return {i: set().union(*(_HOLDS[k] for k in ks)) for i, ks in kinds.items()}
+
+
+def _block(i: str, fact: str) -> list[re.Pattern[str]]:
+    d = f"decoded_{i}"
+    if fact == "ONE":
+        return [
+            re.compile(
+                rf"^  if \(intj_integer_type\(type_{i}\)( && {d}\.bits == 1)?\) \{{$"
+            ),
+            re.compile(rf"^    code_{i} = INTJ_B_ONE;$"),
+            re.compile(r"^  \} else$"),
+        ]
+    if fact == "DIV16":
+        return [
+            re.compile(
+                rf"^    if \(\({d}\.bits & 15u\) == 0( && intj_has_facts\(&{d}\))?\) \{{$"
+            ),
+            re.compile(rf"^      if \(type_{i} < INTJ_B_I32\) code_{i} \|= 2u;$"),
+            re.compile(
+                rf"^      else if \(intj_integer_type\(type_{i}\)\) code_{i} \|= 1u;$"
+            ),
+            re.compile(r"^    \}$"),
+        ]
+    return [
+        re.compile(
+            rf"^    if \(type_{i} < INTJ_B_I32 && {d}\.kind == INTJ_VALUE_TENSOR &&$"
+        ),
+        re.compile(rf"^        {d}\.storage_nbytes <= 2147483647LL\)$"),
+        re.compile(rf"^      code_{i} \|= 1u;$"),
+    ]
+
+
+def _predict(old: list[str]) -> list[str]:
+    holds = _holds(old)
+    new = list(old)
+    for i, held in holds.items():
+        for fact in ("ONE", "DIV16", "RANGE32"):
+            if fact in held:
+                continue
+            pattern = _block(i, fact)
+            k = 0
+            while k <= len(new) - len(pattern):
+                if all(p.match(new[k + j]) for j, p in enumerate(pattern)):
+                    del new[k : k + len(pattern)]
+                else:
+                    k += 1
+        if "RANGE32" not in held:
+            for k in range(len(new) - 2):
+                if (
+                    re.match(
+                        r"^  if \(intj_decode_argument\(&st->torch, args\[\d+\],$",
+                        new[k],
+                    )
+                    and new[k + 2].endswith(f"&decoded_{i}) != 0)")
+                    and new[k + 1].strip() == "1,"
+                ):
+                    new[k + 1] = new[k + 1].replace("1,", "0,")
+    return new
+
+
+def _rename_kernel(
+    lines: list[str], old_name: str, new_name: str, module: str
+) -> list[str]:
+    """Renames the kernel in its module-name and qualified-name lines, exactly those."""
+    out, count = [], 0
+    qualified = re.compile(rf"\b{re.escape(module)}\.{re.escape(old_name)}\b")
+    for line in lines:
+        renamed = qualified.sub(f"{module}.{new_name}", line)
+        if 'PyModuleDef_HEAD_INIT, "' in line or line.startswith(
+            "PyMODINIT_FUNC PyInit_"
+        ):
+            renamed = renamed.replace(f'"{old_name}"', f'"{new_name}"').replace(
+                f"PyInit_{old_name}(", f"PyInit_{new_name}("
+            )
+        count += renamed != line
+        out.append(renamed)
+    if count != 4:  # header comment, argument-count error, module def, init
+        raise ValueError(
+            f"kernel name {old_name!r} renamed on {count} lines, planned 4"
+        )
+    return out
+
+
+def _twin(name: str) -> list[str]:
+    twin, plain, hinted = _TWINS[name]
+    module = name.split(".py_", 1)[0].removeprefix("tests_")
+    return _rename_kernel(_lines(_DIRS["new"] / twin), plain, hinted, module)
+
+
+def expected_added(name: str) -> list[str]:
+    """A hinted render must be its twin's; the other new ids are taken as listed."""
+    if name in _TWINS:
+        return _twin(name)
+    return _lines(_DIRS["new"] / name)
+
+
+def expected(name: str, old: list[str]) -> list[str]:
+    if name in _REDRAWN:
+        return _lines(_DIRS["new"] / name)
+    if name in _TWINS:
+        return _twin(name)
+    if name in _GRID_BAKED:
+        return _predict(
+            _rename_kernel(old, "write_programs", "write_programs_baked", "test_grid")
+        )
+    return _predict(old)
+
+
+_GRID_BAKED = (
+    "tests_test_grid.py_test_grid_cpp_reuses_baked_value_and_prepends_extra__write_programs__0.c",
+    "tests_test_grid.py_test_grid_py_receives_baked_values__write_programs__0.c",
+)

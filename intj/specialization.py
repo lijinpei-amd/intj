@@ -20,6 +20,7 @@ from .annotation import (
     CacheKeyField,
     CanonicalAnnotation,
     ResolvedParam,
+    Spec,
     canonical_value,
 )
 from .render.key import DynamicSlot, Param
@@ -50,7 +51,7 @@ def _cache_key_fields(
         types is None
         or len(types) > 1
         or any(
-            mode == "auto" and any(fact_applies(ty, field) for ty in types)
+            mode is Spec.RUNTIME and any(fact_applies(ty, field) for ty in types)
             for field, mode in annotation.fact_modes()
         )
     )
@@ -251,9 +252,9 @@ class _TensorRange:
     """An exact tensor as Triton sees it, but with the range intj measures.
 
     `ptr_range()` reads only what the C launcher reads for the same tensor:
-    nothing unless the parameter's pointer-range fact is `auto` (any other
-    mode discards Triton's answer), and then the tensor's own `ptr_range()`
-    under `Argument(ptr_range=True)` when it has one, else the storage size.
+    nothing unless the parameter's pointer-range fact is `RUNTIME` (any other
+    behavior discards Triton's answer), and then the tensor's own `ptr_range()`
+    under `Arg(ptr_range=True)` when it has one, else the storage size.
     Off, the tensor's `ptr_range` attribute is never looked up.
     """
 
@@ -263,7 +264,7 @@ class _TensorRange:
         self.dtype = tensor.dtype
         self._tensor = tensor
         self._pointer: int = tensor.data_ptr()
-        self._measured = annotation.pointer_range_32 == "auto"
+        self._measured = annotation.pointer_range_32 is Spec.RUNTIME
         self._override = annotation.ptr_range
         self._observed = observed
 
@@ -305,7 +306,7 @@ def compiler_input(
     """Returns the annotated compiler input triton would build for one call.
 
     `public_args` are the call's public arguments; fixed ones come from
-    `baked_values`. Annotated facts apply as declared; `auto` ones are
+    `baked_values`. Annotated facts apply as declared; `RUNTIME` ones are
     specialized the way triton does. `ranges` holds, by parameter index,
     whether a tensor's range is within 2 GiB as the spec key already measured
     it; Triton is told that rather than measuring again.
@@ -333,14 +334,14 @@ def compiler_input(
             modes = annotation.fact_modes()
             if annotation.triton_typed and is_integer(effective):
                 value = _launched_int(value)
-            assumed_one = annotation.equal_to_one == "assume" and fact_applies(
+            assumed_one = annotation.equal_to_one is Spec.ASSUME and fact_applies(
                 effective, "equal_to_one"
             )
             inferred_desc = None
             if not assumed_one and (
                 not fixed_type
                 or any(
-                    mode == "auto" and fact_applies(effective, field)
+                    mode is Spec.RUNTIME and fact_applies(effective, field)
                     for field, mode in modes
                 )
             ):
@@ -359,8 +360,8 @@ def compiler_input(
                     inference_value,
                     backend=backend,
                     is_const=jit_func.params[param.index].is_const,
-                    specialize=any(mode == "auto" for _, mode in modes),
-                    align=annotation.aligned_16 == "auto",
+                    specialize=any(mode is Spec.RUNTIME for _, mode in modes),
+                    align=annotation.aligned_16 is Spec.RUNTIME,
                 )
                 if not fixed_type:
                     # The native primitive folds only None and integer 1.
@@ -371,12 +372,12 @@ def compiler_input(
                     )
             ty = effective or "constexpr"
             if fact_applies(effective, "equal_to_one") and (
-                annotation.equal_to_one == "assume"
-                or annotation.equal_to_one == "auto"
+                annotation.equal_to_one is Spec.ASSUME
+                or annotation.equal_to_one is Spec.RUNTIME
                 and value == 1
             ):
                 ty = "constexpr"
-                if annotation.equal_to_one == "assume":
+                if annotation.equal_to_one is Spec.ASSUME:
                     value = 1
             if ty != "constexpr":
                 desc = "".join(
@@ -385,8 +386,8 @@ def compiler_input(
                     for (field, mode), char in zip(modes[1:], "DS")
                     if fact_applies(effective, field)
                     and (
-                        mode == "assume"
-                        or mode == "auto"
+                        mode is Spec.ASSUME
+                        or mode is Spec.RUNTIME
                         and isinstance(inferred_desc, str)
                         and char in inferred_desc
                     )

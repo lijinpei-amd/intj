@@ -34,24 +34,10 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import make_backend
 from triton.runtime.jit import create_function_from_signature
 
-from intj import (
-    AUTO,
-    NEVER,
-    Argument,
-    Assume,
-    Constexpr,
-    Exactly,
-    make_launcher,
-)
+from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, Arg, make_launcher
 from intj import backend as backends
 from intj import specialization
-from intj.annotation import (
-    Aligned,
-    EqualTo,
-    PointerRange,
-    _merge_annotations,
-    canonical_value,
-)
+from intj.annotation import Spec, canonical_value, resolve_annotations
 from intj.scalar_types import fits, is_pointer, triton_name
 from intj.specialization import call_layout, compiler_input
 
@@ -109,11 +95,11 @@ def check(jit, extra, cases, truth, compiled_extra=None):
     """
     launch = make_launcher(
         jit,
-        extra_annotation=extra,
+        annotations=extra,
         no_gpu=True,
         verify_annotation=True,
     )
-    resolved = _merge_annotations(
+    resolved = resolve_annotations(
         jit, extra if compiled_extra is None else compiled_extra
     )
     params = call_layout(resolved)
@@ -186,6 +172,7 @@ def axpy_cases(tensors, optional):
     "kernel",
     [
         "plain",
+        "plain_generic",
         "tensor_annotated",
         "tensor_generic",
         "optional_annotated",
@@ -198,7 +185,7 @@ def test_axpy_keys_as_triton_compiles(kernel, tensors, truth):
         kernel.split("_")[0]
     ]
     extra = (
-        {"n": Argument(type=(tl.int32, tl.int64, tl.uint64))}
+        {"n": Arg(type=(tl.int32, tl.int64, tl.uint64))}
         if kernel.endswith("_generic")
         else None
     )
@@ -222,7 +209,7 @@ def ptr_range_cases(tensors):
 def test_ptr_range_keys_as_triton_compiles(on, tensors, truth):
     """Off, intj keys and compiles the storage size; on, Triton's `ptr_range()`."""
     cases = ptr_range_cases(tensors)
-    assert check(axpy, {"x": Argument(ptr_range=on)}, cases, truth) == len(cases)
+    assert check(axpy, {"x": Arg(ptr_range=on)}, cases, truth) == len(cases)
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -233,10 +220,10 @@ def test_host_invariant_catches_an_ignored_ptr_range(on, monkeypatch, tensors):
     with pytest.raises(AssertionError, match="collides"):
         check(
             axpy,
-            {"x": Argument(ptr_range=on)},
+            {"x": Arg(ptr_range=on)},
             ptr_range_cases(tensors),
             hip,
-            compiled_extra={"x": Argument(ptr_range=not on)},
+            compiled_extra={"x": Arg(ptr_range=not on)},
         )
 
 
@@ -270,13 +257,13 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, monkeypatch):
     monkeypatch.setattr(backends, "HOST", PointerRangeHost())
     monkeypatch.setattr(knobs.amd, "use_buffer_ops", True)
     hip = make_backend(PAIRS["range-hip"][1])
-    annotation = Argument(ptr_range=True)
+    annotation = Arg(ptr_range=True)
     launch = make_launcher(
         one_pointer,
-        extra_annotation={"p": annotation},
+        annotations={"p": annotation},
         no_gpu=True,
     )
-    params = call_layout(_merge_annotations(one_pointer, {"p": annotation}))
+    params = call_layout(resolve_annotations(one_pointer, {"p": annotation}))
     x = torch.empty(4, dtype=torch.uint8)
     # CPU storage is virtual: the wide tensor's bytes are never touched
     narrow, wide = (
@@ -337,26 +324,26 @@ def test_ptr_range_reads_only_what_it_keys(case, monkeypatch):
     hip = make_backend(PAIRS["range-hip"][1])
     x = torch.empty(4)
     if case == "override skips storage":
-        annotation = Argument(ptr_range=True)
+        annotation = Arg(ptr_range=True)
         x.ptr_range = lambda: 0  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as Triton reads it
     elif case == "off skips ptr_range":
-        annotation = Argument()
+        annotation = Arg()
         monkeypatch.setattr(torch.Tensor, "ptr_range", property(_unreadable), False)
     else:
-        annotation = Argument(
-            specialize=NEVER
+        annotation = Arg(
+            spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}
             if case == "NEVER skips storage"
-            else Assume(PointerRange(32))
+            else {RANGE32: ASSUME}
         )
         x.ptr_range = lambda: 0  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as Triton reads it
     launch = make_launcher(
         one_pointer,
-        extra_annotation={"p": annotation},
+        annotations={"p": annotation},
         no_gpu=True,
     )
     key = launch.__self__.spec_key(0, x)
     assert key == launch.__self__.spec_key(0, torch.empty(4))
-    params = call_layout(_merge_annotations(one_pointer, {"p": annotation}))
+    params = call_layout(resolve_annotations(one_pointer, {"p": annotation}))
     attrs = str(compiler_input(one_pointer, params, [x], hip).attrs)
     assert ("tt.pointer_range" in attrs) == (case != "NEVER skips storage")
 
@@ -384,14 +371,15 @@ _ARGUMENT_TYPES = (
     (tl.int32, tl.float32),
     (tl.pointer_type(tl.float32), tl.int32),
 )
-_POLICIES = (
-    AUTO,
-    NEVER,
-    Assume(Aligned(16)),
-    Assume(EqualTo(1)),
-    Assume(PointerRange(32)),
-    Exactly(Aligned(16)),
-    Exactly(),
+_SPECS = (
+    {},
+    {ONE: NEVER, DIV16: NEVER, RANGE32: NEVER},
+    {DIV16: ASSUME},
+    {ONE: ASSUME},
+    {RANGE32: ASSUME},
+    {ONE: NEVER, DIV16: ASSUME, RANGE32: NEVER},
+    {DIV16: NEVER, RANGE32: NEVER},
+    {ONE: NEVER},
 )
 _CONSTEXPR_TYPES = (
     tl.int32,
@@ -408,10 +396,10 @@ def _argument(rng):
     if rng.random() < 0.7:
         fields["type"] = rng.choice(_ARGUMENT_TYPES)
     if rng.random() < 0.7:
-        fields["specialize"] = rng.choice(_POLICIES)
+        fields["spec"] = rng.choice(_SPECS)
     if rng.random() < 0.1:
         fields["value"] = rng.choice((0, 1, 16, 17, -3))
-    return Argument(**fields)
+    return Arg(**fields)
 
 
 def _constexpr(rng):
@@ -422,7 +410,7 @@ def _constexpr(rng):
         fields["power_of_two_or_zero"] = True
     if rng.random() < 0.1:
         fields["value"] = rng.choice((0, 4, 16))
-    return Constexpr(**fields)
+    return Arg(**fields)
 
 
 def random_annotations(rng):
@@ -435,7 +423,7 @@ def random_annotations(rng):
         for _ in range(20):  # rejection-sample until the parameter alone is valid
             annotation = make(rng)
             try:
-                _merge_annotations(mixed, {name: annotation})
+                resolve_annotations(mixed, {name: annotation})
             except REFUSALS:
                 continue
             extra[name] = annotation
@@ -460,14 +448,14 @@ def _likely_fits(value, a):
     ):
         return False
     integer = type(value) is int
-    if a.equal_to_one == "assume" and integer and value != 1:
+    if a.equal_to_one is Spec.ASSUME and integer and value != 1:
         return False
-    if a.aligned_16 == "assume" and (
+    if a.aligned_16 is Spec.ASSUME and (
         integer and value % 16 or tensor and value.data_ptr() % 16
     ):
         return False
     if (
-        a.pointer_range_32 == "assume"
+        a.pointer_range_32 is Spec.ASSUME
         and tensor
         and value.untyped_storage().nbytes() >= 2**31
     ):
@@ -491,7 +479,7 @@ def random_cases(rng, tensors, extra, count):
     ]
     constexpr = [0, 1, 2, 3, 16, 64, -8, 2**31, 2**63, True, None, 1.5, 0.5, "neg"]
     pools = []
-    for p in _merge_annotations(mixed, extra):
+    for p in resolve_annotations(mixed, extra):
         a = p.annotation
         if a.baked_value:
             continue  # not in the public call
@@ -579,6 +567,17 @@ def typed_bool(b: bool):
 @triton.jit
 def typed_float(f: float):
     pass
+@triton.jit(do_not_specialize=["n"])
+def untyped_dns(n):
+    pass
+
+@triton.jit(do_not_specialize=["p"])
+def pointer_dns(p):
+    pass
+
+@triton.jit(do_not_specialize_on_alignment=["n"])
+def untyped_dnsa(n):
+    pass
 """
 
 
@@ -594,17 +593,20 @@ def typed(tmp_path_factory):
 
 
 def binder_case(typed, case):
-    """Returns the kernel, its extra annotation, and the kernel whose binder is the truth.
+    """Returns the kernel, its annotations, the kernel whose binder is the truth, and spec_default.
 
-    `Argument(type=...)` means what Triton's own annotation of that type does.
+    `Arg(type=...)` means what Triton's own annotation of that type does, and
+    `spec_default=NEVER` what `do_not_specialize` of every parameter does.
     """
     if case == "argument_pointer":
-        extra = {"p": Argument(type=tl.pointer_type(tl.float32))}
-        return one_pointer, extra, typed.typed_pointer
+        extra = {"p": Arg(type=tl.pointer_type(tl.float32))}
+        return one_pointer, extra, typed.typed_pointer, Spec.RUNTIME
     if case == "untyped":
-        return one_pointer, None, one_pointer
+        return one_pointer, None, one_pointer, Spec.RUNTIME
+    if case == "spec_default_never":
+        return one_pointer, None, typed.pointer_dns, Spec.NEVER
     jit = getattr(typed, case)
-    return jit, None, jit
+    return jit, None, jit, Spec.RUNTIME
 
 
 BINDER_CASES = (
@@ -618,6 +620,8 @@ BINDER_CASES = (
     "typed_bool",
     "typed_float",
     "untyped",
+    "untyped_dns",
+    "spec_default_never",
 )
 
 
@@ -692,7 +696,7 @@ def tritons_binder(jit, backend):
     return specialize
 
 
-def check_binder(jit, extra, reference, cases, truth):
+def check_binder(jit, extra, reference, cases, truth, spec_default=Spec.RUNTIME):
     """Asserts every case a host launcher of `jit` accepts keys and compiles as Triton.
 
     Triton's binder for `reference` is the truth: one intj key never covers
@@ -702,11 +706,9 @@ def check_binder(jit, extra, reference, cases, truth):
         How many cases were keyed (the rest were refused).
     """
     launch = make_launcher(
-        jit,
-        extra_annotation=extra,
-        no_gpu=True,
+        jit, annotations=extra, spec_default=spec_default, no_gpu=True
     )
-    params = call_layout(_merge_annotations(jit, extra))
+    params = call_layout(resolve_annotations(jit, extra, spec_default))
     specialize = tritons_binder(reference, truth)
     seen, keyed = {}, 0
     for args in cases:
@@ -730,18 +732,38 @@ def check_binder(jit, extra, reference, cases, truth):
 @pytest.mark.parametrize("case", BINDER_CASES)
 def test_keys_and_compiles_as_tritons_binder_specializes(case, typed, tensors, truth):
     """Typed pointers and integers given every value Triton's binder takes."""
-    jit, extra, reference = binder_case(typed, case)
-    assert check_binder(jit, extra, reference, binder_values(tensors), truth) > 10
+    jit, extra, reference, spec_default = binder_case(typed, case)
+    assert (
+        check_binder(jit, extra, reference, binder_values(tensors), truth, spec_default)
+        > 10
+    )
+
+
+def test_one_assumed_under_do_not_specialize_on_alignment(typed, truth):
+    """`do_not_specialize_on_alignment` fixes only DIV16: ONE may be assumed.
+
+    The assumed 1 compiles as a constexpr, so `n` is not launched at all.
+    """
+    jit = typed.untyped_dnsa
+    annotations = {"n": Arg(spec={ONE: ASSUME})}
+    (n,) = resolve_annotations(jit, annotations)
+    assert (n.annotation.equal_to_one, n.annotation.aligned_16) == (ASSUME, NEVER)
+    launch = make_launcher(jit, annotations=annotations, no_gpu=True)
+    _, nparams = launch.__self__.spec_key(0, 7)
+    assert nparams == 0
+    source = compiler_input(jit, call_layout((n,)), (7,), truth)
+    assert source.signature == (("n", "constexpr"),)
+    assert source.constants == (((0,), ("int", "1")),)
 
 
 @pytest.mark.parametrize("verify", [False, True], ids=["trusted", "verified"])
 @pytest.mark.parametrize("case", ["typed_pointer", "argument_pointer"])
 def test_pointer_refuses_what_tritons_launcher_refuses(case, verify, typed):
     """A float or a negative int is no address: Triton's launcher raises."""
-    jit, extra, _ = binder_case(typed, case)
+    jit, extra, _, _ = binder_case(typed, case)
     launch = make_launcher(
         jit,
-        extra_annotation=extra,
+        annotations=extra,
         no_gpu=True,
         verify_annotation=verify,
     )

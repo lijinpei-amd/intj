@@ -3,7 +3,7 @@
 ## `make_launcher`
 
 ```python
-from intj import make_launcher
+from intj import RUNTIME, make_launcher
 
 launcher = make_launcher(
     jit_func,              # a @triton.jit function, positional; omit it for a decorator
@@ -13,7 +13,8 @@ launcher = make_launcher(
     grid_arg_num=None,     # 1, 2, or 3 separate grid dimensions
     grid_cpp=None,         # annotated def compiled into the extension
     grid_py=None,          # Python callback evaluated on each launch
-    extra_annotation=None, # parameter name -> annotation or shorthand
+    annotations=None,      # parameter name -> Arg
+    spec_default=RUNTIME,  # a fact's behavior when nothing else decides it: RUNTIME or NEVER
     no_gpu=False,          # host decode/cache path, without GPU work
     verify_annotation=False,
     return_compiled=False, # return the cached Triton CompiledKernel
@@ -119,9 +120,9 @@ order, constexprs included. Keywords and parameter defaults are not supported:
 pass a defaulted parameter too, or bake it. A parameter leaves the call when it
 is:
 
-- baked: `extra_annotation={"BLOCK": Constexpr(value=128)}` (or
-  `Argument(value=...)`) fixes the value in the module, as does `options=` for
-  a `tl.constexpr` parameter named like a compile option.
+- baked: `annotations={"BLOCK": Arg(value=128)}` fixes the value in the
+  module, as does `options=` for a `tl.constexpr` parameter named like a
+  compile option.
 - a dynamic option: a `tl.constexpr` parameter named like a compile option and
   listed in `dynamic_options` is passed with the dynamic values instead.
 
@@ -161,10 +162,12 @@ new, unbuilt launcher.
 
 ### Other keywords
 
-#### `extra_annotation`
+#### `annotations` and `spec_default`
 
-Parameter name -> annotation or shorthand: fixes types or specialization
-facts, or bakes values. See [Argument annotations](#argument-annotations).
+`annotations` maps parameter names to `Arg`s: types, specialization facts and
+baked values. `spec_default` is the behavior of every fact nothing else
+decides: `RUNTIME` (the default) or `NEVER`. See
+[Argument annotations](#argument-annotations).
 
 #### `no_gpu`
 
@@ -180,7 +183,7 @@ With `verify_annotation=True`, intj checks declared types, ranges, and assumed
 facts before a cold or hot lookup. With verification off, declarations are
 promises, but call shape, value categories, null handling, and address width
 remain checked. A false promise can select the wrong cached binary.
-`PointerRange(32)` means the entire underlying storage is at most 2**31 - 1
+`RANGE32` means the entire underlying storage is at most 2**31 - 1
 bytes, not just a tensor view.
 
 #### `return_compiled`
@@ -323,42 +326,51 @@ launcher(device, stream, out, n, BLOCK)
 
 ## Argument annotations
 
+```python
+from intj import Arg, RUNTIME, ASSUME, NEVER, ONE, DIV16, RANGE32
+
+make_launcher(
+    kernel,
+    spec_default=RUNTIME,
+    annotations={
+        "x": Arg(type=tl.pointer_type(tl.float16), spec={DIV16: ASSUME}, ptr_range=True),
+        "n": Arg(spec={ONE: NEVER}),
+        "BLOCK": Arg(value=128),
+    },
+)
+```
+
 ### Where they go
 
-Each annotation on a `triton.jit` function's parameters can also be passed
-through `extra_annotation`, under the parameter name:
+intj annotations go only in `annotations=`, one `Arg` per parameter name. An
+`Arg`, or `None`, written in the kernel signature raises `UnsupportedKernel`
+at `check()`. The signature keeps Triton's meaning:
 
 | written | means |
 |---|---|
-| `tl.constexpr` | `Constexpr()` |
-| a Triton dtype, or `None` | `Argument(type=...)` |
-| a type Triton recognizes (`int`, `bool`, `float`, `tl.int64`, `"tl.int64"`, ...) | `Argument(type=<Triton's type>)`, converted as Triton converts it (see [Types](#types)) |
-| `torch.Tensor` or `tl.tensor` | an exact tensor only |
-| `torch.Tensor \| None`, `Optional[...]`, `Union[..., None]` | an exact tensor or `None` |
+| `tl.constexpr` | a constexpr parameter |
+| a type Triton recognizes (`n: int`, `tl.int64`, `"tl.int64"`, `x: tl.pointer_type(...)`, ...) | a Triton-typed parameter: see [Triton-typed parameters](#triton-typed-parameters) |
+| `torch.Tensor`, `tl.tensor`, `Optional[...]`, `... \| None` | nothing: ignored, as Triton ignores them |
+| anything else | `ValueError` at `check()` |
 
-The two sources merge field by field: an unspecified field comes from the other
-source, equal fields agree, and conflicting ones raise at `check()`. Triton's
-`do_not_specialize` and `do_not_specialize_on_alignment` merge in as the
-matching `NEVER` facts.
+### `Arg`
 
-### `Argument` and `Constexpr`
-
-`Argument` describes an ordinary parameter, `Constexpr` a `tl.constexpr` one.
-Every field is optional:
+Every field is optional and keyword-only. The signature decides the kind; a
+field given for the other kind raises `ValueError` at `check()`:
 
 | field | of | meaning |
 |---|---|---|
-| `type` | both | one dtype, or a tuple allowlist such as `INT_TYPES` (`tl.int32`, `tl.int64`, `tl.uint64`) or `FLOAT_TYPES` (`tl.float32`). Missing or `AUTO` keeps Triton's inference. `Argument` checks the inferred type; `Constexpr` picks the narrowest type that fits, then the name. Neither converts the value. |
-| `specialize` | `Argument` | `AUTO`, `NEVER`, `Assume(...)` or `Exactly(...)`: see [Specialization facts](#specialization-facts) |
+| `type` | both | one dtype, or a tuple allowlist such as `INT_TYPES` (`tl.int32`, `tl.int64`, `tl.uint64`) or `FLOAT_TYPES` (`tl.float32`). Omitted keeps Triton's inference. On a runtime parameter it checks the inferred type; on a constexpr it picks the narrowest type that fits, then the name. Neither converts the value. Refused on a Triton-typed parameter. |
+| `spec` | runtime | a mapping of fact to behavior: see [Specialization facts](#specialization-facts) |
 | `value` | both | bakes the value into the module and removes the parameter from the call |
-| `ptr_range` | `Argument` | reads a tensor's `ptr_range()` as Triton does: see [Pointer range](#pointer-range-ptr_rangetrue) |
-| `power_of_two_or_zero` | `Constexpr` | keys an integer in one byte: 0 is 0, `2**k` is `k+1`, `-2**k` is `0x80 \| (k+1)`. Other values are refused under `verify_annotation`, else may share a binary. |
+| `ptr_range` | runtime pointer | reads a tensor's `ptr_range()` as Triton does: see [Pointer range](#pointer-range-ptr_rangetrue) |
+| `power_of_two_or_zero` | constexpr | keys an integer in one byte: 0 is 0, `2**k` is `k+1`, `-2**k` is `0x80 \| (k+1)`. Other values are refused under `verify_annotation`, else may share a binary. |
 
 ### Types
 
 `type=` takes one of these dtypes, or a tuple of them as an allowlist:
 
-| dtype | `Argument` | `Constexpr` |
+| dtype | runtime | constexpr |
 |---|---|---|
 | `tl.int1` (keyed as `u1`) | yes | yes |
 | signed and unsigned 8 to 64-bit integers | yes | yes |
@@ -377,102 +389,102 @@ its storage under 2 GiB, an int address can only be aligned, and `None` or a
 bool has neither. What Triton's launcher refuses as an address is refused
 whether or not `verify_annotation` is on: a float raises `TypeError` and a
 negative int `OverflowError`. Under `verify_annotation=True`,
-`Argument(type=tl.pointer_type(...))` also refuses a nonzero int and a tensor
+`Arg(type=tl.pointer_type(...))` also refuses a nonzero int and a tensor
 of another dtype; a Triton annotation does not (see below).
 
-A baked `Argument(value=...)` is checked as `verify_annotation` checks a
+A baked `Arg(value=...)` is checked as `verify_annotation` checks a
 passed value: against one declared type, range included, so
 `type=tl.float32, value=1e39` is refused; else against the type Triton infers,
 which a union must list, and where any float is an fp32.
 
-These annotations behave specially:
+### Triton-typed parameters
 
-| written | accepts | behavior |
-|---|---|---|
-| a type Triton recognizes (`n: int`, `tl.int64`, `"tl.int64"`, `x: tl.pointer_type(tl.float32)`, ...) | what Triton's launcher converts: `3` into a `float` is `3.0`; `2.5` into an `int` raises `TypeError`; beyond 64 bits raises `OverflowError`; narrower integers truncate; a pointer takes a tensor of any dtype, `None` or a non-negative int address | equal-to-1 fact is `NEVER`, as in Triton; `verify_annotation` adds no check. A signed integer takes what has `__index__` (a 0-dim int tensor, a numpy int) and specializes on the integer it launches, where Triton's binder reads a tensor's address |
-| `torch.Tensor`, `tl.tensor` | an exact `torch.Tensor` or `torch.nn.Parameter`; anything else raises `TypeError` | specializes like an unannotated tensor; combines with a pointer type, conflicts with a constexpr, a scalar or `None` type, or a baked value |
-| `torch.Tensor \| None`, `Optional[...]`, `Union[..., None]` | the same, or `None` | `None` is keyed as Triton keys an unannotated `None` |
+A parameter Triton types (`n: tl.int64`, `n: int`, `x: tl.pointer_type(...)`)
+takes its signature type from the annotation, not from the value. Its values
+convert as Triton's launcher converts them: `3` into a `float` is `3.0`;
+`2.5` into an `int` raises `TypeError`; beyond 64 bits raises
+`OverflowError`; narrower integers truncate; a pointer takes a tensor of any
+dtype, `None` or a non-negative int address; a signed integer takes what has
+`__index__`. `verify_annotation` adds no check. The type decides what the
+kernel computes, so:
+
+- `Arg(type=...)` raises `ValueError` at `check()`.
+- `ONE` is `NEVER`; a `spec` entry setting it to `RUNTIME` or `ASSUME`
+  raises `ValueError`. Triton never folds a typed 1: folded, `n` would become
+  a constant Triton types as `int32`, so `tl.program_id(0) * n` would compute
+  in 32 bits.
+- `DIV16` and `RANGE32` resolve as below: they change no type.
+- A typed float or bool gets no fact.
 
 ### Specialization facts
 
-A **fact** is one property Triton can specialize a parameter on.
-`Argument(specialize=...)` takes one of these policies; anything else raises
-`TypeError` when the `Argument` is constructed:
+A **fact** is one property Triton compiles differently; no other value can
+be one:
 
-| policy | listed facts | other facts |
-|---|---|---|
-| `AUTO` | | `AUTO` |
-| `NEVER` | | `NEVER` |
-| `Assume(F, ...)` | assumed | unset |
-| `Exactly(F, ...)` | assumed | `NEVER` |
-
-An unset fact, from `Assume` or an omitted `specialize`, takes the other
-annotation source's mode or `do_not_specialize`'s, and is `AUTO` if neither
-sets it. Each fact then ends up in one mode:
-
-| mode | compiled in | keyed | set by |
+| fact | holds when | applies to | compiles as |
 |---|---|---|---|
-| `AUTO` | when the call's value has it | yes | `AUTO`, or an unset fact nothing else sets |
-| assumed | always; a promise unless `verify_annotation=True` | no | listed in `Assume` or `Exactly` |
-| `NEVER` | never | no | `NEVER`, `Exactly`'s unlisted facts, `do_not_specialize` |
+| `ONE` | the value is 1 | integers | a constexpr 1 |
+| `DIV16` | the value or data pointer is a multiple of 16 | integers, pointers | `tt.divisibility = 16` |
+| `RANGE32` | the tensor's storage is under 2 GiB | pointers (keyed on AMD) | `tt.pointer_range = 32` |
 
-A set mode conflicts with a different one set elsewhere, except that `AUTO`,
-which means what Triton would do, takes a decorator flag's `NEVER`:
+Each (argument, fact) has one behavior, an `intj.annotation.Spec` exported
+as three constants:
+
+| behavior | compiled in | keyed |
+|---|---|---|
+| `RUNTIME` | when the call's value has it | yes |
+| `ASSUME` | always; a promise unless `verify_annotation=True` | no |
+| `NEVER` | never | no |
+
+Each fact of a runtime parameter resolves on its own:
+
+1. Triton's `do_not_specialize` fixes all three facts at `NEVER`,
+   `do_not_specialize_on_alignment` fixes `DIV16`, and a Triton type fixes
+   `ONE`. A `spec` entry setting a fixed fact to `RUNTIME` or `ASSUME` raises
+   `ValueError` at `check()`; `NEVER` agrees.
+2. Otherwise, the fact's `spec` entry.
+3. Otherwise, `spec_default`: `RUNTIME`, the default, or `NEVER`. `ASSUME`
+   raises `ValueError` at `check()`: it would compile every integer as the
+   constant 1.
+
+`spec_default` fills only facts the type can hold. A fact the declared,
+baked or Triton type cannot hold is `NEVER` whatever `spec_default` is:
+`ONE` on a pointer, `RANGE32` on an integer, any fact on a float, a bool,
+`None` or a constexpr. A `spec` entry naming such a fact raises `ValueError`
+at `check()`.
+
+Without a declared or Triton type, a parameter may be an integer or a
+pointer, so it holds all three facts. An allowlist holds a fact if one of its
+types does. Assuming both `ONE` and `DIV16` on an integer is refused. A baked
+integer's `RUNTIME` facts resolve from its value, as Triton specializes a
+passed one.
 
 ```python
 @triton.jit(do_not_specialize_on_alignment=["x"])
 def k(x, n): ...
 
-# fine: Assume leaves Aligned(16) unset, so it takes NEVER from the decorator
-make_launcher(k, extra_annotation={"x": Argument(specialize=Assume(PointerRange(32)))})
-
-# fine too: AUTO's Aligned(16) is NEVER, as in Triton
-make_launcher(k, extra_annotation={"x": Argument(specialize=AUTO)})
-
-# ValueError at check(): Exactly assumes Aligned(16), which the decorator sets to NEVER
-make_launcher(k, extra_annotation={"x": Argument(specialize=Exactly(Aligned(16)))})
+make_launcher(k, annotations={"x": Arg(spec={RANGE32: ASSUME})})  # DIV16 stays NEVER
+make_launcher(k, annotations={"x": Arg(spec={DIV16: NEVER})})     # fine: agrees
+make_launcher(k, annotations={"x": Arg(spec={DIV16: ASSUME})})    # ValueError at check()
+make_launcher(k, spec_default=NEVER)                              # nothing keyed, nothing compiled in
 ```
 
-`Assume` and `Exactly` accept only these facts (another `Fact` type or a
-non-int value raises `TypeError`, another value such as `Aligned(8)`
-`ValueError`):
-
-| fact | applies to | holds when | compiles as |
-|---|---|---|---|
-| `EqualTo(1)` | integers | the value is 1 | a constexpr 1 |
-| `Aligned(16)` | integers and pointers | the value or data pointer is divisible by 16 | `tt.divisibility = 16` |
-| `PointerRange(32)` | pointers (keyed on AMD) | the tensor's storage is under 2 GiB | `tt.pointer_range = 32` |
-
-An assumed fact must apply to the parameter's type, and assuming both
-`EqualTo(1)` and `Aligned(16)` on an integer is refused. `Exactly(...)` states
-what a hand-written `ASTSource` attrs entry does: on an aligned pointer,
-`Assume(PointerRange(32))` still compiles `tt.divisibility = 16` (its
-alignment stays `AUTO`), `Exactly(PointerRange(32))` does not.
-
-Each fact merges on its own, in this order:
-
-1. The inline annotation with `extra_annotation`: an unset mode takes the other
-   source's, equal modes agree, and different ones raise `ValueError` at
-   `check()`. `Exactly(Aligned(16))` agrees with `Assume(Aligned(16))`, but
-   conflicts with `AUTO`, `NEVER` and `Assume(PointerRange(32))`.
-2. Triton's `do_not_specialize`, as `NEVER` for all three facts, and
-   `do_not_specialize_on_alignment`, as `NEVER` for `Aligned(16)`. An assumed
-   mode there conflicts the same way; an `AUTO` one becomes `NEVER`.
-3. A fact still unset becomes `AUTO`.
-4. A Triton-recognized type annotation (`n: int`) turns an `AUTO` `EqualTo(1)`
-   into `NEVER`, as Triton does.
+On an aligned typed pointer, `spec={RANGE32: ASSUME}` still compiles
+`tt.divisibility = 16`, because its `DIV16` is `RUNTIME`. Add `DIV16: NEVER`
+to get what a hand-written `ASTSource` attrs entry states; the pointer's
+`ONE` is `NEVER` already.
 
 ### Pointer range: `ptr_range=True`
 
 Triton decides a tensor's pointer range by `ptr_range() <= 2**31 - 1` when the
 tensor has a `ptr_range` attribute, else by its storage size. intj reads the
-storage size alone unless the parameter is annotated `Argument(ptr_range=True)`.
+storage size alone unless the parameter is annotated `Arg(ptr_range=True)`.
 Then, on every call, it does what Triton does: `hasattr(x, "ptr_range")`, and if
 that holds, a second lookup and `x.ptr_range()`. Only the first lookup's
 `AttributeError` is swallowed. That costs one or two attribute lookups per
 tensor per call, so it is off by default. A miss compiles the range its key
-measured. It applies wherever intj measures the range (an `AUTO` fact on AMD,
-or an assumed one under `verify_annotation=True`); on a parameter whose range is
+measured. It applies wherever intj measures the range (a `RUNTIME` `RANGE32`
+on AMD, or an `ASSUME`d one under `verify_annotation=True`); on a parameter whose range is
 never measured (a non-pointer, `NEVER`, `do_not_specialize`, a baked value)
 it raises at `check()`.
 
@@ -497,7 +509,8 @@ first launch that hits it:
   path reads CPython's int and float objects directly (`runtime/cpython_abi.h`),
   so a version it was not tested on is refused rather than read with a
   neighbour's layout.
-- Unsupported parameter annotations, `*args`/`**kwargs`, keyword-only parameters.
+- Unsupported parameter annotations (an `Arg` in the kernel signature
+  included), `*args`/`**kwargs`, keyword-only parameters.
 - `@triton.autotune` and `@triton.heuristics` wrappers. Make the launcher for
   the `@triton.jit` function inside, and give it the values they would choose:
   compile options through `options=` or `dynamic_options`, a `tl.constexpr`
@@ -540,7 +553,7 @@ argument in the first place.
 2. Decode each public argument, checking annotations if requested, and
    pack the dynamic key fields. Tensor fields are read from torch's `TensorImpl`
    and `StorageImpl`, at offsets the compiler takes from torch's headers; no
-   `aoti_torch_*` shim is called. The direct `AUTO` path accumulates
+   `aoti_torch_*` shim is called. The unannotated path accumulates
    descriptor bytes in 32-bit registers.
 3. Hash and look up the key in the launcher's own cache.
 4. On a miss, call back into Python: build the annotated `CompilerInput`, compare
@@ -589,7 +602,7 @@ arguments, down to its hash: Triton hashes `str(attrs)`, and lists an empty
 it specializes, `do_not_specialize` ones excepted. intj lists the same
 entries, so a kernel launched through both compiles once and shares one
 Triton cache entry. This holds for annotations whose facts are the ones
-Triton derives (`NEVER` where it derives none, `Assume` of what it derives);
+Triton derives (`NEVER` where it derives none, `ASSUME` of what it derives);
 other facts are a different binary and hash. One case shares a binary but
 not a hash: Triton lists no entry for a Triton-typed integer (`n: int`,
 `n: tl.int32`) equal to 1 or a bool, and an empty one for other values not

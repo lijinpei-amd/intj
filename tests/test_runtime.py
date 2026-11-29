@@ -36,6 +36,7 @@ import pytest
 import torch
 
 from intj import compiler, launcher, launcher_base
+from intj import NEVER, RUNTIME
 from intj.annotation import CanonicalAnnotation, ResolvedParam
 from intj.render import build
 from intj.render import module as render_module
@@ -70,9 +71,27 @@ const char *stub_error(int32_t status) { return "stub failure"; }
 """
 
 #: x: tensor, n: int, m: do_not_specialize int, f: float, flag: bool, BLOCK: constexpr
-_AUTO = CanonicalAnnotation("argument", None, "auto", "auto", "auto", (), False, ())
-_NEVER = dataclasses.replace(_AUTO, equal_to_one="never", aligned_16="never")
-_CONSTEXPR = dataclasses.replace(_AUTO, kind="constexpr")
+_AUTO = CanonicalAnnotation(
+    kind="argument",
+    types=None,
+    equal_to_one=RUNTIME,
+    aligned_16=RUNTIME,
+    pointer_range_32=RUNTIME,
+    facts=(),
+    power_of_two_or_zero=False,
+    baked_value=(),
+)
+# ONE and DIV16 fixed, the pointer range still measured: the modes this
+# hand-built key always had, so its render does not change
+_NEVER = dataclasses.replace(_AUTO, equal_to_one=NEVER, aligned_16=NEVER)
+# what resolve_annotations gives a constexpr: no fact applies
+_CONSTEXPR = dataclasses.replace(
+    _AUTO,
+    kind="constexpr",
+    equal_to_one=NEVER,
+    aligned_16=NEVER,
+    pointer_range_32=NEVER,
+)
 _LAYOUT = key_layout(
     call_layout(
         (

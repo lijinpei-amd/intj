@@ -442,16 +442,7 @@ static INTJ_ALWAYS_INLINE int intj_finish_tensor(const intj_torch_abi *abi,
   return 0;
 }
 
-/* A parameter annotated `torch.Tensor` / `tl.tensor` takes only a tensor;
- * one annotated `... | None` also takes None. */
-static inline void intj_not_a_tensor(PyObject *o, const char *pname,
-                                     int none_ok) {
-  PyErr_Format(PyExc_TypeError,
-               "intj: argument '%s' is annotated as a %s; got %s", pname,
-               none_ok ? "tensor or None" : "tensor", Py_TYPE(o)->tp_name);
-}
-
-/* `want_size` for a parameter annotated `Argument(ptr_range=True)`: Triton's
+/* `want_size` for a parameter annotated `Arg(ptr_range=True)`: Triton's
  * pointer-range test replaces the storage size.  `hasattr(o, "ptr_range")`
  * first; when it holds, `o.ptr_range() <= 2**31 - 1` decides and the storage
  * is never read, else the storage size does. */
@@ -500,22 +491,6 @@ intj_decode_tensor_checked(const intj_torch_abi *abi, PyObject *o,
     return -1;
   }
   return intj_finish_tensor(abi, dtype, pname, out);
-}
-
-static INTJ_ALWAYS_INLINE int intj_decode_tensor(const intj_torch *t,
-                                                 PyObject *o, int want_size,
-                                                 int none_ok, const char *pname,
-                                                 intj_decoded *out) {
-  if (INTJ_UNLIKELY(!intj_is_tensor(t, o))) {
-    if (none_ok && o == Py_None) {
-      memset(out, 0, sizeof(*out));
-      out->kind = INTJ_VALUE_NONE;
-      return 0;
-    }
-    intj_not_a_tensor(o, pname, none_ok);
-    return -1;
-  }
-  return intj_decode_tensor_checked(&t->abi, o, want_size, pname, out);
 }
 
 static INTJ_ALWAYS_INLINE int intj_decode_argument(const intj_torch *t,

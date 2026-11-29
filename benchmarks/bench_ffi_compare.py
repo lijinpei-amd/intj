@@ -27,7 +27,7 @@ import triton.language as tl
 import tvm_ffi  # pyright: ignore[reportMissingImports]  # optional: apache-tvm-ffi, benchmarks only
 import tvm_ffi.cpp  # pyright: ignore[reportMissingImports]  # optional: apache-tvm-ffi, benchmarks only
 
-from intj import Argument, NEVER, make_launcher
+from intj import NEVER, Arg, make_launcher
 from intj.launcher import module_of
 from bench_launch import bench
 
@@ -190,13 +190,12 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
             spec.loader.exec_module(kernel_module)
             kernel = getattr(kernel_module, f"sweep_kernel_{count}")
             annotation = {
-                f"a{i}": Argument(
+                f"a{i}": Arg(
                     type={
                         "tensor": tl.pointer_type(tl.float32),
                         "int": tl.int32,
                         "float": tl.float32,
-                    }[kind],
-                    specialize=NEVER,
+                    }[kind]
                 )
                 for i, kind in enumerate(kinds)
             }
@@ -218,7 +217,7 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
                     ),
                 )
             )
-            launch = make_launcher(kernel, extra_annotation=annotation)
+            launch = make_launcher(kernel, annotations=annotation, spec_default=NEVER)
             assert launch.__self__.spec_key(0, *args) == (bytes(8), count)
             cases.append(
                 (
@@ -279,14 +278,11 @@ def main(iters: int, batches: int) -> None:
     packed_nop = tvm_ffi.get_global_func("testing.nop")
     intj_launch = make_launcher(empty_kernel)
     annotation = {
-        **{
-            name: Argument(type=tl.pointer_type(tl.float32), specialize=NEVER)
-            for name in ("x", "y", "z")
-        },
-        "n": Argument(type=tl.int32, specialize=NEVER),
-        "a": Argument(type=tl.float32, specialize=NEVER),
+        **{name: Arg(type=tl.pointer_type(tl.float32)) for name in ("x", "y", "z")},
+        "n": Arg(type=tl.int32),
+        "a": Arg(type=tl.float32),
     }
-    intj_mixed = make_launcher(mixed_kernel, extra_annotation=annotation)
+    intj_mixed = make_launcher(mixed_kernel, annotations=annotation, spec_default=NEVER)
     mixed_args = (*tensors, 1, 1.5)
     mixed_converted = (*converted, 1, 1.5)
     other_args = (*(tensor[1:] for tensor in tensors), 7, 2.0)

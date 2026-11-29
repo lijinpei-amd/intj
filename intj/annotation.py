@@ -1,14 +1,24 @@
-"""Argument annotations understood by intj launchers."""
+"""Argument annotations understood by intj launchers.
+
+`make_launcher(annotations={name: Arg(...)}, spec_default=...)` is the only
+source of intj annotations. `resolve_annotations` combines them with the
+kernel signature and Triton's `do_not_specialize*` into one
+`CanonicalAnnotation` per parameter.
+"""
 
 from __future__ import annotations
 
+import ast
 import dataclasses
+import enum
 import inspect
 import struct
+import types
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from . import _imports
+from .errors import UnsupportedKernel
 from .scalar_types import (
     fact_applies,
     fits,
@@ -25,119 +35,45 @@ if TYPE_CHECKING:
     FLOAT_TYPES = (tl.float32,)
 
 
-@dataclasses.dataclass(frozen=True)
-class Fact:
-    """A specialization fact a caller promises in `Assume` or `Exactly`."""
+class Spec(str, enum.Enum):
+    """How one fact of one runtime argument specializes.
 
-
-@dataclasses.dataclass(frozen=True)
-class EqualTo(Fact):
-    """The fact that an integer argument equals `value` (only 1)."""
-
-    value: int
-
-
-@dataclasses.dataclass(frozen=True)
-class Aligned(Fact):
-    """The fact that an argument is divisible by `value` (only 16)."""
-
-    value: int
-
-
-@dataclasses.dataclass(frozen=True)
-class PointerRange(Fact):
-    """The fact that a pointer's storage is under 2 GiB (`value` must be 32).
-
-    `PointerRange(32)` means the whole underlying storage is at most
-    2**31 - 1 bytes, not just a tensor view.
+    `RUNTIME` compiles the fact in when the call's value has it, and keys it;
+    `ASSUME` always compiles it in, a promise unless `verify_annotation=True`;
+    `NEVER` never does. Only `RUNTIME` is keyed.
     """
 
-    value: int
+    RUNTIME = "runtime"
+    ASSUME = "assume"
+    NEVER = "never"
 
 
-def _checked_facts(facts: tuple[Fact, ...], owner: str) -> tuple[Fact, ...]:
-    allowed: dict[type[Fact], int] = {EqualTo: 1, Aligned: 16, PointerRange: 32}
-    for fact in facts:
-        expected = allowed.get(type(fact))
-        if expected is None:
-            raise TypeError(f"intj: {owner} accepts exact built-in Fact instances")
-        value = getattr(fact, "value")
-        if type(value) is not int:
-            raise TypeError("intj: Fact value must be an int")
-        if value != expected:
-            raise ValueError(
-                f"intj: only {type(fact).__name__}({expected}) is supported"
-            )
-    return facts
+class Fact(str, enum.Enum):
+    """A property Triton compiles differently.
 
-
-@dataclasses.dataclass(frozen=True)
-class SpecializationPolicy:
-    """A specialization policy for an `Argument`: `AUTO`, `NEVER`, `Assume` or `Exactly`."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _Auto(SpecializationPolicy):
-    """The type of `AUTO`: retain the applicable Triton specialization."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _Never(SpecializationPolicy):
-    """The type of `NEVER`: omit every specialization fact."""
-
-
-@dataclasses.dataclass(frozen=True, init=False)
-class Assume(SpecializationPolicy):
-    """A specialization that fixes selected facts as caller promises.
-
-    Facts omitted from `Assume` stay `AUTO`.
-
-    Attributes:
-        facts: The assumed facts, in the order given.
+    `ONE`: an integer equal to 1, compiled as a constexpr 1. `DIV16`: an
+    integer or data pointer divisible by 16 (`tt.divisibility = 16`).
+    `RANGE32`: a tensor whose storage is under 2 GiB (`tt.pointer_range =
+    32`). Each value names the `CanonicalAnnotation` field holding its `Spec`.
     """
 
-    facts: tuple[Fact, ...]
-
-    def __init__(self, *facts: Fact) -> None:
-        """Builds the assumption from `facts`.
-
-        Raises:
-            TypeError: A fact is not an exact `EqualTo`, `Aligned` or
-                `PointerRange`, or its value is not an int.
-            ValueError: A fact value is not the one supported (`EqualTo(1)`,
-                `Aligned(16)`, `PointerRange(32)`).
-        """
-        object.__setattr__(self, "facts", _checked_facts(facts, "Assume"))
+    ONE = "equal_to_one"
+    DIV16 = "aligned_16"
+    RANGE32 = "pointer_range_32"
 
 
-@dataclasses.dataclass(frozen=True, init=False)
-class Exactly(SpecializationPolicy):
-    """A specialization that holds exactly the listed facts, as caller promises.
+RUNTIME = Spec.RUNTIME
+ASSUME = Spec.ASSUME
+NEVER = Spec.NEVER
+ONE = Fact.ONE
+DIV16 = Fact.DIV16
+RANGE32 = Fact.RANGE32
 
-    Listed facts are assumed, as in `Assume`; every other fact is `NEVER`. This
-    is what a hand-written `ASTSource` attrs entry states. `Exactly()` is
-    `NEVER`.
+#: The facts' field names, plain strs, in the order every per-fact tuple holds them.
+FACT_NAMES: tuple[str, ...] = tuple(fact.value for fact in Fact)
 
-    Attributes:
-        facts: The assumed facts, in the order given.
-    """
-
-    facts: tuple[Fact, ...]
-
-    def __init__(self, *facts: Fact) -> None:
-        """Builds the specialization from `facts`.
-
-        Raises:
-            TypeError: A fact is not an exact `EqualTo`, `Aligned` or
-                `PointerRange`, or its value is not an int.
-            ValueError: A fact value is not the one supported (`EqualTo(1)`,
-                `Aligned(16)`, `PointerRange(32)`).
-        """
-        object.__setattr__(self, "facts", _checked_facts(facts, "Exactly"))
-
-
-AUTO = _Auto()
-NEVER = _Never()
+#: What an assumed fact compiles as, in `CanonicalAnnotation.facts`.
+_FACT_AMOUNTS = {"equal_to_one": 1, "aligned_16": 16, "pointer_range_32": 32}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -156,78 +92,61 @@ def _normalize_type_field(value: object) -> object:
     return value
 
 
-@dataclasses.dataclass(frozen=True)
-class Annotation:
-    """A per-parameter annotation: the public base of `Argument` and `Constexpr`."""
+def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
+    try:
+        items = dict(cast("Mapping[object, object]", value))
+    except (TypeError, ValueError):
+        items = None
+    if items is None or not all(
+        type(fact) is Fact and type(spec) is Spec for fact, spec in items.items()
+    ):
+        raise TypeError(
+            "intj: Arg spec must map ONE, DIV16 or RANGE32 to RUNTIME, ASSUME or NEVER"
+        )
+    return tuple((fact, cast(Spec, items[fact])) for fact in Fact if fact in items)
 
 
-@dataclasses.dataclass(frozen=True)
-class Argument(Annotation):
-    """An annotation of an ordinary (non-constexpr) kernel parameter.
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Arg:
+    """An intj annotation of one kernel parameter, given in `annotations=`.
 
-    Every field is optional; `UNSET` fields come from the parameter's other
-    annotation source or keep Triton's behavior.
+    Every field is optional. The kernel signature decides whether the
+    parameter is a `tl.constexpr` or a runtime one: `spec` and `ptr_range`
+    apply to a runtime parameter, `power_of_two_or_zero` to a constexpr, and
+    one given for the other kind raises `ValueError` at `check()`.
 
     Attributes:
-        type: A dtype, pointer type, `None`, or a nonempty sequence of them as an
-            allowlist; `AUTO` or `UNSET` retains Triton's inference.
-        specialize: `AUTO`, `NEVER`, `Assume(...)` or `Exactly(...)`.
-        value: A value baked into the launcher, removing the parameter from
-            the public call.
+        type: A dtype, pointer type or `None`, or a nonempty sequence of them
+            as an allowlist (`INT_TYPES`); `UNSET` keeps Triton's inference.
+            Refused on a parameter with a Triton type annotation.
+        spec: Each listed fact's `Spec`. Given as a mapping, stored as
+            `((fact, spec), ...)` in `Fact` order. An unlisted fact takes
+            `spec_default` if the type can hold it, else `NEVER`.
+        value: A value baked into the module, removing the parameter from the
+            call.
         ptr_range: Measures a passed tensor's pointer range as Triton does:
-            when the tensor has a `ptr_range` attribute, `ptr_range()` decides
-            the range instead of the storage size. Off by default, which saves
-            an attribute lookup per tensor and call.
+            `ptr_range()` when the tensor has one, else its storage size. Off by
+            default, which saves an attribute lookup per tensor and call.
+        power_of_two_or_zero: Promises an integer that is 0 or +-2**k, keyed in
+            one byte.
 
     Raises:
-        TypeError: `specialize` has the wrong type, `ptr_range` is not a bool,
-            or `value` is unhashable.
+        TypeError: `spec` does not map `Fact`s to `Spec`s, a flag is not a
+            bool, or `value` is unhashable.
         ValueError: `type` is an empty sequence.
     """
 
     type: Any = UNSET
-    specialize: SpecializationPolicy | _Unset = UNSET
+    spec: Mapping[Fact, Spec] | tuple[tuple[Fact, Spec], ...] = ()
     value: object = UNSET
     ptr_range: bool = False
+    power_of_two_or_zero: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "type", _normalize_type_field(self.type))
+        object.__setattr__(self, "spec", _spec_items(self.spec))
         if not isinstance(cast(object, self.ptr_range), bool):
             raise TypeError("intj: ptr_range must be bool")
-        if not isinstance(
-            cast(object, self.specialize), (SpecializationPolicy, _Unset)
-        ):
-            raise TypeError(
-                "intj: specialize must be AUTO, NEVER, Assume(...) or Exactly(...)"
-            )
-        if self.value is not UNSET:
-            hash(self.value)
-
-
-@dataclasses.dataclass(frozen=True)
-class Constexpr(Annotation):
-    """An annotation of a constexpr kernel parameter.
-
-    Attributes:
-        type: A dtype, `None`, or a nonempty sequence of them; a typed constexpr
-            selects the smallest fitting type.
-        power_of_two_or_zero: Promises an integer that is zero or +-2**k, keyed
-            in one byte.
-        value: A value baked into the launcher, removing the parameter from
-            the public call.
-
-    Raises:
-        TypeError: `power_of_two_or_zero` is not a bool, or `value` is
-            unhashable.
-        ValueError: `type` is an empty sequence.
-    """
-
-    type: Any = UNSET
-    power_of_two_or_zero: bool = False
-    value: object = UNSET
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "type", _normalize_type_field(self.type))
         if not isinstance(cast(object, self.power_of_two_or_zero), bool):
             raise TypeError("intj: power_of_two_or_zero must be bool")
         if self.value is not UNSET:
@@ -261,23 +180,20 @@ class CacheKeyField:
     offset: int = -1
 
 
-#: The specialization facts, in the order every per-fact tuple holds them.
-FACT_NAMES = ("equal_to_one", "aligned_16", "pointer_range_32")
-
-
 @dataclasses.dataclass(frozen=True)
 class CanonicalAnnotation:
-    """The merged, validated annotation of one parameter, as keyed and rendered.
+    """The resolved, validated annotation of one parameter, as keyed and rendered.
 
-    `equal_to_one`, `aligned_16` and `pointer_range_32` each hold `"auto"`,
-    `"never"` or `"assume"`.
+    `equal_to_one`, `aligned_16` and `pointer_range_32` each hold the fact's
+    `Spec`. A fact the type cannot hold is `NEVER`, and so is each of a
+    constexpr's.
     """
 
     kind: str
     types: tuple[str | None, ...] | None
-    equal_to_one: str
-    aligned_16: str
-    pointer_range_32: str
+    equal_to_one: Spec
+    aligned_16: Spec
+    pointer_range_32: Spec
     facts: tuple[tuple[str, int], ...]
     power_of_two_or_zero: bool
     baked_value: tuple[object, ...]
@@ -288,18 +204,12 @@ class CanonicalAnnotation:
     #: the type comes from a Triton annotation (`x: float`): values convert
     #: the way Triton's launcher extracts them
     triton_typed: bool = False
-    #: annotated `torch.Tensor` / `tl.tensor`: only a tensor is accepted, keyed
-    #: as an unannotated tensor (Triton ignores these annotations)
-    tensor_only: bool = False
-    #: annotated `torch.Tensor | None` (or `tl.tensor`): a tensor or None, each
-    #: keyed as unannotated; implies `tensor_only`
-    none_ok: bool = False
-    #: `Argument(ptr_range=True)`: a tensor's `ptr_range()`, when it has one,
+    #: `Arg(ptr_range=True)`: a tensor's `ptr_range()`, when it has one,
     #: decides its pointer range
     ptr_range: bool = False
 
-    def fact_modes(self) -> tuple[tuple[str, str], ...]:
-        """Returns each fact's `(name, mode)`, in `FACT_NAMES` order."""
+    def fact_modes(self) -> tuple[tuple[str, Spec], ...]:
+        """Returns each fact's `(name, Spec)`, in `FACT_NAMES` order."""
         return tuple(
             zip(FACT_NAMES, (self.equal_to_one, self.aligned_16, self.pointer_range_32))
         )
@@ -361,11 +271,11 @@ _OPTIONAL_TENSOR_NAMES = frozenset(
 )
 
 
-def _tensor_annotation(value: object) -> str | None:
-    """Classifies a tensor annotation, given as an object or a postponed string.
+def _is_tensor_hint(value: object) -> bool:
+    """Whether an annotation, an object or a postponed string, is a tensor hint.
 
-    Returns "tensor" for `torch.Tensor` / `tl.tensor`, "optional" for either
-    `| None` (`Optional[...]`, `Union[..., None]`), and None otherwise.
+    `torch.Tensor`, `tl.tensor`, or either `| None` (`Optional[...]`,
+    `Union[..., None]`): Triton ignores these, and so does intj.
     """
     import sys
     import types
@@ -374,107 +284,18 @@ def _tensor_annotation(value: object) -> str | None:
     _imports.ensure_triton_imported()
     if type(value) is str:
         text = "".join(value.split()).replace("typing.", "")
-        if text in _TENSOR_NAMES:
-            return "tensor"
-        return "optional" if text in _OPTIONAL_TENSOR_NAMES else None
+        return text in _TENSOR_NAMES or text in _OPTIONAL_TENSOR_NAMES
     torch = sys.modules.get("torch")
     tensor = _imports.tl.tensor
     classes = (tensor,) if torch is None else (tensor, torch.Tensor)
     if any(value is cls for cls in classes):
-        return "tensor"
-    # `X | None` is a types.UnionType from Python 3.10 on
-    unions = (typing.Union, getattr(types, "UnionType", typing.Union))
-    if typing.get_origin(value) in unions:
+        return True
+    if typing.get_origin(value) in (typing.Union, types.UnionType):
         args = typing.get_args(value)
         if len(args) == 2 and type(None) in args:
             other = args[0] if args[1] is type(None) else args[1]
-            if any(other is cls for cls in classes):
-                return "optional"
-    return None
-
-
-def _annotation_source(value: object, name: str) -> Argument | Constexpr | None:
-    """Returns the `Argument` or `Constexpr` a raw annotation means, or None.
-
-    Raises:
-        ValueError: The annotation is not one intj understands.
-    """
-    _imports.ensure_triton_imported()
-    if value is inspect.Parameter.empty:
-        return None
-    if type(value) is Argument or type(value) is Constexpr:
-        return value
-    if value is _imports.tl.constexpr:
-        return Constexpr()
-    if value is int or (type(value) is str and value == "int"):
-        return Argument(type=_imports.tl.int32)
-    if value is None or isinstance(value, _imports.tl.dtype):
-        return Argument(type=value)
-    raise ValueError(f"intj: parameter {name!r} has unsupported annotation {value!r}")
-
-
-def _merge_field(
-    name: str, field: str, left: object, right: object, *, kind: str = "argument"
-) -> object:
-    """Merges one field from two annotation sources; `UNSET` defers to the other.
-
-    Raises:
-        ValueError: Both sources set the field to different values.
-    """
-    if left is UNSET:
-        return right
-    if right is UNSET:
-        return left
-    if field == "type":
-        equal = _canonical_types(left, kind) == _canonical_types(right, kind)
-    elif field == "value" and left is not UNSET and right is not UNSET:
-        equal = type(left) is type(right) and (
-            struct.pack(">d", left) == struct.pack(">d", right)
-            if type(left) is float
-            else left == right
-        )
-    else:
-        equal = left == right
-    if not equal:
-        raise ValueError(f"intj: parameter {name!r} has conflicting {field}")
-    return left
-
-
-_FACT_CLASSES: dict[type[Fact], tuple[str, int]] = {
-    EqualTo: ("equal_to_one", 1),
-    Aligned: ("aligned_16", 16),
-    PointerRange: ("pointer_range_32", 32),
-}
-
-
-def _specialization_modes(value: object) -> tuple[object, object, object]:
-    """Returns the per-fact modes of a `specialize` field, in `FACT_NAMES` order.
-
-    Each mode is `"auto"`, `"never"`, `"assume"` or `UNSET`.
-    """
-    if value is UNSET:
-        return (UNSET, UNSET, UNSET)
-    if type(value) is _Auto:
-        return ("auto", "auto", "auto")
-    if type(value) is _Never:
-        return ("never", "never", "never")
-    if type(value) is not Assume and type(value) is not Exactly:
-        raise ValueError("intj: unsupported specialization")
-    # Exactly's unlisted facts are NEVER; Assume's stay unset, for AUTO
-    unlisted = "never" if type(value) is Exactly else UNSET
-    modes: list[object] = [unlisted, unlisted, unlisted]
-    for fact in value.facts:
-        detail = _FACT_CLASSES.get(type(fact))
-        if detail is None:
-            raise TypeError(
-                f"intj: {type(value).__name__} accepts exact built-in Fact instances"
-            )
-        field, expected = detail
-        actual = getattr(fact, "value")
-        if type(actual) is not int or actual != expected:
-            raise ValueError(f"intj: unsupported {field} fact")
-        modes[FACT_NAMES.index(field)] = "assume"
-    return tuple(modes)  # type: ignore[return-value]
+            return any(other is cls for cls in classes)
+    return False
 
 
 def _type_name(value: object, kind: str, *, element: bool = False) -> str | None:
@@ -511,246 +332,331 @@ def _type_name(value: object, kind: str, *, element: bool = False) -> str | None
 
 
 def _canonical_types(value: object, kind: str) -> tuple[str | None, ...] | None:
-    if value is UNSET or value is AUTO:
+    if value is UNSET:
         return None
-    choices = value if isinstance(value, tuple) else (value,)
-    if any(choice is AUTO for choice in choices):
-        raise ValueError("intj: AUTO is not allowed inside a type sequence")
+    choices = (
+        cast("tuple[object, ...]", value) if isinstance(value, tuple) else (value,)
+    )
     names = {_type_name(choice, kind) for choice in choices}
     return tuple(sorted(names, key=lambda name: (name is not None, name or "")))
 
 
-def _assumed(modes: Sequence[object]) -> tuple[tuple[str, int], ...]:
-    return tuple(
-        fact for fact, mode in zip(_FACT_CLASSES.values(), modes) if mode == "assume"
-    )
+def check_signature(jit_func: Any) -> None:
+    """Refuses an intj annotation written in the kernel signature.
+
+    An `Arg`, evaluated or a postponed `Arg(...)` call, or `None` (intj's old
+    inline shorthand). It runs before anything reads Triton's own reading of
+    the signature, which takes any annotation whose text holds "constexpr"
+    (`Arg(value='constexpr')`) for `tl.constexpr`. A postponed call is
+    recognized through the kernel's globals, an imported alias included,
+    without being evaluated.
+
+    Raises:
+        UnsupportedKernel: A parameter is annotated so; intj annotations go in
+            `make_launcher(annotations=...)`.
+    """
+    fn = getattr(jit_func, "fn", None)
+    namespace = cast("Mapping[str, object]", getattr(fn, "__globals__", {}))
+    for param in jit_func.params:
+        raw = param._param.annotation
+        if _is_inline_intj(raw, namespace):
+            raise UnsupportedKernel(
+                f"intj: parameter {param.name!r} is annotated {raw!r} in the kernel "
+                "signature; intj annotations go in "
+                f"make_launcher(annotations={{{param.name!r}: Arg(...)}})"
+            )
 
 
-def _never(name: str, field: str, mode: object) -> str:
-    # a decorator flag's NEVER: AUTO, Triton's own behavior, takes it
-    if mode == "assume":
-        raise ValueError(f"intj: parameter {name!r} has conflicting {field}")
-    return "never"
+_MISSING = object()
 
 
-def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by launcher
-    jit_func: Any, extra_annotation: Mapping[str, object] | None
+def _is_inline_intj(raw: object, namespace: Mapping[str, object]) -> bool:
+    if raw is None or type(raw) is Arg:
+        return True
+    if type(raw) is not str:
+        return False
+    try:
+        node = ast.parse(raw.strip(), mode="eval").body
+    except SyntaxError:
+        return False
+    if isinstance(node, ast.Constant):
+        return node.value is None
+    if not isinstance(node, ast.Call):
+        return False
+    func, path = node.func, []
+    while isinstance(func, ast.Attribute):
+        path.append(func.attr)
+        func = func.value
+    if not isinstance(func, ast.Name):
+        return False
+    # follow module attributes only: nothing is called or evaluated
+    found: object = namespace.get(func.id, _MISSING)
+    for attr in reversed(path):
+        if not isinstance(found, types.ModuleType):
+            found = _MISSING
+            break
+        found = getattr(found, attr, _MISSING)
+    if found is _MISSING:  # not resolvable here: go by the spelling
+        return (path[0] if path else func.id) == "Arg"
+    return found is Arg
+
+
+def resolve_annotations(
+    jit_func: Any,
+    annotations: Mapping[str, Arg] | None,
+    spec_default: Spec = Spec.RUNTIME,
 ) -> tuple[ResolvedParam, ...]:
-    """Merges each parameter's inline and extra annotations and validates them.
+    """Resolves each kernel parameter's annotation.
 
     Args:
         jit_func: The Triton `JITFunction`.
-        extra_annotation: Annotations by parameter name, merged field by field
-            with the inline ones.
+        annotations: `Arg`s by parameter name, as `make_launcher` takes them;
+            `check()` has already refused any value that is not an `Arg`.
+        spec_default: `RUNTIME` or `NEVER`: the `Spec` of each fact that a
+            runtime parameter's type can hold and nothing else decides.
 
     Returns:
         One `ResolvedParam` per kernel parameter, in signature order.
 
     Raises:
-        ValueError: An unknown parameter name, an unsupported annotation, or a
-            conflicting or impossible combination of fields.
+        UnsupportedKernel: An `Arg` or `None` is written in the kernel signature.
+        ValueError: An unknown parameter name, an unsupported signature
+            annotation, a field for the other kind of parameter, or a
+            conflicting or impossible combination.
     """
     _imports.ensure_triton_imported()
-    extra = extra_annotation or {}
-    unknown = set(extra) - {param.name for param in jit_func.params}
+    check_signature(jit_func)
+    given = dict(annotations or {})
+    unknown = set(given) - {param.name for param in jit_func.params}
     if unknown:
+        raise ValueError(f"intj: unknown annotations parameter(s) {sorted(unknown)}")
+    return tuple(
+        _resolve_param(index, param, given.get(param.name, Arg()), spec_default)
+        for index, param in enumerate(jit_func.params)
+    )
+
+
+def _resolve_param(
+    index: int, param: Any, arg: Arg, spec_default: Spec
+) -> ResolvedParam:
+    """Resolves one parameter: its kind and Triton type from the signature, then `arg`."""
+    name = cast(str, param.name)
+    # the type Triton's binder stamps on the argument: `int`, `bool`, `float`,
+    # `tl.int64`, `"tl.int64"`, pointer types, ... -- whatever it recognizes
+    triton_type = cast(str, param.annotation_type)
+    kind = "constexpr" if param.is_constexpr else "argument"
+    if kind == "argument" and not triton_type:
+        _check_signature_hint(param._param.annotation, name)
+    if kind == "constexpr" and (arg.spec or arg.ptr_range):
+        field = "spec" if arg.spec else "ptr_range"
         raise ValueError(
-            f"intj: unknown extra_annotation parameter(s) {sorted(unknown)}"
+            f"intj: parameter {name!r} is a tl.constexpr; Arg({field}=...) "
+            "applies to runtime parameters"
         )
-    resolved: list[ResolvedParam] = []
-    for index, param in enumerate(jit_func.params):
-        name = param.name
-        raw = param._param.annotation
-        # The type Triton's binder stamps on the argument: `int`, `bool`, `float`,
-        # `tl.int64`, `"tl.int64"`, pointer types, ... -- whatever it recognizes.
-        triton_type = cast(str, param.annotation_type)
-        tensor_kinds: set[str] = set()
-        if triton_type:
-            inline = Argument(type=_imports.tl.str_to_ty(triton_type, None))
-        elif (tensor_kind := _tensor_annotation(raw)) is not None:
-            inline = None
-            tensor_kinds.add(tensor_kind)
-        else:
-            # Preserve Triton's legacy constexpr strings, including postponed annotations.
-            inline = _annotation_source(
-                _imports.tl.constexpr
-                if isinstance(raw, str) and param.is_constexpr
-                else raw,
-                name,
-            )
-        other = None
-        if name in extra and (tensor_kind := _tensor_annotation(extra[name])):
-            tensor_kinds.add(tensor_kind)
-        elif name in extra:
-            other = _annotation_source(extra[name], name)
-        if len(tensor_kinds) > 1:
-            raise ValueError(
-                f"intj: parameter {name!r} has conflicting tensor annotations"
-            )
-        tensor_only = bool(tensor_kinds)
-        none_ok = tensor_kinds == {"optional"}
-        if inline is not None and other is not None and type(inline) is not type(other):
-            raise ValueError(f"intj: parameter {name!r} has conflicting kind")
-        kind = "constexpr" if type(inline or other) is Constexpr else "argument"
-        if kind == "constexpr":
-            left = inline if inline is not None else Constexpr()
-            right = other if other is not None else Constexpr()
-            assert isinstance(left, Constexpr) and isinstance(right, Constexpr)
-            raw_type = _merge_field(name, "type", left.type, right.type, kind=kind)
-            baked = _merge_field(name, "value", left.value, right.value)
-            power = left.power_of_two_or_zero or right.power_of_two_or_zero
-            modes = ("auto", "auto", "auto")
-            ptr_range = False
-        else:
-            left = inline if inline is not None else Argument()
-            right = other if other is not None else Argument()
-            assert isinstance(left, Argument) and isinstance(right, Argument)
-            raw_type = _merge_field(name, "type", left.type, right.type, kind=kind)
-            baked = _merge_field(name, "value", left.value, right.value)
-            ptr_range = left.ptr_range or right.ptr_range
-            left_modes = _specialization_modes(left.specialize)
-            right_modes = _specialization_modes(right.specialize)
-            modes = tuple(
-                _merge_field(name, field, a, b)
-                for field, a, b in zip(FACT_NAMES, left_modes, right_modes)
-            )
-            if param.do_not_specialize:
-                # Triton's specialize=False suppresses the pointer-range attribute too.
-                modes = tuple(
-                    _never(name, field, mode) for field, mode in zip(FACT_NAMES, modes)
-                )
-            if param.do_not_specialize_on_alignment:
-                modes = (modes[0], _never(name, "aligned_16", modes[1]), modes[2])
-            modes = tuple("auto" if mode is UNSET else mode for mode in modes)
-            if triton_type and modes[0] == "auto":
-                # Triton's binder replaces the specialized type of a type-annotated
-                # parameter with the annotation: `("i32",) + specialize_impl(...)[1:]`
-                # keeps divisibility but never folds 1 into a constexpr.
-                modes = ("never",) + modes[1:]
-            power = False
-        types = _canonical_types(raw_type, kind)
-        if tensor_only and (
-            kind != "argument"
-            or baked is not UNSET
-            or types is not None
-            and not all(is_pointer(ty) for ty in types)
+    if kind == "argument" and arg.power_of_two_or_zero:
+        raise ValueError(
+            f"intj: parameter {name!r} is a runtime parameter; "
+            "Arg(power_of_two_or_zero=...) applies to tl.constexpr parameters"
+        )
+    if triton_type and arg.type is not UNSET:
+        raise ValueError(
+            f"intj: parameter {name!r} has the Triton type {triton_type}; "
+            "Arg(type=...) cannot replace it"
+        )
+    raw_type = _imports.tl.str_to_ty(triton_type, None) if triton_type else arg.type
+    types = _canonical_types(raw_type, kind)
+    baked = arg.value
+    power = arg.power_of_two_or_zero
+    if power and types is not None and not all(is_integer(ty) for ty in types):
+        raise ValueError(
+            f"intj: parameter {name!r} power_of_two_or_zero needs an integer type"
+        )
+    tag = () if baked is UNSET else canonical_value(baked)
+    if baked is not UNSET:
+        types = _baked_types(name, kind, types, baked)
+        if power and (
+            type(baked) is not int or not (baked == 0 or abs(baked).bit_count() == 1)
         ):
             raise ValueError(
-                f"intj: parameter {name!r} is annotated as a tensor; it cannot also "
-                "be a constexpr, a non-pointer type or baked"
+                f"intj: parameter {name!r} baked value is not a power of two or zero"
             )
-        if power and types is not None and not all(is_integer(ty) for ty in types):
-            raise ValueError(
-                f"intj: parameter {name!r} power_of_two_or_zero needs an integer type"
-            )
-        tag = () if baked is UNSET else canonical_value(baked)
-        if baked is not UNSET:
+    modes = (
+        (Spec.NEVER, Spec.NEVER, Spec.NEVER)  # no fact applies to a constexpr
+        if kind == "constexpr"
+        else _resolve_modes(
+            name,
+            _fixed_facts(param, triton_type),
+            types,
+            dict(cast("tuple[tuple[Fact, Spec], ...]", arg.spec)),
+            spec_default,
+            baked,
+            arg.ptr_range,
+        )
+    )
+    facts = tuple(
+        (field, _FACT_AMOUNTS[field])
+        for field, mode in zip(FACT_NAMES, modes)
+        if mode is Spec.ASSUME
+    )
+    annotation = CanonicalAnnotation(
+        kind,
+        types,
+        *modes,
+        facts,
+        power,
+        tag,
+        triton_typed=bool(triton_type),
+        ptr_range=arg.ptr_range,
+    )
+    return ResolvedParam(name, index, annotation, baked)
+
+
+def _check_signature_hint(raw: object, name: str) -> None:
+    """Accepts a runtime parameter's unannotated or tensor-hinted signature.
+
+    `check_signature` has already refused an intj annotation there.
+
+    Raises:
+        ValueError: Any other annotation Triton does not type.
+    """
+    if raw is inspect.Parameter.empty or _is_tensor_hint(raw):
+        return
+    raise ValueError(f"intj: parameter {name!r} has unsupported annotation {raw!r}")
+
+
+def _fixed_facts(param: Any, triton_type: str) -> dict[str, str]:
+    """Returns the facts Triton fixes at NEVER for a runtime parameter, each with why."""
+    fixed: dict[str, str] = {}
+    if triton_type:
+        # Triton's binder keeps a typed parameter's annotated type and never
+        # folds 1: `("i32",) + specialize_impl(...)[1:]`
+        fixed["equal_to_one"] = f"its Triton type {triton_type}"
+    if param.do_not_specialize_on_alignment:
+        fixed["aligned_16"] = "do_not_specialize_on_alignment"
+    if param.do_not_specialize:  # specialize=False drops the pointer range too
+        fixed.update(dict.fromkeys(FACT_NAMES, "do_not_specialize"))
+    return fixed
+
+
+def _baked_types(
+    name: str, kind: str, types: tuple[str | None, ...] | None, baked: object
+) -> tuple[str | None, ...] | None:
+    """Returns the type a baked value fixes.
+
+    A runtime value is checked as `verify_annotation` checks a passed one: one
+    declared type, range included; else the type Triton infers, which a union
+    must list (any float is an fp32). A typed constexpr takes the narrowest
+    declared type that fits.
+
+    Raises:
+        ValueError: The value fits no allowed type, or is a pointer.
+    """
+    if kind == "constexpr":
+        if types is None:
             if (
-                kind == "constexpr"
-                and types is None
-                and not isinstance(baked, (_imports.tl.dtype, _imports.JITFunction))
+                not isinstance(baked, (_imports.tl.dtype, _imports.JITFunction))
                 and type(baked) is not str
             ):
                 inferred_type(baked)  # Enforce Triton's scalar integer domain.
-            if kind == "argument":
-                # Checked as verify_annotation checks a passed value: one declared
-                # type, range included; else the type Triton infers, which a
-                # union must list (any float is an fp32).
-                inferred = inferred_type(baked)
-                if types is None or len(types) != 1:
-                    if types is not None and inferred not in types:
-                        raise ValueError(
-                            f"intj: parameter {name!r} baked value has no allowed type"
-                        )
-                    types = (inferred,)
-                elif is_pointer(types[0]):
-                    raise ValueError(
-                        f"intj: parameter {name!r} cannot bake a pointer value"
-                    )
-                elif not fits(baked, types[0]):
-                    raise ValueError(
-                        f"intj: parameter {name!r} baked value does not fit type"
-                    )
-            elif types is not None:
-                matching = [ty for ty in types if fits(baked, ty)]
-                if not matching:
-                    raise ValueError(
-                        f"intj: parameter {name!r} baked value does not fit type"
-                    )
-                types = (min(matching, key=narrowness),)
-        if power:
-            if baked is not UNSET and (
-                type(baked) is not int
-                or not (baked == 0 or abs(baked).bit_count() == 1)
-            ):
-                raise ValueError(
-                    f"intj: parameter {name!r} baked value is not a power of two or zero"
-                )
-        assumed = _assumed(modes)
-        if kind == "argument":
-            branches = types if types is not None else ("i32", "*fp32")
-            for field, _ in assumed:
-                if not any(fact_applies(branch, field) for branch in branches):
-                    raise ValueError(f"intj: parameter {name!r} has dead {field} fact")
-            if ptr_range and (
-                modes[2] == "never"
-                or baked is not UNSET
-                or not any(
-                    fact_applies(branch, "pointer_range_32") for branch in branches
-                )
-            ):
-                raise ValueError(
-                    f"intj: parameter {name!r} has dead ptr_range: it needs a passed "
-                    "pointer whose pointer_range_32 fact is not NEVER"
-                )
-            for branch in branches:
-                if (
-                    branch is not None
-                    and fact_applies(branch, "equal_to_one")
-                    and fact_applies(branch, "aligned_16")
-                    and modes[0] == modes[1] == "assume"
-                ):
-                    raise ValueError(
-                        f"intj: parameter {name!r} has impossible {branch} branch"
-                    )
-            if baked is not UNSET:
-                assert types is not None
-                for field, _ in assumed:
-                    if fact_applies(types[0], field) and (
-                        field == "equal_to_one"
-                        and baked != 1
-                        or field == "aligned_16"
-                        and cast(int, baked) % 16 != 0
-                    ):
-                        raise ValueError(
-                            f"intj: parameter {name!r} baked value violates {field}"
-                        )
-            if baked is not UNSET:
-                assert types is not None
-                # As Triton specializes a passed int: 1 folds into a constexpr, and a
-                # multiple of 16 (0 and negatives too) is divisible by 16. What the
-                # decorator flags or a Triton type annotation turn off is NEVER already.
-                one, aligned, pointer_range = modes
-                if one == "auto" and fact_applies(types[0], "equal_to_one"):
-                    one = "assume" if baked == 1 else "never"
-                if aligned == "auto" and fact_applies(types[0], "aligned_16"):
-                    divisible = one != "assume" and cast(int, baked) % 16 == 0
-                    aligned = "assume" if divisible else "never"
-                modes = (one, aligned, pointer_range)
-                assumed = _assumed(modes)
-        annotation = CanonicalAnnotation(
-            kind,
-            types,
-            cast(str, modes[0]),
-            cast(str, modes[1]),
-            cast(str, modes[2]),
-            assumed,
-            power,
-            tag,
-            triton_typed=bool(triton_type) and kind == "argument",
-            tensor_only=tensor_only,
-            none_ok=none_ok,
-            ptr_range=ptr_range,
+            return None
+        matching = [ty for ty in types if fits(baked, ty)]
+        if not matching:
+            raise ValueError(f"intj: parameter {name!r} baked value does not fit type")
+        return (min(matching, key=narrowness),)
+    inferred = inferred_type(baked)
+    if types is None or len(types) != 1:
+        if types is not None and inferred not in types:
+            raise ValueError(
+                f"intj: parameter {name!r} baked value has no allowed type"
+            )
+        return (inferred,)
+    if is_pointer(types[0]):
+        raise ValueError(f"intj: parameter {name!r} cannot bake a pointer value")
+    if not fits(baked, types[0]):
+        raise ValueError(f"intj: parameter {name!r} baked value does not fit type")
+    return types
+
+
+def _resolve_modes(
+    name: str,
+    fixed: Mapping[str, str],
+    types: tuple[str | None, ...] | None,
+    entries: Mapping[Fact, Spec],
+    spec_default: Spec,
+    baked: object,
+    ptr_range: bool,
+) -> tuple[Spec, Spec, Spec]:
+    """Resolves a runtime parameter's facts, in `FACT_NAMES` order.
+
+    A `fixed` fact, or one the type cannot hold, is NEVER; any other takes
+    its `spec` entry, else `spec_default`. A baked value then decides each
+    `RUNTIME` fact it can hold.
+
+    Raises:
+        ValueError: An entry names a fact the type cannot hold, or sets a fixed
+            fact to anything but NEVER; a dead `ptr_range`; ONE and DIV16 both
+            assumed on an integer; or a baked value breaking an assumed fact.
+    """
+    # untyped, a value may be an integer or a pointer: every fact applies; an
+    # allowlist holds a fact if one of its types does
+    branches = types if types is not None else ("i32", "*fp32")
+    holds = {
+        field: any(fact_applies(branch, field) for branch in branches)
+        for field in FACT_NAMES
+    }
+    for fact, spec in entries.items():
+        if not holds[fact.value]:
+            raise ValueError(
+                f"intj: parameter {name!r}: {fact.name} does not apply to "
+                f"type {list(branches)}"
+            )
+        if fact.value in fixed and spec is not Spec.NEVER:
+            raise ValueError(
+                f"intj: parameter {name!r}: {fixed[fact.value]} fixes "
+                f"{fact.name} at NEVER; {spec.name} is refused"
+            )
+    # the default fills only the facts the type can hold and Triton leaves
+    # open; an entry for any other fact can only be NEVER, checked above
+    one, aligned, pointer_range = (
+        entries.get(
+            Fact(field),
+            spec_default if holds[field] and field not in fixed else Spec.NEVER,
         )
-        resolved.append(ResolvedParam(name, index, annotation, baked))
-    return tuple(resolved)
+        for field in FACT_NAMES
+    )
+    if ptr_range and (
+        pointer_range is Spec.NEVER
+        or baked is not UNSET
+        or not holds["pointer_range_32"]
+    ):
+        raise ValueError(
+            f"intj: parameter {name!r} has dead ptr_range: it needs a passed "
+            "pointer whose RANGE32 is not NEVER"
+        )
+    for branch in branches:
+        if (
+            one is Spec.ASSUME
+            and aligned is Spec.ASSUME
+            and fact_applies(branch, "equal_to_one")
+            and fact_applies(branch, "aligned_16")
+        ):
+            raise ValueError(f"intj: parameter {name!r} has impossible {branch} branch")
+    if baked is not UNSET:
+        assert types is not None
+        ty, number = types[0], cast(int, baked)
+        if one is Spec.ASSUME and fact_applies(ty, "equal_to_one") and baked != 1:
+            raise ValueError(
+                f"intj: parameter {name!r} baked value violates equal_to_one"
+            )
+        if aligned is Spec.ASSUME and fact_applies(ty, "aligned_16") and number % 16:
+            raise ValueError(
+                f"intj: parameter {name!r} baked value violates aligned_16"
+            )
+        # as Triton specializes a passed int: 1 folds into a constexpr, and a
+        # multiple of 16 (0 and negatives too) is divisible by 16
+        if one is Spec.RUNTIME and fact_applies(ty, "equal_to_one"):
+            one = Spec.ASSUME if baked == 1 else Spec.NEVER
+        if aligned is Spec.RUNTIME and fact_applies(ty, "aligned_16"):
+            divisible = one is not Spec.ASSUME and number % 16 == 0
+            aligned = Spec.ASSUME if divisible else Spec.NEVER
+    return one, aligned, pointer_range
