@@ -25,7 +25,9 @@ or `only-new`; it exits 1 on `changed` or `only-new`.
 `python tests/render_dump.py OLD NEW --expect FILE --inventory FILE` checks a
 planned change instead. The inventory lists every file the parent's capture
 must hold, verified apart from the comparison (two capture runs agree); OLD
-must hold exactly those and NEW exactly their planned successors. FILE defines `expected(name, old_lines) -> new_lines` (raising
+must hold exactly those and NEW exactly their planned successors. FILE may
+define `expected_added(name) -> new_lines` to check a planned addition's
+content too. FILE defines `expected(name, old_lines) -> new_lines` (raising
 `ValueError` where a planned hunk does not apply as planned), `REMOVED`, the
 exact names of the files deleted tests leave behind (established by a capture
 run of only those tests, not read from OLD), and `ONLY_OLD`, regexes every
@@ -435,6 +437,18 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
     if added:
         counts["added"] = len(added)
     errors = _empty_files(old, new)
+    expected_added = getattr(expect, "expected_added", None)
+    for name in sorted(added):
+        if expected_added is None:
+            continue
+        try:
+            want = expected_added(name)
+        except ValueError as error:
+            errors.append(f"unexpected {name}: plan does not apply: {error}")
+            continue
+        got = lines(new / name)
+        if want != got:
+            errors.append(f"unexpected {name}: {_first_difference(want, got)}")
     for target, name in sorted(sources.items()):
         got = lines(new / target)
         try:

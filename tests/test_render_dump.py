@@ -270,6 +270,10 @@ def expected(name, old):
 
 def rename(name):
     return {renames!r}.get(name, name)
+
+
+def expected_added(name):
+    return ["n"]
 """
 
 
@@ -304,6 +308,14 @@ def rename(name):
             "added=1",
         ),
         ({}, {"keep.c": ["a", "B"]}, {"added": ("new.c",)}, 1, "missing-added new.c"),
+        # a planned addition whose content is not the planned one
+        (
+            {},
+            {"keep.c": ["a", "B"], "new.c": ["x"]},
+            {"added": ("new.c",)},
+            1,
+            "unexpected new.c",
+        ),
         # both captures lost the same kept file: the parent inventory still has it
         ({"also.c": None}, {"keep.c": ["a", "B"]}, {}, 1, "missing-old also.c"),
         # OLD holds a file the parent inventory does not
@@ -319,6 +331,7 @@ def rename(name):
         "duplicate-target",
         "planned-addition",
         "missing-addition",
+        "wrong-addition",
         "paired-omission",
         "extra-old",
     ],
