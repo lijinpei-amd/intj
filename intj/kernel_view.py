@@ -16,10 +16,15 @@ view of the kernel, and of each JIT function the kernel reaches:
   does (a closure shadows the module) and walks each callee through its view,
   the callee's key before its globals.
 
-`ast_source_type()` compiles with Triton's own code generator, which routes the
-callee it compiles through the same view. The values a kernel reads stay the
-user's objects: the capture scope is Triton's, so a `constexpr_function` that
-compares a JIT function sees what Triton shows it.
+`ast_source_type()` compiles with Triton's own code generator. One invariant
+bounds what changes: a function compiles differently from native Triton only if
+the check walked it, which put its key in the hash and its globals under the
+refusal. A callee the walk made a view of compiles from that view. Any other
+callee (one reached through `getattr`, a local alias or an argument) compiles
+as native Triton compiles it, so a tensor-hinted one fails as it does in Triton.
+The values a kernel reads stay the user's objects: the capture scope is
+Triton's, so a `constexpr_function` that compares a JIT function sees what
+Triton shows it.
 """
 
 from __future__ import annotations
@@ -47,6 +52,13 @@ class _Views:
     def __init__(self) -> None:
         # by id; the original is kept alive with its view, so no id is reused
         self._made: dict[int, tuple[Any, Any]] = {}
+
+    def walked(self, func: Any) -> Any:
+        """Returns the view the walk made of `func`, or None if it made none."""
+        if type(func) in _VIEW_CLASSES.values():
+            return func
+        made = self._made.get(id(func))
+        return None if made is None else made[1]
 
     def of(self, func: Any) -> Any:
         if type(func) in _VIEW_CLASSES.values():
@@ -84,7 +96,7 @@ def _drop_hints(view: Any) -> None:
     view.params = [
         _imports.KernelParam(
             p.num,
-            p._param.replace(annotation=empty),
+            signature.parameters[p.name].replace(annotation=empty),
             p.do_not_specialize,
             p.do_not_specialize_on_alignment,
         )
@@ -184,9 +196,10 @@ class _Lexical:
         self._nonlocals = nonlocals
 
     def get(self, name: str, default: object = None) -> object:
-        if name in self._nonlocals:
-            return self._nonlocals[name]
-        return self._scope.get(name, default)
+        return self.holder(name).get(name, default)
+
+    def holder(self, name: str) -> Any:
+        return self._nonlocals if name in self._nonlocals else self._scope
 
 
 def _view_finder() -> type:
@@ -203,12 +216,21 @@ def _view_finder() -> type:
             if nonlocals:  # codegen's capture scope: the closure shadows the module
                 self.globals = _Lexical(globals, nonlocals)
 
+        def record_reference(
+            self, val: Any, var_dict: Any = None, name: str | None = None
+        ) -> None:
+            # a reference is Triton's under the dict that holds the name, as
+            # Triton records it: a global shared with a callee is one entry
+            if isinstance(var_dict, _Lexical):
+                var_dict = var_dict.holder(cast(str, name))
+            super().record_reference(val, var_dict, name)
+
         def _update_hash(self, func: Any) -> None:
             views: _Views = _WALK.views
             # a bound constexpr_function's key is its function's
             view = views.of(func if hasattr(func, "fn") else func.__func__)
             view.cache_key  # walked before Triton 3.7 merges its globals
-            super()._update_hash(view)
+            super()._update_hash(view)  # pyright: ignore[reportPrivateUsage]  # Triton's own merge and hash
 
     _FINDER.append(_ViewFinder)
     return _ViewFinder
@@ -285,10 +307,12 @@ def _ast_to_ttir() -> Any:
     call = _copy(base.call_JitFunction, CodeGenerator=_Generator)
 
     def call_JitFunction(self: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        # the callee is compiled from the view the check walked; the values
-        # the code reads stay the user's objects
+        # a callee the check walked compiles from its view; any other compiles
+        # as native Triton compiles it. The values the code reads stay the
+        # user's objects.
         views: _Views | None = getattr(self.jit_fn, "intj_views", None)
-        return call(self, fn if views is None else views.of(fn), *args, **kwargs)
+        view = None if views is None else views.walked(fn)
+        return call(self, fn if view is None else view, *args, **kwargs)
 
     _Generator.call_JitFunction = call_JitFunction
     return _copy(code_generator.ast_to_ttir, CodeGenerator=_Generator)

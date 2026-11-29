@@ -354,8 +354,8 @@ def _is_tensor_class(
 
     if depth > _HINT_DEPTH:
         return False
-    if isinstance(value, ast.expr):
-        node = _unquoted(value)
+    if issubclass(type(value), ast.expr):
+        node = _unquoted(cast(ast.expr, value))
         if node is None:
             return False
         value = _resolved(node, namespace)
@@ -370,8 +370,8 @@ def _is_tensor_class(
 
 
 def _is_none(value: object, namespace: Mapping[str, object]) -> bool:
-    if isinstance(value, ast.expr):
-        node = _unquoted(value)
+    if issubclass(type(value), ast.expr):
+        node = _unquoted(cast(ast.expr, value))
         if node is None or isinstance(node, ast.Constant):
             return node is not None and node.value is None
         value = _resolved(node, namespace)
@@ -420,10 +420,14 @@ def _is_tensor_hint(
         return _is_tensor_hint(_parsed(value), namespace, depth + 1)
     if type(value) is typing.ForwardRef:
         return _is_tensor_hint(cast(Any, value).__forward_arg__, namespace, depth + 1)
-    if isinstance(value, ast.expr):
-        return _is_tensor_hint_node(value, namespace, depth)
-    if typing.get_origin(value) in (typing.Union, types.UnionType):
-        return _is_none_and_tensor(typing.get_args(value), namespace, depth)
+    # exact types only: `isinstance` would read a disguised `__class__`
+    if issubclass(type(value), ast.expr):
+        return _is_tensor_hint_node(cast(ast.expr, value), namespace, depth)
+    kind: type[Any] = type(value)
+    if kind is types.UnionType or kind.__module__ == "typing":
+        if typing.get_origin(value) in (typing.Union, types.UnionType):
+            return _is_none_and_tensor(typing.get_args(value), namespace, depth)
+        return False
     return _is_tensor_class(value, namespace, depth)
 
 
@@ -542,11 +546,16 @@ def check_signature(jit_func: Any) -> None:
             )
 
 
-def _is_inline_intj(raw: object, namespace: Mapping[str, object]) -> bool:
-    """Whether a raw annotation is an `Arg` or None: a value, a call or a name of one."""
+def _is_inline_intj(
+    raw: object, namespace: Mapping[str, object], depth: int = 0
+) -> bool:
+    """Whether a raw annotation is an `Arg` or None: a value, a call or a name of one.
+
+    A name that holds a string is read through it, as typing would.
+    """
     if raw is None or type(raw) is Arg:
         return True
-    if type(raw) is not str:
+    if type(raw) is not str or depth > _HINT_DEPTH:
         return False
     node = _parsed(raw)
     if node is None:
@@ -560,6 +569,8 @@ def _is_inline_intj(raw: object, namespace: Mapping[str, object]) -> bool:
             return parts is not None and parts[-1] == "Arg"
         return found is Arg
     found = _resolved(node, namespace)
+    if type(found) is str:
+        return _is_inline_intj(found, namespace, depth + 1)
     return found is None or type(found) is Arg
 
 

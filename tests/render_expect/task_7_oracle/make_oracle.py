@@ -41,6 +41,7 @@ SELECT = (
     " or test_verify_annotation_checks_an_assumed_fact or test_optional_and_union"
     " or test_a_hinted_helper or (test_spec_key_is_never_coarser_than_triton and plain)"
     " or test_a_constexpr_function_sees or test_a_module_qualified_hinted_helper"
+    " or test_a_callee_the_check_never_walked"
 )
 
 
@@ -437,6 +438,48 @@ def test_a_module_qualified_hinted_helper_compiles_from_its_view(tmp_path, defau
     o = torch.empty_like(x)
     make_launcher(module.qualified_store)(*_gpu_controls(), o, x, 3.0, 16)
     torch.testing.assert_close(o, x * 3.0)
+
+
+_LATE_STORE = """
+import types
+from typing import Optional
+import triton
+import triton.language as tl
+
+@triton.jit
+def _scale(v{hint}):
+    return v * {factor}
+
+cfg = types.ModuleType("cfg")
+cfg.scale = _scale
+
+@triton.jit
+def late_store(o, x, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    tl.store(o + i, getattr(cfg, "scale")(tl.load(x + i)))
+"""
+
+
+def test_a_callee_the_check_never_walked_compiles_as_triton_compiles_it(
+    tmp_path, monkeypatch
+):
+    """The same launchers on Task 6, which compiles every callee as Triton does."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "hinted").mkdir()
+    (tmp_path / "plain").mkdir()
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    hinted = _oracle_module(
+        tmp_path / "hinted" / "late_store.py",
+        _LATE_STORE.format(hint=": Optional[tl.tensor]", factor=2),
+    )
+    with pytest.raises(Exception):
+        make_launcher(hinted.late_store)(*_gpu_controls(), torch.empty_like(x), x, 16)
+    plain = _oracle_module(
+        tmp_path / "plain" / "late_store.py", _LATE_STORE.format(hint="", factor=5)
+    )
+    ours = torch.empty_like(x)
+    make_launcher(plain.late_store, return_compiled=True)(*_gpu_controls(), ours, x, 16)
+    torch.testing.assert_close(ours, x * 5)
 ''',
     )
 

@@ -170,6 +170,11 @@ ADDED = (
         f"{_L}a_module_qualified_hinted_helper_compiles_from_its_view_{default}___qualified_store__0.c"
         for default in ("no-default", "default")
     ),
+    # Round 12: a callee the check never walked (hinted __0, then plain __1)
+    *(
+        f"{_L}a_callee_the_check_never_walked_compiles_as_triton_compiles_it__late_store__{n}.c"
+        for n in (0, 1)
+    ),
     *(
         f"{_L}optional_and_union_hints_compile_and_launch_{future}___hinted_store__0.c"
         for future in ("evaluated", "postponed")

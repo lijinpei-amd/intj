@@ -211,19 +211,21 @@ def gluon_copy(x, o, n, BLOCK: gl.constexpr, WARP: gl.constexpr):
     gl.store(o + off, gl.load(x + off, mask=off < n, other=0), mask=off < n)
 
 
-def _kernel_from_source(tmp_path, name, signature):
-    """Returns an empty `@triton.jit` kernel written to and imported from a file."""
+def _module_from_source(path, source):
     import importlib.util
 
-    path = tmp_path / f"{name}.py"
-    path.write_text(
-        f"import triton\n\n@triton.jit\ndef {name}({signature}):\n    pass\n"
-    )
-    spec = importlib.util.spec_from_file_location(name, path)
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return getattr(module, name)
+    return module
+
+
+def _kernel_from_source(tmp_path, name, signature):
+    """Returns an empty `@triton.jit` kernel written to and imported from a file."""
+    source = f"import triton\n\n@triton.jit\ndef {name}({signature}):\n    pass\n"
+    return getattr(_module_from_source(tmp_path / f"{name}.py", source), name)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3838,19 +3840,10 @@ def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
 
     The hinted helper `scale` compiles from its own hint-free view too.
     """
-    import importlib.util
-
-    path = tmp_path / "hinted_store.py"
-    path.write_text(
-        future
-        + _HINTED_STORE.format(
-            o="Optional[torch.Tensor]", x="typing.Union[None, tl.tensor]"
-        )
+    source = future + _HINTED_STORE.format(
+        o="Optional[torch.Tensor]", x="typing.Union[None, tl.tensor]"
     )
-    spec = importlib.util.spec_from_file_location("hinted_store", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = _module_from_source(tmp_path / "hinted_store.py", source)
     kernel = module.hinted_store
     x = torch.arange(16, device="cuda", dtype=torch.float32)
     o = torch.empty_like(x)
@@ -3859,17 +3852,6 @@ def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
     torch.testing.assert_close(o, x * 3.0)
     # intj walked and compiled its own views
     assert kernel.hash is None and module.scale.hash is None
-
-
-def _module_from_source(path, source):
-    import importlib.util
-
-    path.write_text(source)
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 _IDENTITY_STORE = """
@@ -3957,6 +3939,65 @@ def test_a_module_qualified_hinted_helper_compiles_from_its_view(tmp_path, defau
     torch.testing.assert_close(o, x * 3.0)
     assert module.qualified_store.hash is None
     assert module._scale.hash is None and module._scale.used_global_vals == {}
+
+
+_LATE_STORE = """
+import types
+from typing import Optional
+import triton
+import triton.language as tl
+
+@triton.jit
+def _scale(v{hint}):
+    return v * {factor}
+
+cfg = types.ModuleType("cfg")
+cfg.scale = _scale
+
+@triton.jit
+def late_store(o, x, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    tl.store(o + i, getattr(cfg, "scale")(tl.load(x + i)))
+"""
+
+
+def test_a_callee_the_check_never_walked_compiles_as_triton_compiles_it(
+    tmp_path, monkeypatch
+):
+    """Only a function the check walked compiles through its intj view.
+
+    `getattr(cfg, "scale")` hides the helper from Triton's walk and intj's
+    alike, so it compiles as native Triton compiles it. Hinted, that fails, and
+    caches nothing for the same source with another helper. Unhinted, intj
+    builds native Triton's binary under its hash.
+    """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    (tmp_path / "hinted").mkdir()
+    (tmp_path / "plain").mkdir()
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    hinted = _module_from_source(
+        tmp_path / "hinted" / "late_store.py",
+        _LATE_STORE.format(hint=": Optional[tl.tensor]", factor=2),
+    )
+    with pytest.raises(Exception) as failure:
+        make_launcher(hinted.late_store)(*_gpu_controls(), torch.empty_like(x), x, 16)
+    causes, error = [], failure.value
+    while error is not None:  # Triton's CompilationError chains the NameError
+        causes.append(str(error))
+        error = error.__cause__ or error.__context__
+    assert any("Optional" in cause for cause in causes), causes
+    assert hinted._scale.hash is None
+    plain = _module_from_source(
+        tmp_path / "plain" / "late_store.py", _LATE_STORE.format(hint="", factor=5)
+    )
+    ours, theirs = torch.empty_like(x), torch.empty_like(x)
+    launch = make_launcher(plain.late_store, return_compiled=True)
+    compiled = launch(*_gpu_controls(), ours, x, 16)
+    native = plain.late_store[(1,)](theirs, x, 16)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(ours, x * 5)
+    torch.testing.assert_close(theirs, x * 5)
+    assert compiled.hash == native.hash
 
 
 @pytest.mark.parametrize("kernel", [axpy_tensor, axpy_optional])

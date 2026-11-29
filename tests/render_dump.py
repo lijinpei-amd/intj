@@ -288,19 +288,24 @@ def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
 # A module dlopens its driver by absolute path: the launcher base's digest
 # directory, or a pytest tmp dir. Neither says anything about the render.
 _DLOPEN = re.compile(r'intj_dlopen\("[^"]*"\)')
+#: what C reads as whitespace inside a line
+_C_SPACE = " \t\v\f\r"
 
 
 def lines(path: Path) -> list[str]:
     """Returns a dump's lines as C reads them, blanks dropped and driver paths normalized.
 
     Only a newline ends a C line: `str.splitlines` also splits at `\\v`, `\\f`
-    and other separators that C reads as whitespace inside one line. A blank
-    line after a backslash continuation is kept, since it ends the directive.
+    and other separators that C reads as whitespace inside one line. A line is
+    blank only if every character is C whitespace (`str.strip()` also drops
+    U+2028 and other Unicode spaces, which the compiler reads as tokens). A
+    blank line after a backslash continuation is kept, since it ends the
+    directive.
     """
     kept: list[str] = []
     previous = ""
     for line in path.read_text().split("\n"):
-        if line.strip() or previous.rstrip().endswith("\\"):
+        if line.strip(_C_SPACE) or previous.rstrip(_C_SPACE).endswith("\\"):
             kept.append(_DLOPEN.sub('intj_dlopen("<path>")', line))
         previous = line
     return kept

@@ -522,7 +522,8 @@ _ALIASES = (
     "NO_HINT = None\n"
     "cfg = types.ModuleType('cfg')\n"
     "cfg.constexpr_arg = A(value='constexpr')\n\n"
-    "class Holder:\n    constexpr_arg = A(value='constexpr')\n\n"
+    "class Holder:\n    constexpr_arg = A(value='constexpr')\n"
+    "    constexpr_text = \"A(value='constexpr')\"\n\n"
 )
 
 
@@ -548,6 +549,8 @@ def _quoted(text, levels):
         _quoted("A(value='constexpr')", 4),
         "Holder.constexpr_arg",
         "'Holder.constexpr_arg'",
+        "Holder.constexpr_text",
+        "'Holder.constexpr_text'",
     ],
     ids=[
         "name",
@@ -558,6 +561,8 @@ def _quoted(text, levels):
         "nested-4",
         "class-member",
         "quoted-class-member",
+        "class-string",
+        "quoted-class-string",
     ],
 )
 def test_an_alias_of_an_arg_or_none_is_refused(tmp_path, future, hint):
@@ -581,15 +586,21 @@ _HOOKED = (
     "import types\nimport triton\n\nCALLS = []\n\n"
     "def _hook(name):\n    CALLS.append(name)\n    raise AttributeError(name)\n\n"
     "hooked = types.ModuleType('hooked')\nhooked.__getattr__ = _hook\n\n"
+    "class _Disguised:\n    @property\n    def __class__(self):\n"
+    "        CALLS.append('__class__')\n        return object\n\n"
     "class Holder:\n    @property\n    def prop(self):\n        CALLS.append('prop')\n\n"
+    "    disguised = _Disguised()\n\n"
 )
 
 
 @pytest.mark.parametrize(
-    "hint", ["'hooked.anything'", "'Holder.prop'"], ids=["module-hook", "property"]
+    "hint",
+    ["'hooked.anything'", "'Holder.prop'", "'Holder.disguised'"],
+    ids=["module-hook", "property", "disguised-class"],
 )
 def test_a_name_lookup_runs_no_hook_or_descriptor(tmp_path, hint):
-    """Names are read from dictionaries: a module `__getattr__` or a property never runs."""
+    """Names are read from dictionaries, and what they name is classified by its exact
+    type: a module `__getattr__`, a property, or an instance's `__class__` never runs."""
     kernel = kernel_from_source(
         tmp_path, _HOOKED + f"@triton.jit\ndef kernel(x: {hint}, y):\n    pass\n"
     )
@@ -1004,6 +1015,39 @@ def test_the_helper_codegen_compiles_is_the_one_checked(tmp_path, source):
             _check(kernel)
         with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
             intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
+
+
+_SHARED_GLOBAL = """
+import triton
+import triton.language as tl
+
+G = tl.constexpr(3)
+
+
+def make():
+    @triton.jit
+    def helper(v):
+        return v + G
+
+    @triton.jit
+    def kernel(x, o):
+        tl.store(o, helper(tl.load(x)) + G)
+
+    return kernel
+
+
+kernel = make()
+"""
+
+
+def test_a_global_a_closure_helper_shares_hashes_as_in_triton(tmp_path):
+    """The closure-first lookup records `G` under the module's own dict: once."""
+    from intj.kernel_view import kernel_view
+
+    kernel = kernel_from_source(tmp_path, _SHARED_GLOBAL)
+    view = kernel_view(kernel)
+    assert view.cache_key == kernel.cache_key  # Triton's own, on the user's object
+    assert [name for name, _ in view.used_global_vals] == ["G"]
 
 
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):

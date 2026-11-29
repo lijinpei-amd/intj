@@ -274,6 +274,18 @@ def test_only_a_newline_ends_a_c_line(tmp_path, separator):
     assert _verdict(tmp_path, joined) == "changed"
 
 
+@pytest.mark.parametrize("space", ["\u2028", "\u00a0", "\u3000"])
+def test_a_line_of_unicode_space_is_not_blank(tmp_path, space):
+    """C whitespace is space, tab, VT, FF and CR; GCC reads U+2028 as a stray token."""
+    added = _C.replace("#define NDEBUG\n", f"#define NDEBUG\n{space}\n")
+    assert _verdict(tmp_path, added) == "changed"
+
+
+def test_a_line_of_c_whitespace_is_blank(tmp_path):
+    added = _C.replace("#define NDEBUG\n", "#define NDEBUG\n \t\v\f\r\n")
+    assert _verdict(tmp_path, added) == "same"
+
+
 def test_a_blank_line_ending_a_continued_directive_counts(tmp_path):
     split = _C.replace("&& \\\n    defined(B)", "&& \\\n\n    defined(B)")
     assert split != _C

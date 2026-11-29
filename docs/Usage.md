@@ -353,6 +353,13 @@ at `check()`. The signature keeps Triton's meaning:
 | `torch.Tensor`, `tl.tensor`, `Optional[...]`, `... \| None` | nothing: ignored, as Triton ignores them |
 | anything else | `ValueError` at `check()` |
 
+A hint is ignored on the kernel and on each `@triton.jit` function it calls by
+name, module attribute or closure: `check()` walks those, refuses their globals as
+above, and compiles them without the hint. A function reached any other way
+(`getattr(...)`, a local alias, a JIT function passed as an argument) is compiled as
+Triton compiles it: its globals are not checked, and an `Optional[...]` or
+`Union[...]` hint on it fails to compile, as in Triton.
+
 ### `Arg`
 
 Every field is optional and keyword-only. The signature decides the kind; a
