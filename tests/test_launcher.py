@@ -3809,6 +3809,49 @@ def test_refuses_kernel_reading_globals():
         make_launcher(uses_global).__self__.check()
 
 
+_HINTED_STORE = """
+import typing
+from typing import Optional, Union
+import torch
+import triton
+import triton.language as tl
+
+@triton.jit
+def hinted_store(o: {o}, x: {x}, n, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    tl.store(o + i, tl.load(x + i) * n)
+"""
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
+    """Triton's own walk refuses these hints; intj compiles and launches past them."""
+    import importlib.util
+
+    path = tmp_path / "hinted_store.py"
+    path.write_text(
+        future
+        + _HINTED_STORE.format(
+            o="Optional[torch.Tensor]", x="typing.Union[None, tl.tensor]"
+        )
+    )
+    spec = importlib.util.spec_from_file_location("hinted_store", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    kernel = module.hinted_store
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    o = torch.empty_like(x)
+    launch = make_launcher(kernel)
+    launch(*_gpu_controls(), o, x, 3.0, 16)
+    torch.testing.assert_close(o, x * 3.0)
+    assert kernel.hash is None  # intj walked and compiled its own view
+
+
 @pytest.mark.parametrize("kernel", [axpy_tensor, axpy_optional])
 def test_tensor_hints_are_ignored_at_launch(kernel):
     """A tensor-hinted parameter keys and launches as an unhinted one, ints too."""

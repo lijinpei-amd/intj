@@ -491,6 +491,103 @@ def test_inline_arg_is_refused_before_options_and_annotations_are_read(
     ["", "from __future__ import annotations\n"],
     ids=["evaluated", "postponed"],
 )
+@pytest.mark.parametrize(
+    "imports,hint",
+    [
+        ("from intj import Arg as A\n", "\"A(value='constexpr')\""),
+        ("import intj\n", '"intj.Arg(type=tl.int32)"'),
+        ("", '"None"'),
+    ],
+    ids=["quoted-alias-constexpr-text", "quoted-arg", "quoted-none"],
+)
+def test_a_quoted_inline_annotation_is_refused(tmp_path, future, imports, hint):
+    """A string annotation is unquoted before it is read, at check() and first call."""
+    kernel = kernel_from_source(
+        tmp_path,
+        future + imports + "import triton\nimport triton.language as tl\n\n"
+        f"@triton.jit\ndef kernel(x: {hint}, y):\n    pass\n",
+    )
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+        _check(kernel)
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+        intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
+
+
+@pytest.mark.parametrize(
+    "keywords",
+    [
+        {"options": {"num_warps": 4}},
+        {"options": {"num_warps": 4}, "annotations": {"num_warps": Arg(value=8)}},
+    ],
+    ids=["options", "options-and-annotations"],
+)
+def test_a_quoted_inline_arg_is_refused_before_options_are_read(tmp_path, keywords):
+    """Quoted, the constexpr-looking Arg must not let `options=` bake the parameter."""
+    kernel = kernel_from_source(
+        tmp_path,
+        "from __future__ import annotations\nimport intj\nimport triton\n\n"
+        "@triton.jit\ndef kernel(x, num_warps: \"intj.Arg(value='constexpr')\"):\n"
+        "    pass\n",
+    )
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'num_warps': Arg"):
+        intj.make_launcher(kernel, **keywords).__self__.check()
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'num_warps': Arg"):
+        intj.make_launcher(kernel, **keywords)(0, 0, 1, 1)
+
+
+def test_a_quoted_triton_constexpr_hint_still_resolves(tmp_path):
+    kernel = kernel_from_source(
+        tmp_path,
+        "from __future__ import annotations\nimport triton\nimport triton.language as tl\n\n"
+        '@triton.jit\ndef kernel(x: "tl.constexpr", y):\n    pass\n',
+    )
+    x, y = resolve_annotations(kernel, None)
+    assert (x.annotation.kind, y.annotation.kind) == ("constexpr", "argument")
+    _check(kernel, annotations={"x": Arg(value=4)})
+
+
+def test_pointer_and_allowlist_args_are_hashable_values(tmp_path):
+    """A Triton pointer type is unhashable; equal Args still hash equally."""
+    one, two = (
+        Arg(type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME}) for _ in "ab"
+    )
+    assert one == two and hash(one) == hash(two)
+    mixed = [Arg(type=(tl.pointer_type(tl.float32), None)) for _ in "ab"]
+    assert mixed[0] == mixed[1] and hash(mixed[0]) == hash(mixed[1])
+    assert Arg(type=tl.pointer_type(tl.float32)) != Arg(type=tl.pointer_type(tl.int32))
+    kernel = kernel_with_params(tmp_path, "p, q")
+    p, q = resolve_annotations(kernel, {"p": one, "q": mixed[0]})
+    assert (p.annotation.types, q.annotation.types) == (("*fp32",), (None, "*fp32"))
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        ((DIV16, ASSUME), ("aligned_16", NEVER)),
+        ((DIV16, "assume"), (DIV16, ASSUME)),
+    ],
+    ids=["string-fact-after-member", "string-behavior-before-member"],
+)
+def test_arg_spec_pairs_are_each_checked(spec):
+    """Each pair is checked before any merge could hide a string equal to a member."""
+    with pytest.raises(TypeError, match="spec must map ONE, DIV16 or RANGE32"):
+        Arg(spec=cast(Any, spec))
+
+
+def test_arg_spec_pairs_name_each_fact_once():
+    assert Arg(spec=((DIV16, ASSUME), (ONE, NEVER))).spec == (
+        (ONE, NEVER),
+        (DIV16, ASSUME),
+    )
+    with pytest.raises(ValueError, match="names DIV16 twice"):
+        Arg(spec=((DIV16, ASSUME), (DIV16, NEVER)))
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
 def test_a_triton_constexpr_hint_still_resolves(tmp_path, future):
     """The signature check leaves Triton's own constexpr spelling alone."""
     kernel = kernel_from_source(
@@ -531,23 +628,77 @@ def test_tensor_hints_are_ignored(tmp_path, future):
     assert hinted == [z] * len(forms)
     p0 = resolve_annotations(kernel, {"p0": Arg(type=intj.INT_TYPES)})[0]
     assert p0.annotation.types == ("i32", "i64", "u64")
-    # a call passes what Triton takes there: here ints, and None. Triton's own
-    # cache key refuses `Optional` or `Union` named in the source, so the
-    # launch uses the other forms.
-    launchable = [
-        form for form in forms if "Optional" not in form and "Union" not in form
-    ]
-    (tmp_path / "launch").mkdir()
-    kernel = kernel_from_source(
-        tmp_path / "launch",
-        future + "import typing\nimport torch\nimport triton\n"
-        "import triton.language as tl\n\n@triton.jit\ndef kernel("
-        + ", ".join(f"p{i}: {form}" for i, form in enumerate(launchable))
-        + ", z):\n    pass\n",
-    )
+    # a call passes what Triton takes there: here ints, and None
     launch = intj.make_launcher(kernel, no_gpu=True)
-    _, nparams = launch.__self__.spec_key(0, *([7] * len(launchable)), None)
-    assert nparams == len(launchable)
+    _, nparams = launch.__self__.spec_key(0, *([7] * len(forms)), None)
+    assert nparams == len(forms)
+
+
+_HINT_IMPORTS = (
+    "import typing\nfrom typing import Optional, Union\n"
+    "import torch\nimport triton\nimport triton.language as tl\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+@pytest.mark.parametrize(
+    "hint",
+    [
+        "Optional[torch.Tensor]",
+        "typing.Optional[tl.tensor]",
+        "Union[torch.Tensor, None]",
+        "typing.Union[None, tl.tensor]",
+    ],
+    ids=["optional", "typing-optional", "union", "typing-union"],
+)
+def test_optional_and_union_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
+    """Triton's own dependency walk refuses Optional and Union; intj ignores the hint.
+
+    A fresh check(), the first host call and every key match the unhinted
+    kernel's, for scalars, None and a tensor.
+    """
+    import torch
+
+    (tmp_path / "hinted").mkdir()
+    (tmp_path / "plain").mkdir()
+    hinted = kernel_from_source(
+        tmp_path / "hinted",
+        future + _HINT_IMPORTS + f"@triton.jit\ndef kernel(x: {hint}, n):\n    pass\n",
+    )
+    plain = kernel_from_source(
+        tmp_path / "plain",
+        "import triton\n\n@triton.jit\ndef kernel(x, n):\n    pass\n",
+    )
+    _check(hinted)
+    launch = intj.make_launcher(hinted, no_gpu=True)
+    unhinted = intj.make_launcher(plain, no_gpu=True)
+    for args in ((torch.empty(4), 3), (None, 16), (7, 1)):
+        assert launch(0, 0, 1, *args) is None
+        assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(
+            0, *args
+        )
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+def test_a_hinted_kernel_reading_a_global_is_refused_every_time(tmp_path, future):
+    """Triton's failed walk leaves a placeholder hash; intj's view never sees it."""
+    kernel = kernel_from_source(
+        tmp_path,
+        future + _HINT_IMPORTS + "G = 3\n\n@triton.jit\n"
+        "def kernel(x: Optional[torch.Tensor], n):\n    tl.store(x, n + G)\n",
+    )
+    for _ in range(2):
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            _check(kernel)
+    assert kernel.hash is None  # the original was never walked
 
 
 def test_a_union_with_anything_else_is_unsupported(tmp_path):

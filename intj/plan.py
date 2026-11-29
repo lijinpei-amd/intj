@@ -23,6 +23,7 @@ from .annotation import (
     canonical_value,
     check_signature,
     resolve_annotations,
+    without_tensor_hints,
 )
 from .compile_options import (
     FORBIDDEN_OPTIONS,
@@ -268,6 +269,8 @@ def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
     # a non-JIT callable is refused by `_check_kernel`
     if isinstance(kernel, _imports.JITFunction):
         check_signature(kernel)
+        # what the dependency walk, the build and the compiler all read
+        kernel = without_tensor_hints(kernel)
     return kernel
 
 

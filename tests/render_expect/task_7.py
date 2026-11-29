@@ -4,8 +4,9 @@
 A fact the parameter's type cannot hold now reaches the C as `NEVER` instead of
 `"auto"`, so its dead code drops out. For every decoded parameter `i` the type
 set is read off the parent render itself (`intj_infer_type` is untyped and
-holds every fact; a fixed `INTJ_B_*`, a baked value's kind or the `type_i =`
-choice list names the types), and exactly these hunks are applied:
+holds every fact unless a type allowlist `valid_i = ((type_i == ...))` checks
+it; a fixed `INTJ_B_*`, a baked value's kind or the `type_i =` choice list
+names the types), and exactly these hunks are applied:
 
 - `ONE` not held: the `if (intj_integer_type(type_i)...) { code_i = INTJ_B_ONE; } else`
   arm goes.
@@ -14,15 +15,40 @@ choice list names the types), and exactly these hunks are applied:
   decoded_i.kind == INTJ_VALUE_TENSOR && ...) code_i |= 1u;` goes, and an
   `intj_decode_argument` call for `decoded_i` passes `want_size` 0 instead of 1.
 
-Nothing else may change. On top of that, by name:
+Nothing else may change. Every reference is a Task 6 render, never one from the
+new dump:
 
-- Tensor-hinted kernels (Step 12) render their unhinted twin's C, which the
-  same test renders in the new dump (`plain` / `plain_generic`), with only the
-  kernel's name (module name and qualified name) differing.
+- A test and configuration Task 6 had: the parent's render, predicted.
 - `tests/test_grid.py`'s two baked-`X` tests use `write_programs_baked`
-  (`X: tl.constexpr`): the parent's render with that kernel name.
-- `test_random_annotations_key_as_triton_compiles[*]`: the seeded draw changed
-  with `_SPECS` (Step 4); these renders are listed and taken as drawn.
+  (`X: tl.constexpr`): the parent's render with that kernel name, predicted.
+- Tensor-hinted kernels (Step 12): their unhinted twin's reference
+  (`plain` / `plain_generic` / `axpy`), with only the kernel's name (module
+  name and qualified name, 4 lines) changed.
+- Every added render, and the 8 `test_random_annotations_key_as_triton_compiles[*]`
+  renders whose seeded draw changed with `_SPECS` (Step 4): the Task 6
+  product's render of the same configuration (an oracle dump named in
+  `INTJ_RENDER_ORACLE`, directories `:`-separated), predicted.
+
+How the oracle was made (Round 9), on the parent tree c479d88:
+
+- `record_draws.py`, run on the Task 7 tree, wrote each seed's
+  `random_annotations` draw as JSON (types, spec entries, values).
+- `make_oracle.py`, run on a c479d88 worktree, added to its tests, under
+  Task 7's node ids and kernel names, the old-API configuration of each added
+  render: `spec_default=NEVER` as `Argument(specialize=NEVER)`, `{DIV16: ASSUME}`
+  as `Assume(Aligned(16))`, `{ONE: ASSUME}` as `Assume(EqualTo(1))`, a
+  tensor-hinted kernel as the same kernel unhinted (Task 6 read hints as
+  tensor-only), the binder's new `untyped_dns` and `plain_generic` cases as
+  they are, and each seed's recorded draw with its spec entries injected as
+  Task 6's per-fact modes (`RUNTIME` "auto", `ASSUME` "assume", `NEVER`
+  "never", unlisted unset).
+- `INTJ_RENDER_DUMP=<oracle> INTJ_ORACLE_DRAWS=draws.json PYTHONPATH=$tree:$tree/tests
+  gpu-lock.sh python -m pytest -p render_dump tests/test_invariant_host.py
+  tests/test_annotation.py tests/test_launcher.py -k <those tests>`: 38 passed,
+  47 renders. The 4 the parent capture also holds are byte-identical to it.
+
+The scripts, the draws and the patch they make are in the plan workspace,
+`.superpowers/sdd/2026-11-28-simplified-intj/r9-oracle/`.
 
 `task_7.removed` is a capture run, on the parent tree (c479d88), of only the
 test ids Task 7 deletes or renames; `ADDED` lists the new ids' files.
@@ -30,6 +56,7 @@ test ids Task 7 deletes or renames; `ADDED` lists the new ids' files.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -103,6 +130,17 @@ ADDED = (
     ),
     f"{_L}spec_key_is_never_coarser_than_triton_plain___axpy__0.c",
     f"{_L}spec_key_is_never_coarser_than_triton_plain_generic___axpy__0.c",
+    # the Optional/Union hint regressions (Round 9): hinted __kernel__0, plain __kernel__1
+    *(
+        f"tests_test_annotation.py_test_optional_and_union_hints_launch_as_the_unhinted_kernel_{hint}-{future}___kernel__{n}.c"
+        for hint in ("optional", "typing-optional", "union", "typing-union")
+        for future in ("evaluated", "postponed")
+        for n in (0, 1)
+    ),
+    *(
+        f"{_L}optional_and_union_hints_compile_and_launch_{future}___hinted_store__0.c"
+        for future in ("evaluated", "postponed")
+    ),
 )
 
 #: renders whose parent test now draws other annotations (Step 4's `_SPECS`)
@@ -112,7 +150,7 @@ _REDRAWN = tuple(
     for seed in range(4)
 )
 
-#: tensor-hinted render -> (its unhinted twin in the new dump, kernel names)
+#: tensor-hinted render -> (its unhinted twin, the twin's and its kernel names)
 _TWINS: dict[str, tuple[str, str, str]] = {
     **{
         f"{_H}axpy_keys_as_triton_compiles_{truth}-{kind}_{path}___{kernel}__0.c": (
@@ -143,11 +181,24 @@ _TWINS: dict[str, tuple[str, str, str]] = {
     },
 }
 
+#: the type allowlist of an inferred parameter whose launcher does not verify, so
+#: its C never checks it: the test's `Arg(type=...)`, by decoded index
+_DECLARED: dict[str, dict[str, set[str]]] = {
+    # `n` is `Arg(type=(tl.int32, tl.int64, tl.uint64))` on a GPU launcher
+    f"{_L}spec_key_is_never_coarser_than_triton_plain_generic___axpy__0.c": {
+        "3": {"integer"}
+    },
+}
+
+#: what the Task 6 product renders for the same configuration: an oracle dump
+_ORACLED = frozenset(_REDRAWN) | (frozenset(ADDED) - frozenset(_TWINS))
+
 _DIRS: dict[str, Path] = {}
 
 
 def bind(old: Path, new: Path) -> None:
-    _DIRS.update(old=old, new=new)
+    del new  # no reference is read from the new dump
+    _DIRS["old"] = old
 
 
 def rename(name: str) -> str:
@@ -158,18 +209,25 @@ def rename(name: str) -> str:
     return name
 
 
-def _lines(path: Path) -> list[str]:
-    # as render_dump.lines: blank lines dropped, driver paths normalized
-    return [
-        re.sub(r'intj_dlopen\("[^"]*"\)', 'intj_dlopen("<path>")', line)
-        for line in path.read_text().splitlines()
-        if line.strip()
-    ]
+def _render(path: Path) -> list[str]:
+    import render_dump
+
+    if not path.is_file():
+        raise ValueError(f"no render {path}")
+    return render_dump.lines(path)
+
+
+def _oracle(name: str) -> list[str]:
+    for directory in filter(None, os.environ.get("INTJ_RENDER_ORACLE", "").split(":")):
+        if (Path(directory) / name).is_file():
+            return _render(Path(directory) / name)
+    raise ValueError(f"no oracle render for {name} in INTJ_RENDER_ORACLE")
 
 
 _TYPE_LINE = re.compile(r"^  uint32_t type_(\d+) = (.+);$")
 _CHOICE_LINE = re.compile(r"^  (?:else )?if \(.*\) type_(\d+) = (.+);$")
 _BAKED_KIND = re.compile(r"^  decoded_(\d+)\.kind = INTJ_VALUE_(\w+);$")
+_ALLOWLIST = re.compile(r"^  int valid_(\d+) = \(\((type_\1 == .*?)\)\)")
 
 
 def _kind(code: str) -> str:
@@ -203,20 +261,33 @@ _HOLDS = {
 }
 
 
-def _holds(old: list[str]) -> dict[str, set[str]]:
+def _holds(old: list[str], declared: dict[str, set[str]]) -> dict[str, set[str]]:
     """Each decoded runtime parameter's held facts, read off the render."""
     kinds: dict[str, set[str]] = {}
     baked: dict[str, str] = {}
+    allowed = dict(declared)
     for line in old:
         if m := _BAKED_KIND.match(line):
             baked[m.group(1)] = _BAKED_KINDS[m.group(2)]
+        elif m := _ALLOWLIST.match(line):
+            index, codes = m.groups()
+            allowed[index] = {
+                _kind(code)
+                for code in re.findall(
+                    rf"type_{index} == (INTJ_B_PTR\(|INTJ_B_\w+)", codes
+                )
+            }
     for line in old:
         if m := _TYPE_LINE.match(line):
             index, value = m.groups()
             if value.startswith("intj_constexpr_type("):
                 continue  # no fact applies to a constexpr
             if value.startswith("intj_infer_type("):
-                kind = {baked[index]} if index in baked else {"untyped"}
+                kind = (
+                    {baked[index]}
+                    if index in baked
+                    else allowed.get(index, {"untyped"})
+                )
             elif value == "0":
                 continue  # the choice lines below name the types
             else:
@@ -257,8 +328,8 @@ def _block(i: str, fact: str) -> list[re.Pattern[str]]:
     ]
 
 
-def _predict(old: list[str]) -> list[str]:
-    holds = _holds(old)
+def _predict(old: list[str], name: str) -> list[str]:
+    holds = _holds(old, _DECLARED.get(name, {}))
     new = list(old)
     for i, held in holds.items():
         for fact in ("ONE", "DIV16", "RANGE32"):
@@ -308,29 +379,30 @@ def _rename_kernel(
     return out
 
 
-def _twin(name: str) -> list[str]:
-    twin, plain, hinted = _TWINS[name]
-    module = name.split(".py_", 1)[0].removeprefix("tests_")
-    return _rename_kernel(_lines(_DIRS["new"] / twin), plain, hinted, module)
+def _reference(name: str) -> list[str]:
+    """Returns the Task 6 reference of a twin, an oracled render or a twin's partner."""
+    if name in _TWINS:
+        twin, plain, hinted = _TWINS[name]
+        module = name.split(".py_", 1)[0].removeprefix("tests_")
+        return _rename_kernel(_reference(twin), plain, hinted, module)
+    if name in _ORACLED:
+        return _predict(_oracle(name), name)
+    return _predict(_render(_DIRS["old"] / name), name)  # a partner Task 6 had: `plain`
 
 
 def expected_added(name: str) -> list[str]:
-    """A hinted render must be its twin's; the other new ids are taken as listed."""
-    if name in _TWINS:
-        return _twin(name)
-    return _lines(_DIRS["new"] / name)
+    return _reference(name)
 
 
 def expected(name: str, old: list[str]) -> list[str]:
-    if name in _REDRAWN:
-        return _lines(_DIRS["new"] / name)
-    if name in _TWINS:
-        return _twin(name)
+    if name in _TWINS or name in _ORACLED:
+        return _reference(name)
     if name in _GRID_BAKED:
         return _predict(
-            _rename_kernel(old, "write_programs", "write_programs_baked", "test_grid")
+            _rename_kernel(old, "write_programs", "write_programs_baked", "test_grid"),
+            name,
         )
-    return _predict(old)
+    return _predict(old, name)
 
 
 _GRID_BAKED = (

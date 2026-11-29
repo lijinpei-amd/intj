@@ -9,10 +9,12 @@ kernel signature and Triton's `do_not_specialize*` into one
 from __future__ import annotations
 
 import ast
+import copy
 import dataclasses
 import enum
 import inspect
 import struct
+import threading
 import types
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -93,17 +95,31 @@ def _normalize_type_field(value: object) -> object:
 
 
 def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
-    try:
-        items = dict(cast("Mapping[object, object]", value))
-    except (TypeError, ValueError):
-        items = None
-    if items is None or not all(
-        type(fact) is Fact and type(spec) is Spec for fact, spec in items.items()
+    # each pair is checked as given: a dict() first would merge a str equal to
+    # a member (`"aligned_16" == DIV16`) and hide it
+    if isinstance(value, Mapping):
+        pairs: list[object] = list(cast("Mapping[object, object]", value).items())
+    elif isinstance(value, tuple):
+        pairs = list(cast("tuple[object, ...]", value))
+    else:
+        pairs = []
+        value = None
+    if value is None or not all(
+        type(pair) is tuple
+        and len(pair) == 2
+        and type(pair[0]) is Fact
+        and type(pair[1]) is Spec
+        for pair in pairs
     ):
         raise TypeError(
             "intj: Arg spec must map ONE, DIV16 or RANGE32 to RUNTIME, ASSUME or NEVER"
         )
-    return tuple((fact, cast(Spec, items[fact])) for fact in Fact if fact in items)
+    items: dict[Fact, Spec] = {}
+    for fact, spec in cast("list[tuple[Fact, Spec]]", pairs):
+        if fact in items:
+            raise ValueError(f"intj: Arg spec names {fact.name} twice")
+        items[fact] = spec
+    return tuple((fact, items[fact]) for fact in Fact if fact in items)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -133,10 +149,11 @@ class Arg:
     Raises:
         TypeError: `spec` does not map `Fact`s to `Spec`s, a flag is not a
             bool, or `value` is unhashable.
-        ValueError: `type` is an empty sequence.
+        ValueError: `type` is an empty sequence, or `spec` names a fact twice.
     """
 
-    type: Any = UNSET
+    # a Triton pointer type is unhashable: equality compares it, the hash does not
+    type: Any = dataclasses.field(default=UNSET, hash=False)
     spec: Mapping[Fact, Spec] | tuple[tuple[Fact, Spec], ...] = ()
     value: object = UNSET
     ptr_range: bool = False
@@ -357,8 +374,9 @@ def check_signature(jit_func: Any) -> None:
     """
     fn = getattr(jit_func, "fn", None)
     namespace = cast("Mapping[str, object]", getattr(fn, "__globals__", {}))
+    signature = getattr(jit_func, "signature", None) or inspect.signature(jit_func.fn)
     for param in jit_func.params:
-        raw = param._param.annotation
+        raw = signature.parameters[param.name].annotation
         if _is_inline_intj(raw, namespace):
             raise UnsupportedKernel(
                 f"intj: parameter {param.name!r} is annotated {raw!r} in the kernel "
@@ -370,14 +388,63 @@ def check_signature(jit_func: Any) -> None:
 _MISSING = object()
 
 
+def without_tensor_hints(jit_func: Any) -> Any:
+    """Returns `jit_func`, or an intj-owned view of it that carries no tensor hint.
+
+    Triton's dependency walk resolves every name in the kernel's source, the
+    parameter annotations included, and refuses `Optional` and `Union`
+    (callable, not types). It also leaves its recursion placeholder as the
+    hash, so the next walk "succeeds" with no globals recorded. intj ignores
+    tensor hints, as Triton does, so a hinted kernel gets a shallow copy
+    whose `parse()` drops exactly those annotation nodes. It hashes, walks
+    and compiles as the unhinted kernel; the original object is untouched.
+    """
+    signature = getattr(jit_func, "signature", None) or inspect.signature(jit_func.fn)
+    hinted = {
+        p.name
+        for p in jit_func.params
+        if (raw := signature.parameters[p.name].annotation)
+        is not inspect.Parameter.empty
+        and _is_tensor_hint(raw)
+    }
+    if not hinted:
+        return jit_func
+    view = copy.copy(jit_func)
+    view.hash = None
+    view.used_global_vals = {}
+    view._hash_lock = threading.RLock()
+    parse = type(jit_func).parse
+
+    def parse_without_hints() -> ast.Module:
+        tree = parse(view)
+        definition = cast(ast.FunctionDef, tree.body[0])
+        for arg in (*definition.args.posonlyargs, *definition.args.args):
+            if arg.arg in hinted:
+                arg.annotation = None
+        return tree
+
+    view.parse = parse_without_hints
+    return view
+
+
 def _is_inline_intj(raw: object, namespace: Mapping[str, object]) -> bool:
     if raw is None or type(raw) is Arg:
         return True
     if type(raw) is not str:
         return False
-    try:
-        node = ast.parse(raw.strip(), mode="eval").body
-    except SyntaxError:
+    text: str = raw
+    node: ast.expr | None = None
+    # a quoted annotation, postponed too (`x: "A(...)"` is the source text
+    # `'"A(...)"'`), is read as Python's typing reads it: unquoted
+    for _ in range(3):
+        try:
+            node = ast.parse(text.strip(), mode="eval").body
+        except SyntaxError:
+            return False
+        if not (isinstance(node, ast.Constant) and type(node.value) is str):
+            break
+        text = node.value
+    if node is None:
         return False
     if isinstance(node, ast.Constant):
         return node.value is None
@@ -389,13 +456,14 @@ def _is_inline_intj(raw: object, namespace: Mapping[str, object]) -> bool:
         func = func.value
     if not isinstance(func, ast.Name):
         return False
-    # follow module attributes only: nothing is called or evaluated
+    # follow module members only, from their dicts: nothing is called or
+    # evaluated, not even a module __getattr__
     found: object = namespace.get(func.id, _MISSING)
     for attr in reversed(path):
         if not isinstance(found, types.ModuleType):
             found = _MISSING
             break
-        found = getattr(found, attr, _MISSING)
+        found = vars(found).get(attr, _MISSING)
     if found is _MISSING:  # not resolvable here: go by the spelling
         return (path[0] if path else func.id) == "Arg"
     return found is Arg
