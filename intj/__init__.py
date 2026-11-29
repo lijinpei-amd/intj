@@ -7,8 +7,7 @@ Exports:
     TorchAccessMode: how generated code reads torch tensors.
     ClassGlobalWarning: the warning for class-valued globals.
     Annotation, Argument, Constexpr, SpecializationPolicy, AUTO, NEVER, Assume,
-        Exactly, Fact, EqualTo, Aligned, PointerRange, BindValue: per-argument
-        annotations.
+        Exactly, Fact, EqualTo, Aligned, PointerRange: per-argument annotations.
     INT_TYPES, FLOAT_TYPES: scalar type names, loaded lazily from `annotation`.
     __version__: the package version.
 """
@@ -25,7 +24,6 @@ from .annotation import (
     Annotation,
     Argument,
     Assume,
-    BindValue,
     Constexpr,
     EqualTo,
     Exactly,
@@ -74,7 +72,6 @@ __all__ = [
     "EqualTo",
     "Aligned",
     "PointerRange",
-    "BindValue",
     "INT_TYPES",
     "FLOAT_TYPES",
     "__version__",

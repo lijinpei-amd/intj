@@ -734,13 +734,9 @@ intj_decode_pointer_argument(const intj_torch *t, PyObject *o, int want_size,
   return intj_check_address(out, pname);
 }
 
-#ifndef INTJ_NBOUND
-#define INTJ_NBOUND 0
-#endif
 #ifndef INTJ_NMEMO
 #define INTJ_NMEMO 0
 #endif
-#define INTJ_BOUND_SLOTS (INTJ_NBOUND ? INTJ_NBOUND : 1)
 #define INTJ_MEMO_SLOTS (INTJ_NMEMO ? INTJ_NMEMO : 1)
 
 typedef struct intj_launcher_state intj_bound_launcher;
@@ -841,12 +837,9 @@ typedef struct {
 /* One launcher's state, behind intj_launcher.state: `_init` allocates and
  * fills it, ops->release frees it.  Hot fields first. */
 struct intj_launcher_state {
-  void *st;               /* the module's intj_state */
-  int64_t device_ordinal; /* bind_device only */
+  void *st; /* the module's intj_state */
   int32_t cache_ready;
   uint64_t cache[3]; /* opaque intj_cache storage, only ever accessed as one */
-  void *
-      fixed_kernel; /* intj_final *: a keyless fixed-device launcher's kernel */
   /* Cold. */
   /* callable(value) -> id or None: this launcher's intern table */
   PyObject *intern;
@@ -854,9 +847,6 @@ struct intj_launcher_state {
   PyObject *grid_py;
   PyObject *grid_hidden;
   intj_memo memo[INTJ_MEMO_SLOTS];
-  PyObject *owners[INTJ_BOUND_SLOTS];
-  uint64_t pointer_bits[INTJ_BOUND_SLOTS];
-  void *tensors[INTJ_BOUND_SLOTS]; /* at::Tensor * in STATIC_COMPILE */
   intj_objtab objtab;
   intj_refs refs; /* what the cache and objtab own, for GC */
 };
@@ -875,8 +865,8 @@ static inline int intj_refs_visit(intj_bound_launcher *bound, visitproc visit,
   }
   return 0;
 }
-static_assert(offsetof(struct intj_launcher_state, fixed_kernel) +
-                      sizeof(void *) <=
+static_assert(offsetof(struct intj_launcher_state, cache) +
+                      sizeof(((struct intj_launcher_state *)0)->cache) <=
                   64,
               "intj: hot fields share the block's first 64 bytes (a span, "
               "not an aligned line)");
@@ -1111,81 +1101,6 @@ static INTJ_ALWAYS_INLINE int intj_decode_value(PyObject *o, const char *pname,
 /* The state block's cache storage, typed.  Never accessed any other way.  The
  * rendered module asserts that intj_cache fits, after defining it. */
 #define INTJ_BOUND_CACHE_OF(b) ((intj_cache *)(void *)(b)->cache)
-
-static inline int intj_bind_tensor(intj_bound_launcher *bound, int index,
-                                   PyObject *value, const intj_torch *t,
-                                   const char *pname) {
-  if (value != Py_None && !intj_is_tensor(t, value)) {
-    PyErr_Format(PyExc_TypeError,
-                 "intj: bound tensor '%s' must be a tensor or None", pname);
-    return -1;
-  }
-#if defined(INTJ_TORCH_ACCESS_STATIC_COMPILE)
-  if (value != Py_None) {
-    at::Tensor *tensor = new (std::nothrow) at::Tensor(intj_cdata(value));
-    if (!tensor) {
-      PyErr_NoMemory();
-      return -1;
-    }
-    bound->tensors[index] = tensor;
-  }
-#else
-  bound->owners[index] = Py_NewRef(value);
-#endif
-  return 0;
-}
-
-static INTJ_ALWAYS_INLINE int
-intj_decode_bound_tensor(const intj_torch *t, intj_bound_launcher *bound,
-                         int index, int want_size, const char *pname,
-                         intj_decoded *out) {
-#if defined(INTJ_TORCH_ACCESS_STATIC_COMPILE)
-  memset(out, 0, sizeof(*out));
-  at::Tensor *tensor = (at::Tensor *)bound->tensors[index];
-  if (!tensor) {
-    out->kind = INTJ_VALUE_NONE;
-    return 0;
-  }
-  int32_t dtype = -1;
-  if (INTJ_UNLIKELY(intj_read_cxx_tensor(&t->abi, *tensor, &out->pointer,
-                                         &dtype, want_size,
-                                         &out->storage_nbytes) != 0)) {
-    intj_note_param(pname);
-    return -1;
-  }
-  return intj_finish_tensor(&t->abi, dtype, pname, out);
-#else
-  return intj_decode_argument(t, bound->owners[index], want_size, pname, out);
-#endif
-}
-
-/* A POINTER is decoded only during bind. Addresses carry no allocation range. */
-static inline int intj_decode_pointer(const intj_torch *t, PyObject *value,
-                                      const char *pname, intj_decoded *out) {
-  if (intj_is_tensor(t, value))
-    return intj_decode_argument(t, value, 0, pname, out);
-  if (value == Py_None || PyLong_CheckExact(value))
-    return intj_decode_pointer_argument(t, value, 0, pname, out);
-  PyObject *address = PyObject_CallMethodNoArgs(value, intj_str_data_ptr);
-  if (!address) {
-    if (PyErr_ExceptionMatches(PyExc_AttributeError))
-      PyErr_Format(
-          PyExc_TypeError,
-          "intj: bound pointer '%s' needs a tensor, int, data_ptr() or None",
-          pname);
-    return -1;
-  }
-  if (!PyLong_CheckExact(address)) {
-    Py_DECREF(address);
-    PyErr_Format(PyExc_TypeError,
-                 "intj: bound pointer '%s' data_ptr() must return an exact int",
-                 pname);
-    return -1;
-  }
-  int rc = intj_decode_pointer_argument(t, address, 0, pname, out);
-  Py_DECREF(address);
-  return rc;
-}
 
 static INTJ_ALWAYS_INLINE double intj_as_double(uint64_t bits) {
   double value;

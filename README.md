@@ -8,7 +8,7 @@ INTJ (INcompatible Triton Jit) is a host side python launcher for triton kernel,
 
 INTJ aims at reducing host launch overhead, from our benchmark, triton `JitFunction` has a launch overhead of ~10us, while INTJ has a launch overhead of ~0.1us (overhead defined as the time excluding cuLaunchKernel/hipLaunchKernel, which itself takes ~3us).
 
-This is an early version with limited argument types and grid expressions. Unsupported cases are refused; see `docs/Usage.md`. AMD is tested on gfx942 and NVIDIA on sm_89 (Ada); both run the full GPU test suite.
+This is an early version with limited argument types and grid expressions. Unsupported cases are refused; see `docs/Usage.md`. AMD is tested on gfx942 (full GPU test suite). NVIDIA sm_89 (Ada) ran the full GPU test suite at `develop` 376e6ca and is untested on this branch.
 
 The base package supports Python 3.8+; launching kernels requires Triton 3.7+.
 Tested combinations:
@@ -17,7 +17,7 @@ Tested combinations:
 |---|---|---|---|
 | 3.12 | 3.8.0 | 2.14.0+rocm7.2 | Full GPU test suite on gfx942 |
 | 3.12 | 3.7.1 | 2.14.0+rocm7.2 | Full GPU test suite on gfx942 |
-| 3.12 | 3.8.0 | 2.14.1+cu130 | Full GPU test suite on sm_89 (RTX 4080 SUPER) |
+| 3.12 | 3.8.0 | 2.14.1+cu130 | Untested on this branch; last full GPU suite on sm_89 at develop 376e6ca |
 | 3.10 | 3.7.1 | 2.10.0+cpu | Selected host/grid and native argument tests; GPU untested |
 
 ## Install

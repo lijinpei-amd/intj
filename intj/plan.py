@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from . import _imports
 from .annotation import (
     Constexpr,
-    DeviceBinding,
     ResolvedParam,
     canonical_value,
     _merge_annotations,  # pyright: ignore[reportPrivateUsage]  # private merge before target lookup
@@ -36,7 +35,6 @@ from .options import MakeLauncherOption
 from .render import deps as render_deps
 from .render import module as render_module
 from .render.key import Param
-from .scalar_types import triton_name
 from .specialization import KeyLayout, call_layout, key_layout
 from .torch_intf.torch_abi import TorchAccessMode
 
@@ -65,7 +63,7 @@ class Grid:
         dims: `grid_arg_num`, in `"dims"` mode.
         code: `grid_cpp` compiled, in `"cpp"` mode.
         fn: The `grid_cpp` def or the `grid_py` callable.
-        hidden: `grid_py`'s fixed values: the bound and baked parameters'.
+        hidden: `grid_py`'s fixed values: the baked parameters', in signature order.
     """
 
     mode: Literal["object", "dims", "cpp", "py"]
@@ -85,7 +83,7 @@ class BuildPlan:
 
     option: MakeLauncherOption  # `delayed` already called
     jit_func: JitFunction  # checked
-    params: tuple[ResolvedParam, ...]  # bound tensors' types resolved
+    params: tuple[ResolvedParam, ...]  # merged, dynamic ones marked
     layout: KeyLayout  # `params` numbered in the call, key fields placed
     compile_options: tuple[tuple[str, Any], ...]  # `options=`, checked and sorted
     #: `options=` naming a tl.constexpr parameter: baked, and only checked to
@@ -96,8 +94,6 @@ class BuildPlan:
     knob_values: Mapping[str, object] | None
     global_values: tuple[tuple[str, str, tuple[object, ...]], ...]
     grid: Grid
-    device_binding: DeviceBinding
-    args: tuple[object, ...]  # `_init`'s trailing arguments: [device], *bound values
     torch_access_mode: TorchAccessMode
     doc: bytes  # the launcher's `__text_signature__`
 
@@ -107,22 +103,19 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
 
     In order: the option's own values; `TRITON_INTERPRET=1`, tuner wrappers
     and the kernel; its annotations; `dynamic_options` and `options=`; the
-    grid; the Torch access mode; warnings; bound values; then provisioning,
-    which may reach the network.
+    grid; the Torch access mode; warnings; then provisioning, which may reach
+    the network.
 
     Raises:
         UnsupportedKernel: The kernel or an option is outside intj's scope,
             a Triton compile hook is set, or the kernel cache's library
             cannot be provisioned.
-        TypeError: A malformed option, or bind_device/bind_args that do not
-            fit the kernel.
+        TypeError: A malformed option.
         ValueError: A malformed grid option.
 
     Warns:
         ClassGlobalWarning: `assume_constant_globals=True` keyed a class
             global by its qualified name.
-        RuntimeWarning: `verify_annotation=True` cannot verify a bound
-            pointer's range assumption.
     """
     assert option.delayed is None, "resolve delayed first"
     dynamic = _check_values(option)
@@ -137,18 +130,12 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
     _check_dynamic(dynamic, options, kernel)
     resolved = _mark_dynamic(resolved, dynamic)
     options = {n: v for n, v in options.items() if n not in baked_options}
-    # unbound: binding below changes no parameter's place in the call
     numbered = call_layout(resolved)
     grid = _grid(option, resolved, numbered, dynamic)
     access = render_module._resolve_torch_access_mode(option.torch_access_mode)  # pyright: ignore[reportPrivateUsage]  # shared access checks
-    _warn_unverifiable(option, resolved, kernel, global_values)
-    params, device_binding, args, hidden = _bind(option, resolved)
-    if grid.mode == "py":
-        grid = dataclasses.replace(grid, hidden=hidden)
-    layout = key_layout(call_layout(params), device_binding, dynamic)
-    doc = _launch_doc(
-        layout.params, device_binding is DeviceBinding.FIXED, grid, dynamic
-    )
+    _warn_unverifiable(kernel, global_values)
+    layout = key_layout(numbered, dynamic=dynamic)
+    doc = _launch_doc(layout.params, grid, dynamic)
     # a declared knob is per call: leaving its live value out keeps it out
     # of the RenderKey, so it cannot build a module per value
     knob_values = (
@@ -161,7 +148,7 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
     return BuildPlan(
         option=option,
         jit_func=kernel,
-        params=params,
+        params=resolved,
         layout=layout,
         compile_options=tuple(options.items()),
         baked_options=tuple(baked_options),
@@ -169,8 +156,6 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
         knob_values=knob_values,
         global_values=global_values,
         grid=grid,
-        device_binding=device_binding,
-        args=args,
         torch_access_mode=access,
         doc=doc,
     )
@@ -358,9 +343,10 @@ def _grid(
     numbered: tuple[Param, ...],
     dynamic: tuple[str, ...],
 ) -> Grid:
-    """Returns the launcher's grid, `grid_cpp` compiled; `grid_py` gets its values once bound."""
+    """Returns the launcher's grid, `grid_cpp` compiled."""
     if option.grid_py is not None:
-        return Grid("py", fn=option.grid_py)
+        baked = tuple(p.baked for p in resolved if p.annotation.baked_value)
+        return Grid("py", fn=option.grid_py, hidden=baked)
     if option.grid_cpp is None:
         if option.grid_arg_num is None:
             return Grid("object")
@@ -380,22 +366,9 @@ def _grid(
 
 
 def _warn_unverifiable(
-    option: MakeLauncherOption,
-    resolved: tuple[ResolvedParam, ...],
     kernel: JitFunction,
     global_values: tuple[tuple[str, str, tuple[object, ...]], ...],
 ) -> None:
-    if option.verify_annotation:
-        for p in resolved:
-            if (
-                p.annotation.bind_value == "pointer"
-                and p.annotation.pointer_range_32 == "assume"
-            ):
-                _warn(
-                    f"intj: pointer-range assumption for bound pointer {p.name!r} "
-                    "cannot be verified from an address and will be trusted",
-                    RuntimeWarning,
-                )
     classes = sorted(
         {".".join(c[1:]) for _, _, v in global_values for c in _class_globals(v)}
     )
@@ -408,82 +381,8 @@ def _warn_unverifiable(
         )
 
 
-def _bind(
-    option: MakeLauncherOption, resolved: tuple[ResolvedParam, ...]
-) -> tuple[
-    tuple[ResolvedParam, ...], DeviceBinding, tuple[object, ...], tuple[object, ...]
-]:
-    """Checks the bound device and values against the kernel.
-
-    Returns:
-        The parameters with bound tensors' types resolved, the device binding,
-        `_init`'s trailing arguments, and `grid_py`'s fixed values.
-    """
-    device = option.bind_device
-    if type(device) is bool:
-        raise TypeError(
-            "intj: bind_device takes an int device ordinal, not a flag; "
-            "use k.__self__.bind_device_args(ordinal)"
-        )
-    if device is not None and (type(device) is not int or not 0 <= device <= 2**31 - 1):
-        raise TypeError("intj: device ordinal must be an int in [0, 2**31)")
-    values = cast(object, option.bind_args)  # as given: nothing checked it
-    if values is None:
-        values = {}
-    if not (isinstance(values, Mapping) and all(type(k) is str for k in values)):
-        raise TypeError("intj: bind_args must be None or a mapping keyed by str")
-    names = {p.name for p in resolved if p.annotation.bind_value is not None}
-    unknown = values.keys() - names
-    if unknown:
-        raise TypeError(f"intj: unknown bound parameter(s) {sorted(unknown)}")
-    missing = names - values.keys()
-    if missing:
-        raise TypeError(f"intj: missing bound parameter(s) {sorted(missing)}")
-    _imports.ensure_torch_imported()
-    _imports.ensure_triton_imported()
-    bound_params: list[ResolvedParam] = []
-    for p in resolved:
-        annotation = p.annotation
-        if annotation.bind_value == "tensor":
-            value = values[p.name]
-            if value is not None and type(value) not in (
-                _imports.torch.Tensor,
-                _imports.torch.nn.Parameter,
-            ):
-                raise TypeError(
-                    f"intj: bound tensor {p.name!r} must be a tensor or None"
-                )
-            if annotation.types == (None,) and value is not None:
-                raise TypeError(
-                    f"intj: bound tensor {p.name!r} must match declared None type"
-                )
-            if annotation.types is None:
-                ty = None
-                if value is not None:
-                    tensor: Any = value
-                    dtype = triton_name(tensor.dtype)
-                    if dtype is None:
-                        raise TypeError(
-                            f"intj: bound tensor {p.name!r} has unsupported dtype {tensor.dtype}"
-                        )
-                    ty = "*" + dtype
-                annotation = dataclasses.replace(annotation, types=(ty,))
-        bound_params.append(dataclasses.replace(p, annotation=annotation))
-    params = tuple(bound_params)
-    bound_values = tuple(values[p.name] for p in params if p.name in names)
-    hidden = tuple(
-        values[p.name] if p.name in names else p.baked
-        for p in params
-        if p.annotation.bind_value is not None or p.annotation.baked_value
-    )
-    device_binding = DeviceBinding.NOT_FIXED if device is None else DeviceBinding.FIXED
-    args = (*(() if device is None else (device,)), *bound_values)
-    return params, device_binding, args, hidden
-
-
 def _launch_doc(
     params: Sequence[Param],
-    fixed_device: bool,
     grid: Grid,
     dynamic: Sequence[str] = (),
 ) -> bytes:
@@ -500,7 +399,7 @@ def _launch_doc(
     }.get(grid.mode, [])
     occupied = set(public) | set(extras) | set(values)
     controls: list[str] = []
-    for name in (["stream"] if fixed_device else ["device", "stream"]) + grid_names:
+    for name in ["device", "stream"] + grid_names:
         while name in occupied or name in controls:
             name += "_"
         controls.append(name)

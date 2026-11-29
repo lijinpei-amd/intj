@@ -87,7 +87,7 @@ def callback(iters: int, batches: int) -> None:
     callback and inserts a cache entry; the callback count is checked afterwards.
     """
     tensors = tuple(torch.zeros(1, device="cuda") for _ in range(3))
-    launch = make_launcher(callback_kernel, no_gpu=True).__self__.bind_device_args(0)
+    launch = make_launcher(callback_kernel, no_gpu=True)
     count = 0
 
     def compile_callback(_key, nparams, _device, *_args):
@@ -97,19 +97,19 @@ def callback(iters: int, batches: int) -> None:
 
     override_compile(launch, compile_callback)
     for i in range(100):
-        launch(0, 1, *tensors, -(i + 1))
+        launch(0, 0, 1, *tensors, -(i + 1))
     samples = []
     for batch in range(batches):
         start = time.perf_counter_ns()
         for i in range(batch * iters + 1, (batch + 1) * iters + 1):
-            launch(0, 1, *tensors, i)
+            launch(0, 0, 1, *tensors, i)
         samples.append((time.perf_counter_ns() - start) / iters)
     assert count == 100 + iters * batches, (count, iters, batches)
     print(f"callback_count={count} (100 warmup + {iters * batches} unique misses)")
     report("INTJ cold compile callback + cache", samples)
     report(
         "INTJ hot call (no callback)",
-        time_calls(launch, iters, batches, (0, 1, *tensors, 1)),
+        time_calls(launch, iters, batches, (0, 0, 1, *tensors, 1)),
     )
     noop = make_launcher(three, no_gpu=True)
     report(

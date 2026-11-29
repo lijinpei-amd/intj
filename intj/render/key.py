@@ -7,7 +7,7 @@ import hashlib
 import json
 from typing import Any
 
-from ..annotation import CanonicalAnnotation, DeviceBinding
+from ..annotation import CanonicalAnnotation
 
 
 @dataclasses.dataclass(frozen=True)
@@ -105,14 +105,12 @@ class RenderKey:
     kernel_repr: str
     params: tuple[Param, ...]
     nwords: int  # spec-key length, in uint64 words
-    device_binding: DeviceBinding
-    device_offset: int | None
+    device_offset: int  # the device byte's offset in the key
     verify_annotation: bool
     max_slots: int  # kernel param slots, upper bound
     spec_pointer_range: int  # 1 if the backend specializes pointers on a 2 GiB range
     driver_path: str
     launch_symbol: str
-    device_symbol: str
     error_symbol: str
     error_style: str  # "return" | "outparam"
     torch_access_mode: str  # resolved TorchAccessMode value

@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from intj import Argument, BindValue, Constexpr, NEVER, TorchAccessMode, make_launcher
+from intj import Argument, Constexpr, NEVER, TorchAccessMode, make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
 
 
@@ -80,11 +80,10 @@ def test_decorator_factory_form_matches_call_form_with_grid_arg_num():
 def test_grid_arg_num_zero_skips_launch_and_argument_decode():
     launcher = make_launcher(write_programs, grid_arg_num=2, no_gpu=True)
     assert launcher(0, 0, 0, 3, object(), object(), object()) is None
-    fixed = make_launcher(
-        write_programs, grid_arg_num=3, no_gpu=True
-    ).__self__.bind_device_args(0)
-    fixed.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(fixed).parameters) == (
+    three = make_launcher(write_programs, grid_arg_num=3, no_gpu=True)
+    three.__self__.build()  # the build sets the signature
+    assert tuple(inspect.signature(three).parameters) == (
+        "device",
         "stream",
         "grid_x",
         "grid_y",
@@ -93,7 +92,7 @@ def test_grid_arg_num_zero_skips_launch_and_argument_decode():
         "X",
         "Y",
     )
-    assert fixed(0, 1, 0, 3, object(), object(), object()) is None
+    assert three(0, 0, 1, 0, 3, object(), object(), object()) is None
 
 
 def test_grid_modes_validate_options_and_keep_separate_modules():
@@ -185,30 +184,27 @@ def test_grid_py_callback_cycle_is_collected():
     assert callback_ref() is None
 
 
-def test_grid_py_receives_baked_and_bound_values():
+def test_grid_py_receives_baked_values():
     seen = []
 
     def grid(meta):
         seen.append(dict(meta))
         return (0,)
 
-    factory = make_launcher(
+    launch = make_launcher(
         write_programs,
         grid_py=grid,
         no_gpu=True,
-        extra_annotation={
-            "out": Argument(
-                type=tl.pointer_type(tl.int32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-            "X": Constexpr(value=3),
-        },
+        extra_annotation={"X": Constexpr(value=3)},
     )
-    launch = factory.__self__.bind_device_args(0, out=0)
     launch.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(launch).parameters) == ("stream", "Y")
-    assert launch(0, 2) is None
+    assert tuple(inspect.signature(launch).parameters) == (
+        "device",
+        "stream",
+        "out",
+        "Y",
+    )
+    assert launch(0, 0, 0, 2) is None
     assert seen == [{"out": 0, "X": 3, "Y": 2}]
 
 
@@ -307,30 +303,31 @@ def test_grid_cpp_validates_final_dimensions_and_checked_arithmetic():
         floor(0, 0, 0, -(2**63), 2)
 
 
-def test_grid_cpp_fixed_device_reuses_baked_value_and_prepends_extra():
+def test_grid_cpp_reuses_baked_value_and_prepends_extra():
     def grid(X: int, Y: int, *, cap: int):
         return (X + Y - cap,)
 
-    factory = make_launcher(
+    launch = make_launcher(
         write_programs,
         grid_cpp=grid,
         no_gpu=True,
         extra_annotation={
-            "out": Argument(
-                type=tl.pointer_type(tl.int32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
+            "out": Argument(type=tl.pointer_type(tl.int32), specialize=NEVER),
             "X": Constexpr(value=3),
         },
     )
-    launch = factory.__self__.bind_device_args(0, out=0)
     launch.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(launch).parameters) == ("stream", "cap", "Y")
-    assert launch(0, 7, 4) is None  # 3 + 4 - 7 = 0
+    assert tuple(inspect.signature(launch).parameters) == (
+        "device",
+        "stream",
+        "cap",
+        "out",
+        "Y",
+    )
+    assert launch(0, 0, 7, 0, 4) is None  # 3 + 4 - 7 = 0
     with pytest.raises(ValueError, match="grid dimensions"):
-        launch(0, 8, 4)
-    assert launch(0, 6, 4) is None
+        launch(0, 0, 8, 0, 4)
+    assert launch(0, 0, 6, 0, 4) is None
 
 
 def test_grid_controls_do_not_change_kernel_specialization():
@@ -385,7 +382,6 @@ def test_cuda_grid_modes_compile_without_cuda_gpu(tmp_path):
             key,
             driver_path="/intj-test-no-driver.so",
             launch_symbol=backend.launch_symbol,
-            device_symbol=backend.device_symbol,
             error_symbol=backend.error_symbol,
             error_style=backend.error_style,
         )

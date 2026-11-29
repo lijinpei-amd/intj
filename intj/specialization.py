@@ -19,7 +19,6 @@ from . import _imports
 from .annotation import (
     CacheKeyField,
     CanonicalAnnotation,
-    DeviceBinding,
     ResolvedParam,
     canonical_value,
 )
@@ -34,11 +33,7 @@ def _cache_key_fields(
     annotation: CanonicalAnnotation,
 ) -> tuple[CacheKeyField, ...]:
     """Returns the unplaced key fields `annotation` contributes to the spec key."""
-    if (
-        annotation.dynamic
-        or annotation.baked_value
-        or annotation.bind_value is not None
-    ):
+    if annotation.dynamic or annotation.baked_value:
         return ()
     types = annotation.types
     if annotation.kind == "constexpr":
@@ -91,30 +86,25 @@ class _Placement:
 
     Attributes:
         fields: `(parameter index, placed field)` pairs, in the input order.
-        device_offset: The byte offset of the device slot, or None when the
-            device is fixed.
+        device_offset: The byte offset of the device slot.
         nwords: The spec-key length, in uint64 words.
     """
 
     fields: tuple[tuple[int, CacheKeyField], ...]
-    device_offset: int | None
+    device_offset: int
     nwords: int
 
 
-def _layout_fields(
-    fields: tuple[tuple[int, CacheKeyField], ...], device_binding: DeviceBinding
-) -> _Placement:
-    """Places `fields` in the key, widest first, then the device slot if keyed."""
+def _layout_fields(fields: tuple[tuple[int, CacheKeyField], ...]) -> _Placement:
+    """Places `fields` in the key, widest first, then the device slot."""
     ordered = sorted(enumerate(fields), key=lambda item: -item[1][1].width)
     offsets: dict[int, int] = {}
     offset = 0
     for source_index, (_, field) in ordered:
         offsets[source_index] = offset
         offset += field.width
-    device_offset = None
-    if device_binding is DeviceBinding.NOT_FIXED:
-        device_offset = offset
-        offset += 1
+    device_offset = offset
+    offset += 1
     placed = tuple(
         (param_index, dataclasses.replace(field, offset=offsets[source_index]))
         for source_index, (param_index, field) in enumerate(fields)
@@ -132,11 +122,7 @@ def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[Param, ...]:
     memo = 0
     for p in resolved:
         annotation = p.annotation
-        public = (
-            not annotation.baked_value
-            and annotation.bind_value is None
-            and not annotation.dynamic
-        )
+        public = not annotation.baked_value and not annotation.dynamic
         slot = None
         if public and _object_capable(annotation):
             slot, memo = memo, memo + 1
@@ -154,21 +140,19 @@ class KeyLayout:
 
     Attributes:
         params: The call layout's parameters, their key fields placed.
-        device_offset: The byte offset of the device slot, or None when the
-            device is fixed.
+        device_offset: The byte offset of the device slot.
         nwords: The spec-key length, in uint64 words.
         dynamic: The dynamic values' slots, in call order.
     """
 
     params: tuple[Param, ...]
-    device_offset: int | None
+    device_offset: int
     nwords: int
     dynamic: tuple[DynamicSlot, ...]
 
 
 def key_layout(
     call: Sequence[Param],
-    device_binding: DeviceBinding,
     dynamic: Sequence[str] = (),
 ) -> KeyLayout:
     """Places the key fields of `call` and of its dynamic values.
@@ -184,7 +168,7 @@ def key_layout(
         for j, name in enumerate(dynamic)
         for field in _dynamic_key_fields(name)
     )
-    placement = _layout_fields(fields, device_binding)
+    placement = _layout_fields(fields)
     params = tuple(
         dataclasses.replace(
             p,
@@ -320,11 +304,11 @@ def compiler_input(
 ) -> CompilerInput:
     """Returns the annotated compiler input triton would build for one call.
 
-    `public_args` are the call's public arguments; bound parameters count as
-    None and fixed ones come from `baked_values`. Annotated facts apply as
-    declared; `auto` ones are specialized the way triton does. `ranges` holds,
-    by parameter index, whether a tensor's range is within 2 GiB as the spec
-    key already measured it; Triton is told that rather than measuring again.
+    `public_args` are the call's public arguments; fixed ones come from
+    `baked_values`. Annotated facts apply as declared; `auto` ones are
+    specialized the way triton does. `ranges` holds, by parameter index,
+    whether a tensor's range is within 2 GiB as the spec key already measured
+    it; Triton is told that rather than measuring again.
     """
     _imports.ensure_triton_imported()
     signature: list[tuple[str, str]] = []
@@ -334,11 +318,7 @@ def compiler_input(
     bare: list[tuple[int, ...]] = []
     for param in params:
         annotation = param.annotation
-        if annotation.bind_value is not None:
-            # Bound type/facts are fixed in this module. Only inferred None
-            # becomes a compiler constant; no callback owns a bound value.
-            value = None
-        elif param.call_index is None:
+        if param.call_index is None:
             assert baked_values is not None, (
                 "fixed values must accompany their canonical annotations"
             )
@@ -439,7 +419,7 @@ def _lists_attrs(
     # float or None.
     if jit_param.do_not_specialize or not fact_applies(ty, "aligned_16"):
         return False
-    if annotation.triton_typed and annotation.bind_value is None:
+    if annotation.triton_typed:
         return not (
             value is None
             or type(value) in (bool, float)

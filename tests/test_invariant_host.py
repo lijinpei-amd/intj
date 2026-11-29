@@ -503,7 +503,7 @@ def random_cases(rng, tensors, extra, count):
     pools = []
     for p in _merge_annotations(mixed, extra):
         a = p.annotation
-        if a.baked_value or a.bind_value is not None:
+        if a.baked_value:
             continue  # not in the public call
         pool = runtime if a.kind == "argument" else constexpr
         pools.append([v for v in pool if _likely_fits(v, a)] or pool)
@@ -522,9 +522,9 @@ def test_random_annotations_key_as_triton_compiles(seed, tensors, truth):
 def test_host_invariant_catches_overlapping_key_fields(monkeypatch, tensors, truth):
     original = specialization._layout_fields
 
-    def overlapping(fields, device_binding):
+    def overlapping(fields):
         # every descriptor on the first one's byte: the last write wins
-        placed = original(fields, device_binding)
+        placed = original(fields)
         first = next(f.offset for _, f in placed.fields if f.kind == "descriptor")
         return dataclasses.replace(
             placed,

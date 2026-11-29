@@ -1,5 +1,5 @@
 # pyright: standard
-"""The launcher object: decoration records options; check() and bind_args/unbind_args."""
+"""The launcher object: decoration records options; check() and the option edits."""
 
 import dataclasses
 import gc
@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 
 from intj import MakeLauncherOption, compiler, make_launcher
-from intj.annotation import NEVER, Argument, BindValue, Constexpr
+from intj.annotation import Constexpr
 from intj.launcher import Launcher, UnsupportedKernel
 from intj.options import OPTION_FIELDS, MakeLauncherKwargs
 from intj.torch_intf.torch_abi import TorchAccessMode
@@ -26,9 +26,6 @@ def store(x, n):
     tl.store(x + tl.arange(0, 1), n)
 
 
-_POINTER = Argument(
-    type=tl.pointer_type(tl.float32), specialize=NEVER, bind_value=BindValue.POINTER
-)
 _HOST = {"no_gpu": True, "torch_access_mode": TorchAccessMode.INTERPRETER}
 
 
@@ -170,41 +167,18 @@ def _option(launch):
     return option
 
 
-def test_bind_and_unbind_derive_new_launchers():
-    base = make_launcher(store, extra_annotation={"x": _POINTER}, **_HOST)
-    bound = base.__self__.bind_args(x=0)
-    fixed = bound.__self__.bind_device_args(3)
-    assert _option(base).bind_args is None
-    assert _option(bound).bind_args == {"x": 0}
-    assert (_option(fixed).bind_device, _option(fixed).bind_args) == (3, {"x": 0})
-    assert _option(fixed.__self__.unbind_device_args()) == _option(bound)
-    assert _option(bound.__self__.unbind_args()) == _option(base)
-    assert _option(fixed.__self__.bind_device_args(None)).bind_device is None
-    assert bound(0, 0, 1, 4) is None and fixed(0, 1, 4) is None
-    with pytest.raises(TypeError, match="missing"):
-        bound.__self__.unbind_args()(0, 0, 1, 4)
-
-
 def test_each_launcher_checks_its_own_options(monkeypatch):
     import intj.launcher as launcher
 
     calls = []
     real = launcher.build_plan
     monkeypatch.setattr(
-        launcher, "build_plan", lambda o: calls.append(o.bind_device) or real(o)
+        launcher, "build_plan", lambda o: calls.append(o.ndebug) or real(o)
     )
-    base = make_launcher(store, extra_annotation={"x": _POINTER}, **_HOST)
-    for k in (base.__self__.bind_args(x=0), base.__self__.bind_device_args(0, x=0)):
-        k.__self__.check()
-    assert calls == [None, 0]
-
-
-def test_bind_on_a_built_launcher_returns_an_unbuilt_one():
     base = make_launcher(store, **_HOST)
-    assert base(0, 0, 1, 0, 4) is None
-    child = base.__self__.bind_device_args(0)
-    assert child.__self__._C_module is None
-    assert child(0, 1, 0, 4) is None and base(0, 0, 1, 0, 4) is None
+    for k in (base, base.__self__.replace_delayed(_second)):
+        k.__self__.check()
+    assert calls == [True, False]
 
 
 def test_check_is_a_dry_run():
@@ -233,36 +207,22 @@ def test_launcher_object_is_not_instantiable():
         type(launch.__self__)()
 
 
-def test_bind_device_true_points_at_the_method():
-    launch = make_launcher(store, bind_device=True, **_HOST)
-    with pytest.raises(
-        TypeError, match=r"not a flag; use k.__self__.bind_device_args\(ordinal\)"
-    ):
-        launch.__self__.check()
-
-
 def test_kwargs_typeddict_matches_the_dataclass():
     assert set(MakeLauncherKwargs.__annotations__) == OPTION_FIELDS
     assert "jit_func" not in OPTION_FIELDS and "delayed" not in OPTION_FIELDS
 
 
 def test_decoration_snapshots_mutable_arguments():
-    annotations: dict[str, object] = {"x": _POINTER}
-    values, dynamic = {"x": 0}, []
+    annotations: dict[str, object] = {}
+    dynamic = []
     launch = make_launcher(
-        store,
-        extra_annotation=annotations,
-        bind_args=values,
-        dynamic_options=dynamic,
-        **_HOST,
+        store, extra_annotation=annotations, dynamic_options=dynamic, **_HOST
     )
-    annotations["n"] = Constexpr(value=5)
-    values["x"] = 2**64  # would overflow the bound pointer at the first call
+    annotations["n"] = Constexpr(value=5)  # would conflict: n is not a constexpr
     dynamic.append("num_warps")  # would be refused: no_gpu compiles nothing
-    assert launch(0, 0, 1, 4) is None
+    assert launch(0, 0, 1, 0, 4) is None
     option = _option(launch)
-    assert option.extra_annotation == {"x": _POINTER}
-    assert option.bind_args == {"x": 0} and option.dynamic_options == ()
+    assert option.extra_annotation == {} and option.dynamic_options == ()
 
 
 def test_concurrent_first_decorations_share_one_stub(kern_dir):
@@ -316,10 +276,6 @@ def _second():
 
 
 _EDITS = [
-    ("bind_args", (), {"x": 0}),
-    ("bind_device_args", (3,), {"x": 0}),
-    ("unbind_args", (), {}),
-    ("unbind_device_args", (), {}),
     ("replace_delayed", (_second,), {}),
     ("replace_delayed", (None,), {}),
     ("chain_delayed", (_second,), {}),
@@ -328,14 +284,7 @@ _EDITS = [
 
 
 def _edit_base():
-    return make_launcher(
-        store,
-        extra_annotation={"x": _POINTER},
-        bind_args={"x": 1},
-        bind_device=2,
-        delayed=_first,
-        **_HOST,
-    )
+    return make_launcher(store, delayed=_first, **_HOST)
 
 
 def _comparable(option):
@@ -437,20 +386,23 @@ def test_chain_delayed_validates_each_function():
 
 
 def test_concurrent_in_place_edits_both_land():
-    k = make_launcher(store, extra_annotation={"x": _POINTER}, **_HOST)
-    barrier = threading.Barrier(2)
+    k = make_launcher(store, **_HOST)
+    barrier, ran = threading.Barrier(2), []
 
-    def bind(name):
+    def chain(name):
         barrier.wait()
-        for i in range(200):
-            k.__self__._bind_args(**{f"{name}{i}": i})
+        for i in range(50):
+            k.__self__._chain_delayed(lambda tag=(name, i): ran.append(tag) or {})
 
-    threads = [threading.Thread(target=bind, args=(n,)) for n in ("a", "b")]
+    threads = [threading.Thread(target=chain, args=(n,)) for n in ("a", "b")]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert len(_option(k).bind_args or {}) == 400
+    delayed = _option(k).delayed
+    assert delayed is not None
+    delayed()
+    assert len(ran) == 100
 
 
 def test_in_place_edit_racing_the_first_call():
@@ -461,21 +413,19 @@ def test_in_place_edit_racing_the_first_call():
         time.sleep(0.2)  # the other thread's edit waits on the build lock
         return _HOST
 
-    k = make_launcher(
-        store, extra_annotation={"x": _POINTER}, bind_args={"x": 0}, delayed=delayed
-    )
+    k = make_launcher(store, delayed=delayed)
     errors = []
 
     def edit():
         started.wait()
         try:
-            k.__self__._bind_args(x=8)
+            k.__self__._chain_delayed(_second)
         except RuntimeError as error:
             errors.append(str(error))
 
     t = threading.Thread(target=edit)
     t.start()
-    assert k(0, 0, 1, 4) is None
+    assert k(0, 0, 1, 0, 4) is None
     t.join()
     assert len(errors) == 1 and "options are fixed" in errors[0]
-    assert _option(k).bind_args == {"x": 0}  # what the module was built from
+    assert _option(k).ndebug is True  # what the module was built from

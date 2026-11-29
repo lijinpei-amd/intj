@@ -344,7 +344,7 @@ class KernelCompiler:
             ranges=ranges,
         )
         identity = _Identity.of(source, canonical, dyn_knobs)
-        # b"" is a keyless launcher's one key; seen is per launcher.
+        # seen is per launcher.
         if self.seen.setdefault(keyblob, identity) != identity:
             raise RuntimeError(
                 "intj: one spec key maps to two annotated ASTSource inputs; this is an intj bug"

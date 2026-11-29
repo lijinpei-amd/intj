@@ -39,7 +39,7 @@ import pytest
 import torch
 
 from intj import compiler, launcher, launcher_base
-from intj.annotation import CanonicalAnnotation, DeviceBinding, ResolvedParam
+from intj.annotation import CanonicalAnnotation, ResolvedParam
 from intj.render import build
 from intj.render import module as render_module
 from intj.render.context import render
@@ -226,9 +226,7 @@ def test_abi_detect_names_the_table_the_torch_is_looked_up_by(
 
 
 #: x: tensor, n: int, m: do_not_specialize int, f: float, flag: bool, BLOCK: constexpr
-_AUTO = CanonicalAnnotation(
-    "argument", None, "auto", "auto", "auto", (), False, None, ()
-)
+_AUTO = CanonicalAnnotation("argument", None, "auto", "auto", "auto", (), False, ())
 _NEVER = dataclasses.replace(_AUTO, equal_to_one="never", aligned_16="never")
 _CONSTEXPR = dataclasses.replace(_AUTO, kind="constexpr")
 _LAYOUT = key_layout(
@@ -241,8 +239,7 @@ _LAYOUT = key_layout(
             ResolvedParam("flag", 4, _AUTO),
             ResolvedParam("BLOCK", 5, _CONSTEXPR),
         )
-    ),
-    DeviceBinding.NOT_FIXED,
+    )
 )
 _PARAMS, _DEVICE_OFFSET, _NWORDS = _LAYOUT.params, _LAYOUT.device_offset, _LAYOUT.nwords
 
@@ -321,14 +318,12 @@ def _key(mode: TorchAccessMode, driver_path: str = "") -> RenderKey:
         kernel_repr="test_runtime.kernel",
         params=_PARAMS,
         nwords=_NWORDS,
-        device_binding=DeviceBinding.NOT_FIXED,
         device_offset=_DEVICE_OFFSET,
         verify_annotation=False,
         max_slots=5,
         spec_pointer_range=1,
         driver_path=driver_path,
         launch_symbol="stub_launch",
-        device_symbol="",
         error_symbol="stub_error",
         error_style="return",
         torch_access_mode=mode.value,

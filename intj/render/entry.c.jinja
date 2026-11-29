@@ -32,9 +32,8 @@
 #endif
 
 #define INTJ_CPYTHON_STATIC_COMPILE_HEADER "{{ cpython_static_compile_header }}"
-#define INTJ_NBOUND {{ nbound }}
 #define INTJ_NMEMO {{ nmemo }}
-#define INTJ_NWORDS {{ key_words }}
+#define INTJ_NWORDS {{ nwords }}
 #define INTJ_KEY_BYTES {{ key_bytes }}
 #define INTJ_TORCH_ACCESS_{{ torch_access_name }} 1
 {% if return_compiled %}#define INTJ_RETURN_COMPILED 1
@@ -70,18 +69,12 @@ static_assert(sizeof(intj_cache) <= sizeof(((intj_bound_launcher *)0)->cache),
 #define INTJ_NDYN {{ ndyn }}
 #define INTJ_NSLOTS {{ nslots }}
 
-{% if fixed_device %}
-typedef int32_t (*intj_device_get_t)(int32_t *device, int32_t ordinal);
-{% endif %}
-
 /* Read-only once loaded: every mutable launch state is its launcher's. */
 typedef struct {
   PyTypeObject *launcher_type;
   PyObject *compile_name;
   intj_torch torch;
   intj_launch_t launch;
-{% if fixed_device %}  intj_device_get_t device_get;
-{% endif %}
 {% if error_style == 'return' %}  intj_error_string_ret_t error_string;
 {% else %}  intj_error_string_out_t error_string;
 {% endif %}
@@ -160,8 +153,6 @@ INTJ_B_PTR({% if t.dtype is not none %}st->torch.abi.dtype_index[{{ t.dtype }}]{
 {%- elif c.test == 'equal_to_one' -%}(!intj_integer_type(type_{{ i }}) || {{ d }}.bits == 1)
 {%- elif c.test == 'aligned_16' -%}(!(type_{{ i }} < INTJ_B_I32 || intj_integer_type(type_{{ i }})) || ({{ d }}.bits & 15u) == 0)
 {%- elif c.test == 'pointer_range_32' -%}(type_{{ i }} >= INTJ_B_I32 || {{ d }}.storage_nbytes <= 2147483647LL)
-{%- elif c.test == 'bound_type' -%}({{ d }}.kind != INTJ_VALUE_TENSOR || {% if c.type.dtype is not none %}intj_infer_type(&{{ d }}) == {{ type_code(c.type) }}{% else %}0{% endif %})
-{%- elif c.test == 'bound_aligned_16' -%}({{ d }}.bits & 15u) == 0
 {%- endif %}
 {%- endmacro %}
 
@@ -290,12 +281,6 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
                                        PyObject *const *args, uint64_t *key, uint64_t *vals, int *nparams,
                                        uint32_t device, intj_bound_launcher *bound, int8_t *ranges) {
   (void)ranges;
-{% if bound_params %}
-  if (INTJ_UNLIKELY(!bound)) {
-    PyErr_SetString(PyExc_TypeError, "intj: this module requires a bound launcher");
-    return -1;
-  }
-{% endif %}
 {% for word in range(nwords) %}  uint64_t key_word_{{ word }} = 0;
 {% endfor %}
 {% for part in auto_parts %}  uint32_t key_part_{{ part.part }} = 0;
@@ -326,14 +311,7 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
 {% endif %}
 {% else %}
   intj_decoded {{ d }};
-{% if p.decoder == 'bound_pointer' %}
-  {{ d }} = (intj_decoded){INTJ_VALUE_TENSOR, bound->pointer_bits[{{ p.bound_slot }}], NULL, 0, 0};
-{% elif p.decoder == 'bound_tensor' %}
-  if (intj_decode_bound_tensor(&st->torch, bound, {{ p.bound_slot }},
-                               {{ 1 if p.bound_range_check else 0 }},
-                               intj_param_names[{{ i }}], &{{ d }}) != 0)
-    return -1;
-{% elif p.decoder == 'constexpr_memo' %}
+{% if p.decoder == 'constexpr_memo' %}
   if (intj_decode_value(args[{{ p.call_index }}], intj_param_names[{{ i }}], bound,
                         &bound->memo[{{ p.memo }}], &{{ d }}) != 0)
     return -1;
@@ -449,8 +427,7 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
 {% endfor %}
 {% if not ndyn %}  (void)dyn;
 {% endif %}
-{% if device_write is none %}  (void)device;
-{% elif auto_decode %}  key_part_{{ device_write.word }} |=
+{% if auto_decode %}  key_part_{{ device_write.word }} |=
       (uint32_t)(uint8_t)device{% if device_write.shift %} << {{ device_write.shift }}{% endif %};
 {% else %}  key_word_{{ device_write.word }} |=
       (uint64_t)(uint8_t)device{% if device_write.shift %} << {{ device_write.shift }}{% endif %};
@@ -586,11 +563,7 @@ static PyObject *intj_driver_error(intj_state *st, const char *call, int32_t sta
 static INTJ_ALWAYS_INLINE intj_final *intj_lookup(intj_bound_launcher *bound, const uint64_t *key) {
   (void)key;
   INTJ_RDLOCK(&bound->lock);
-{% if nwords %}
   intj_final *s0 = intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key);
-{% else %}
-  intj_final *s0 = (intj_final *)bound->fixed_kernel;
-{% endif %}
   if (INTJ_UNLIKELY(!s0))
     INTJ_RWUNLOCK(&bound->lock);
   return s0;
@@ -683,27 +656,8 @@ static int intj_fill(intj_state *st, intj_bound_launcher *bound, const uint64_t 
 {% endif %}
   Py_DECREF(res);
   int taken = 0, failed = 0;
-{% if nwords %}
   intj_cache *cache = INTJ_BOUND_CACHE_OF(bound);
-{% endif %}
   INTJ_WRLOCK(&bound->lock);
-{% if not nwords %}
-  /* keyless: the launcher's one record, on the heap */
-  intj_final *stored = (intj_final *)bound->fixed_kernel;
-  if (!stored) {
-    stored = intj_refs_reserve(&bound->refs, INTJ_FINAL_REFS) == 0
-                 ? (intj_final *)PyMem_RawMalloc(sizeof(intj_final))
-                 : NULL;
-    if (stored) {
-      *stored = fresh;
-      bound->fixed_kernel = stored;
-      intj_final_list(&bound->refs, stored);
-      taken = 1;
-    } else {
-      failed = 1;
-    }
-  }
-{% else %}
   intj_final *stored = intj_cache_lookup(cache, key);
   if (!stored) {
     stored = intj_refs_reserve(&bound->refs, INTJ_FINAL_REFS) == 0
@@ -714,7 +668,6 @@ static int intj_fill(intj_state *st, intj_bound_launcher *bound, const uint64_t 
     if (taken)
       intj_final_list(&bound->refs, stored);
   }
-{% endif %}
   (void)stored;
   INTJ_RWUNLOCK(&bound->lock);
   if (!taken)
@@ -750,7 +703,6 @@ static INTJ_ALWAYS_INLINE int intj_parse_call(intj_state *st,
   }
 
   /* device / stream */
-{% if not fixed_device %}
   /* One byte of the key holds this, so the upper bound is load-bearing: device
    * 256 would alias device 0 and launch on the wrong context.  It is checked
    * here, with the parse, rather than beside the key build -- a zero-volume
@@ -761,11 +713,10 @@ static INTJ_ALWAYS_INLINE int intj_parse_call(intj_state *st,
     PyErr_SetString(PyExc_TypeError, "intj: device must be an int in [0, 256)");
     return -1;
   }
-{% endif %}
   {
     int64_t s;
-    if (INTJ_UNLIKELY(!PyLong_CheckExact(args[{{ stream_arg }}]) ||
-                      intj_as_i64(args[{{ stream_arg }}], &s) != 0 || s < 0)) {
+    if (INTJ_UNLIKELY(!PyLong_CheckExact(args[1]) ||
+                      intj_as_i64(args[1], &s) != 0 || s < 0)) {
       PyErr_SetString(PyExc_TypeError,
                       "intj: stream must be a non-negative int handle");
       return -1;
@@ -871,7 +822,7 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
     return NULL;
   }
   intj_state *st = (intj_state *)bound->st;
-  int64_t device{{ ' = bound->device_ordinal' if fixed_device }};
+  int64_t device;
   uint64_t stream;
   if (intj_parse_call(st, args, nargs, &device, &stream) != 0)
     return NULL;
@@ -884,8 +835,8 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
 #ifdef __cplusplus
   try {
 #endif
-    result = intj_call(st, device, stream, args + {{ lead_args }},
-                        nargs - {{ lead_args }}, bound, self);
+    result = intj_call(st, device, stream, args + 2,
+                        nargs - 2, bound, self);
 #ifdef __cplusplus
   } catch (const std::bad_alloc &) {
     PyErr_NoMemory();
@@ -911,8 +862,6 @@ static int intj_traverse_state(void *state, visitproc visit, void *arg) {
     Py_VISIT(bound->memo[k].obj);
   /* dtype_type: set by _init, dropped only by release */
   Py_VISIT(bound->objtab.dtype_type);
-  for (int i = 0; i < INTJ_NBOUND; i++)
-    Py_VISIT(bound->owners[i]);
   /* the kernel cache's and the object table's */
   return intj_refs_visit(bound, visit, arg);
 }
@@ -925,26 +874,10 @@ static void intj_release(void *state) {
   for (int k = 0; k < INTJ_NMEMO; k++)
     Py_CLEAR(bound->memo[k].obj);
   intj_objtab_clear(&bound->objtab);
-  for (int i = 0; i < INTJ_NBOUND; i++) {
-    Py_CLEAR(bound->owners[i]);
-#if defined(INTJ_TORCH_ACCESS_STATIC_COMPILE)
-    delete (at::Tensor *)bound->tensors[i];
-    bound->tensors[i] = NULL;
-#endif
-  }
-{% if nwords %}
   if (bound->cache_ready) {
     bound->cache_ready = 0;
     intj_cache_free(INTJ_BOUND_CACHE_OF(bound), intj_final_release);
   }
-{% elif fixed_device %}
-  intj_final *kernel = (intj_final *)bound->fixed_kernel;
-  bound->fixed_kernel = NULL;
-  if (kernel) {
-    intj_final_release(kernel);
-    PyMem_RawFree(kernel);
-  }
-{% endif %}
   intj_refs_free(&bound->refs);
   INTJ_RWLOCK_DESTROY(&bound->lock);
   PyMem_RawFree(bound);
@@ -953,7 +886,7 @@ static void intj_release(void *state) {
 static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t nargs);
 static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key};
 
-/* _init(launcher, interner, [grid_py, fixed values], [device], *bound)
+/* _init(launcher, interner, [grid_py, fixed values])
  * -> the entry's address.  Allocates and fills the launcher's state block, then
  * publishes it.  On failure the launcher is left unbuilt, so its next call
  * retries.
@@ -962,9 +895,9 @@ static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, in
 static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
   intj_state *st = (intj_state *)PyModule_GetState(self);
   intj_bound_launcher *bound = NULL;
-  if (nargs != 2 + {{ init_extra }} + INTJ_NBOUND) {
+  if (nargs != 2 + {{ grid_py_offset }}) {
     PyErr_Format(PyExc_TypeError, "intj: _init takes %d arguments, got %zd",
-                 2 + {{ init_extra }} + INTJ_NBOUND, nargs);
+                 2 + {{ grid_py_offset }}, nargs);
     return NULL;
   }
   PyTypeObject *type = Py_TYPE(args[0]);
@@ -996,15 +929,6 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nar
     return NULL;
   }
 {% endif %}
-{% if fixed_device %}
-  int64_t ordinal;
-  if (!PyLong_CheckExact(args[{{ grid_py_offset }}]) ||
-      intj_as_i64(args[{{ grid_py_offset }}], &ordinal) != 0 ||
-      ordinal < 0 || ordinal > INT32_MAX) {
-    PyErr_SetString(PyExc_TypeError, "intj: device ordinal must be an int in [0, 2**31)");
-    return NULL;
-  }
-{% endif %}
   bound = (intj_bound_launcher *)PyMem_RawCalloc(1, sizeof *bound);
   if (!bound)
     return PyErr_NoMemory();
@@ -1030,51 +954,11 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nar
     bound->grid_py = Py_NewRef(args[0]);
     bound->grid_hidden = Py_NewRef(args[1]);
 {% endif %}
-{% if fixed_device %}
-    bound->device_ordinal = ordinal;
-    int32_t handle; /* unused: the lookup only proves the ordinal */
-    int32_t status = st->device_get(&handle, (int32_t)ordinal);
-    if (status != 0) {
-      intj_driver_error(st, "{{ device_symbol }}", status);
-      goto fail;
-    }
-{% endif %}
-{% if nwords %}
     if (intj_cache_init(INTJ_BOUND_CACHE_OF(bound)) != 0) {
       PyErr_NoMemory();
       goto fail;
     }
     bound->cache_ready = 1;
-{% endif %}
-{% for p in bound_params %}
-{% set i = p.index %}
-{% if p.decoder == 'bound_tensor' %}
-    if (intj_bind_tensor(bound, {{ p.bound_slot }}, args[{{ p.init_arg }}],
-                          &st->torch, intj_param_names[{{ i }}]) != 0)
-      goto fail;
-{% else %}
-    intj_decoded decoded_{{ i }};
-    if (intj_decode_pointer(&st->torch, args[{{ p.init_arg }}], intj_param_names[{{ i }}],
-                            &decoded_{{ i }}) != 0)
-      goto fail;
-{% if p.bound_checks %}
-    int valid_{{ i }} = {% for c in p.bound_checks %}({{ check_expr(c, i) }}){{ ' && ' if not loop.last }}{% endfor %};
-    if (INTJ_UNLIKELY(!valid_{{ i }})) {
-{% for c in p.bound_checks %}
-      if (!({{ check_expr(c, i) }})) {
-        PyErr_Format(PyExc_{{ c.error }}, "intj: argument '%s' violates {{ c.message }}",
-                     intj_param_names[{{ i }}]);
-        goto fail;
-      }
-{% endfor %}
-    }
-    INTJ_ASSUME(valid_{{ i }});
-{% endif %}
-    bound->pointer_bits[{{ p.bound_slot }}] = decoded_{{ i }}.bits;
-    if (!PyLong_CheckExact(args[{{ p.init_arg }}]))
-      bound->owners[{{ p.bound_slot }}] = Py_NewRef(args[{{ p.init_arg }}]);
-{% endif %}
-{% endfor %}
     PyObject *entry = PyLong_FromVoidPtr((void *)intj_bound_entry);
     if (!entry)
       goto fail;
@@ -1091,7 +975,7 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nar
   } catch (const std::exception &error) {
     PyErr_SetString(PyExc_RuntimeError, error.what());
   } catch (...) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: C++ exception while binding arguments");
+    PyErr_SetString(PyExc_RuntimeError, "intj: C++ exception while initializing a launcher");
   }
 #endif
 fail:
@@ -1141,7 +1025,7 @@ static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t na
   uint64_t vals[INTJ_NSLOTS];
   int np = 0;
   int8_t ranges[{{ range_len }}];
-  if (intj_pack(st, args + 1, args + 1 + INTJ_NDYN, key, vals, &np, {{ '(uint32_t)bound->device_ordinal' if fixed_device else '(uint32_t)device' }}, bound, ranges) != 0)
+  if (intj_pack(st, args + 1, args + 1 + INTJ_NDYN, key, vals, &np, (uint32_t)device, bound, ranges) != 0)
     return NULL;
   return Py_BuildValue("(y#i)", (const char *)key, (Py_ssize_t)INTJ_KEY_BYTES, np);
 }
@@ -1357,11 +1241,6 @@ static int intj_exec(PyObject *m) {
   st->launch = (intj_launch_t)intj_dlsym(gpu, "{{ launch_symbol }}");
   if (!st->launch)
     return -1;
-{% if fixed_device %}
-  st->device_get = (intj_device_get_t)intj_dlsym(gpu, "{{ device_symbol }}");
-  if (!st->device_get)
-    return -1;
-{% endif %}
 {% if error_style == 'return' %}
   st->error_string = (intj_error_string_ret_t)dlsym(gpu, "{{ error_symbol }}");
 {% else %}

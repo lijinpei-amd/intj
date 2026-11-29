@@ -155,8 +155,8 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
     """Times FFI and INTJ calls for each argument count and prints the medians.
 
     Each count gets an FFI packed no-op, typed no-op and empty-kernel launch, and
-    device-bound static-compile and runtime-shim INTJ launchers with no
-    specialization key. Batches alternate the case order.
+    static-compile and runtime-shim INTJ launchers keyed by the device alone.
+    Batches alternate the case order.
 
     Raises:
         RuntimeError: No CUDA or ROCm GPU is available.
@@ -220,13 +220,16 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
             )
             for mode in (TorchAccessMode.STATIC_COMPILE, TorchAccessMode.RUNTIME_SHIM):
                 launch = make_launcher(
-                    kernel,
-                    extra_annotation=annotation,
-                    torch_access_mode=mode,
-                ).__self__.bind_device_args(device)
-                assert launch.__self__.spec_key(0, *args) == (b"", count)
+                    kernel, extra_annotation=annotation, torch_access_mode=mode
+                )
+                assert launch.__self__.spec_key(0, *args) == (bytes(8), count)
                 cases.append(
-                    (count, f"INTJ {mode.value} kernel", launch, (stream, (1,), *args))
+                    (
+                        count,
+                        f"INTJ {mode.value} kernel",
+                        launch,
+                        (device, stream, (1,), *args),
+                    )
                 )
 
         results: dict[tuple[int, str], list[float]] = {
@@ -240,7 +243,7 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
                     )
         print(
             f"counts={counts} iters={iters} batches={batches} unit=us/call "
-            "(host-only, no timed sync); INTJ device-bound, no specialization key"
+            "(host-only, no timed sync); INTJ keyed by the device alone"
         )
         for (count, name), samples in results.items():
             print(
@@ -253,8 +256,8 @@ def main(iters: int, batches: int) -> None:
     """Times FFI no-ops and kernel launches against INTJ launchers and prints them.
 
     Checks the mixed kernel's output through every launcher before timing, then
-    compares 3-tensor and mixed tensor/int/float calls, with INTJ launchers both
-    per-call-device and device-bound. Batches alternate the case order.
+    compares 3-tensor and mixed tensor/int/float calls. Batches alternate the
+    case order.
 
     Raises:
         RuntimeError: No CUDA or ROCm GPU is available.
@@ -278,7 +281,6 @@ def main(iters: int, batches: int) -> None:
     grid = (1,)
     packed_nop = tvm_ffi.get_global_func("testing.nop")
     intj_launch = make_launcher(empty_kernel)
-    intj_bound = make_launcher(empty_kernel).__self__.bind_device_args(device)
     annotation = {
         **{
             name: Argument(type=tl.pointer_type(tl.float32), specialize=NEVER)
@@ -288,38 +290,32 @@ def main(iters: int, batches: int) -> None:
         "a": Argument(type=tl.float32, specialize=NEVER),
     }
     intj_mixed = make_launcher(mixed_kernel, extra_annotation=annotation)
-    intj_mixed_bound = make_launcher(
-        mixed_kernel, extra_annotation=annotation
-    ).__self__.bind_device_args(device)
     mixed_args = (*tensors, 1, 1.5)
     mixed_converted = (*converted, 1, 1.5)
     other_args = (*(tensor[1:] for tensor in tensors), 7, 2.0)
-    spec_key = intj_mixed_bound.__self__.spec_key
-    assert spec_key(0, *mixed_args) == spec_key(0, *other_args) == (b"", 5)
+    spec_key = intj_mixed.__self__.spec_key
+    assert spec_key(0, *mixed_args) == spec_key(0, *other_args) == (bytes(8), 5)
 
     cases = [
         ("FFI packed nop", packed_nop, converted),
         ("FFI typed nop", mod.typed_nop, converted),
         ("FFI empty kernel", mod.launch_empty, converted),
         ("INTJ empty kernel", intj_launch, (device, stream, grid, *tensors)),
-        ("INTJ fixed-device kernel", intj_bound, (stream, grid, *tensors)),
         ("FFI packed nop mixed", packed_nop, mixed_converted),
         ("FFI typed nop mixed", mod.typed_nop_mixed, mixed_converted),
         ("FFI mixed kernel", mod.launch_mixed, mixed_converted),
         ("INTJ mixed kernel", intj_mixed, (device, stream, grid, *mixed_args)),
-        ("INTJ fixed mixed kernel", intj_mixed_bound, (stream, grid, *mixed_args)),
     ]
     results: dict[str, list[float]] = {name: [] for name, *_ in cases}
     with tvm_ffi.use_raw_stream(converted[0].device, stream):
         for fn, args in (
             (mod.launch_mixed, mixed_converted),
             (intj_mixed, (device, stream, grid, *mixed_args)),
-            (intj_mixed_bound, (stream, grid, *mixed_args)),
         ):
             fn(*args)
             torch.cuda.synchronize()
             assert tensors[2][0].item() == 6.5
-        intj_mixed_bound(stream, grid, *other_args)
+        intj_mixed(device, stream, grid, *other_args)
         torch.cuda.synchronize()
         assert tensors[2][1].item() == 8.0
         for sample in range(batches):

@@ -184,8 +184,6 @@ def compile_grid(
                 steps.append(
                     Step("grid_input", var, a=Operand("arg", index), fn=kind, name=name)
                 )
-            elif param.annotation.bind_value is not None:
-                raise fail(arg, f"grid_cpp cannot read bound parameter {name!r}")
             else:
                 value = baked[param.index]
                 if (

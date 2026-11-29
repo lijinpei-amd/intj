@@ -123,92 +123,6 @@ class Launcher:
         """
         return self._C_spec_key(*args)
 
-    def _bind_args(self, /, **values: object) -> None:
-        """Merges `values` into this launcher's `bind_args`; `bind_args` copies instead.
-
-        A `bind_args` that `delayed` returns still replaces the result whole.
-
-        Raises:
-            RuntimeError: The launcher is built.
-        """
-        self._edit_options(
-            lambda o: dataclasses.replace(
-                o, bind_args={**(o.bind_args or {}), **values}
-            )
-        )
-
-    def bind_args(self, /, **values: object) -> LaunchFunction:
-        """Returns a new launcher with `values` merged into `bind_args`.
-
-        Validates nothing: a missing, unknown or mistyped value fails in the
-        new launcher's `check()`.  A bound tensor takes an exact
-        `torch.Tensor`, `torch.nn.Parameter`, or None.
-
-        This edits the explicit keyword: a `bind_args` that `delayed` returns
-        replaces the merged mapping whole when the launcher is built.
-        """
-        return self._copy_with(lambda k: k._bind_args(**values))
-
-    def _bind_device_args(self, ordinal: int | None, /, **values: object) -> None:
-        """Fixes this launcher to device `ordinal` in place; see `bind_device_args`.
-
-        A `bind_device` or `bind_args` that `delayed` returns still replaces
-        the edited one whole.
-
-        Raises:
-            RuntimeError: The launcher is built.
-        """
-        self._edit_options(
-            lambda o: dataclasses.replace(
-                o, bind_device=ordinal, bind_args={**(o.bind_args or {}), **values}
-            )
-        )
-
-    def bind_device_args(
-        self, ordinal: int | None, /, **values: object
-    ) -> LaunchFunction:
-        """Returns a new launcher fixed to device `ordinal`, `values` merged as for `bind_args`.
-
-        It is called as `(stream, grid, ...)` and owns a separate kernel
-        cache, or one kernel when no dynamic specialization key remains.
-        None is `unbind_device_args()`.
-
-        This edits the explicit keywords: a `bind_device` or `bind_args` that
-        `delayed` returns replaces the edited one whole when the launcher is
-        built, so the launcher is then fixed to the device `delayed` names.
-        """
-        return self._copy_with(lambda k: k._bind_device_args(ordinal, **values))
-
-    def _unbind_args(self) -> None:
-        """Drops this launcher's bound values in place; `unbind_args` copies instead.
-
-        A `bind_args` that `delayed` returns still applies.
-        """
-        self._edit_options(lambda o: dataclasses.replace(o, bind_args=None))
-
-    def unbind_args(self) -> LaunchFunction:
-        """Returns a new launcher with no bound values.
-
-        This edits the explicit keyword: a `bind_args` that `delayed` returns
-        still applies when the launcher is built.
-        """
-        return self._copy_with(lambda k: k._unbind_args())
-
-    def _unbind_device_args(self) -> None:
-        """Makes this launcher take the device per call; `unbind_device_args` copies instead.
-
-        A `bind_device` that `delayed` returns still applies.
-        """
-        self._edit_options(lambda o: dataclasses.replace(o, bind_device=None))
-
-    def unbind_device_args(self) -> LaunchFunction:
-        """Returns a new launcher that takes the device per call.
-
-        This edits the explicit keyword: a `bind_device` that `delayed`
-        returns still applies when the launcher is built.
-        """
-        return self._copy_with(lambda k: k._unbind_device_args())
-
     def _replace_delayed(self, fn: Callable[[], Mapping[str, Any]] | None, /) -> None:
         """Sets this launcher's `delayed` to `fn` (None drops it); `replace_delayed` copies instead.
 
@@ -319,7 +233,7 @@ class Launcher:
         module = render_module._build_module(b, _stub())  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
         grid_py = (b.grid.fn, b.grid.hidden) if b.grid.mode == "py" else ()
         state = self._new_compile_state(b)
-        address = module._init(self, _Interner(), *grid_py, *b.args)
+        address = module._init(self, _Interner(), *grid_py)
         self._compile_state = state
         return address, option, b.doc
 
@@ -416,7 +330,7 @@ def make_launcher(
     is an int or a tuple/list of up to 3 ints. Declared `dynamic_options`
     values follow the grid controls. The remaining call arguments are the
     kernel's public parameters, positionally, in declaration order. Baked
-    Argument and Constexpr values, and bound parameters, are omitted.
+    Argument and Constexpr values are omitted.
 
     Args:
         jit_func: A `@triton.jit` kernel; `check()` refuses one wrapped in
@@ -429,10 +343,6 @@ def make_launcher(
             passed per call, right after the grid controls, and keyed. One
             naming a `tl.constexpr` parameter passes that parameter here
             instead of among the kernel arguments.
-        bind_device: A non-negative int32 device ordinal: the launcher is
-            called as `(stream, grid, ...)` and owns a separate kernel cache,
-            or one kernel when no dynamic specialization key remains.
-        bind_args: Bound parameter name -> value; see `Launcher.bind_args`.
         grid_arg_num: Take that many (1, 2 or 3) separate grid dimensions
             instead of `grid`.
         grid_cpp: An annotated def computing the grid in the extension from
@@ -441,8 +351,7 @@ def make_launcher(
             returning the grid. `grid_arg_num`, `grid_cpp` and `grid_py` are
             mutually exclusive.
         extra_annotation: Parameter name -> annotation or shorthand: fixes
-            types or specialization facts, bakes values, or marks values for
-            binding.
+            types or specialization facts, or bakes values.
         torch_access_mode: How the module reads a tensor; None selects
             automatically. See `TorchAccessMode`.
         kernel_cache: The hash map behind the kernel cache; see `KernelCache`.
@@ -468,8 +377,7 @@ def make_launcher(
 
     Returns:
         The launcher, a C function whose `__self__` is its `Launcher`
-        (`bind_args`, `bind_device_args`, `unbind_args`, `unbind_device_args`,
-        `replace_delayed`, `chain_delayed`, `resolve_delayed`, each with an
+        (`replace_delayed`, `chain_delayed`, `resolve_delayed`, each with an
         in-place `_` twin, and `check`). Without `jit_func`, a decorator that makes one.
 
     Raises:

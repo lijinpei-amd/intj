@@ -131,7 +131,8 @@ launcher's C fields.
 The rendered C miss path calls `Launcher._compile_miss(keyblob, nparams,
 device, *dynamic, *args)` by name through the Python C API, the same call from
 every module, and reads back `(function, block_dim, shared, nparams[,
-compiled])`. `_build_body` stores the Python compile state in the launcher's
+compiled])`. When a `ptr_range=True` range is keyed, C also passes `ranges=`,
+a dict of the pointer ranges the key measured, by parameter index. `_build_body` stores the Python compile state in the launcher's
 `_compile_state` slot after `_init` succeeds, before C publishes the rendered
 entry: a `KernelCompiler` (the private compiled-kernel cache, specialization
 check map, compile options, and miss override). `Launcher._compile_miss` hands

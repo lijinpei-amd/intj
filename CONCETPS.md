@@ -38,9 +38,9 @@ and saves the absolute offset before the first launch.
 
 | Term | Definition |
 | --- | --- |
-| spec key | The bytes a launch looks its compiled kernel up by: the key fields of the parameters and dynamic values, then the device byte unless the launcher is bound to a device. |
+| spec key | The bytes a launch looks its compiled kernel up by: the key fields of the parameters and dynamic values, then the device byte. |
 | key field | One piece of the spec key: a parameter's `descriptor` (type and facts) or `payload` (a constexpr's value), or a dynamic value's `exact_kind`/`exact`. |
-| call layout | Where each parameter sits in the public call (`call_index`, None when baked, bound or dynamic) and which take objects (`memo`). Places no key field. |
+| call layout | Where each parameter sits in the public call (`call_index`, None when baked or passed with the dynamic values) and which take objects (`memo`). Places no key field. |
 | key layout | Where every key field sits in the spec key, widest first, and how many 64-bit words the key takes. |
 | compiler input | What Triton is given for one call: signature, constants and attrs. The key must never be coarser than it. |
 | scalar type name | Triton's canonical name for a scalar (`u1`, `i8`..`u64`, `fp32`, `fp64`); a pointer's is `*` plus its element's. `intj/scalar_types.py` holds their kinds and widths. |

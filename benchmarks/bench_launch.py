@@ -37,7 +37,6 @@ from intj import (
     Argument,
     Assume,
     Aligned,
-    BindValue,
     Constexpr,
     NEVER,
     PointerRange,
@@ -206,8 +205,8 @@ def main(iters=20000, batches=7, no_gpu=False):
     """Prints launch times for each argument annotation against the automatic map.
 
     Each row reports ns/call, its difference from the `auto map` row, and the
-    build and bind times. With `no_gpu`, tensors live on the CPU and launches
-    skip the driver.
+    build time. With `no_gpu`, tensors live on the CPU and launches skip the
+    driver.
     """
     n = 4096
     device = "cpu" if no_gpu else "cuda"
@@ -236,64 +235,32 @@ def main(iters=20000, batches=7, no_gpu=False):
     print(
         f"mode={'host-only' if no_gpu else 'gpu'}; {iters} calls × {batches} batches; median ns/call"
     )
-    print(
-        f"{'path':>19} {'ns/call':>10} {'Δ ns':>10} {'Δ %':>9} {'build ms':>10} {'bind ms':>9}"
-    )
+    print(f"{'path':>19} {'ns/call':>10} {'Δ ns':>10} {'Δ %':>9} {'build ms':>10}")
 
-    def row(
-        label,
-        annotation=None,
-        *,
-        verify=False,
-        binding=None,
-        fixed_device=False,
-        baked_n=False,
-        baked_block=False,
-    ):
-        """Builds, binds and times one `noop` launcher; prints and returns ns/call."""
+    def row(label, annotation=None, *, verify=False, baked_n=False, baked_block=False):
+        """Builds and times one `noop` launcher; prints and returns ns/call."""
         start = time.perf_counter_ns()
-        factory = make_launcher(
+        launcher = make_launcher(
             noop,
             extra_annotation=annotation,
             no_gpu=no_gpu,
             verify_annotation=verify,
         )
-        build_ms = (time.perf_counter_ns() - start) / 1e6
-        bind_ms = None
-        if binding is not None or fixed_device:
-            start = time.perf_counter_ns()
-            values = (
-                {"x": x if binding is BindValue.TENSOR else x.data_ptr()}
-                if binding
-                else {}
-            )
-            launcher = (
-                factory.__self__.bind_device_args(ordinal, **values)
-                if fixed_device
-                else factory.__self__.bind_args(**values)
-            )
-            bind_ms = (time.perf_counter_ns() - start) / 1e6
-        else:
-            launcher = factory
-        start = time.perf_counter_ns()
         module_of(launcher)  # the build, which make_launcher leaves to the first call
-        build_ms += (time.perf_counter_ns() - start) / 1e6
-        call_args = args[1:] if binding else args
+        build_ms = (time.perf_counter_ns() - start) / 1e6
+        call_args = args
         if baked_n:
-            call_args = (
-                call_args[: 2 if binding else 3] + call_args[3 if binding else 4 :]
-            )
+            call_args = call_args[:3] + call_args[4:]
         if baked_block:
             call_args = call_args[:-1]
-        controls = (stream, (1,)) if fixed_device else (ordinal, stream, (1,))
-        launch_args = controls + call_args
-        elapsed = bench(launcher, launch_args, iters, batches, sync)
+        elapsed = bench(
+            launcher, (ordinal, stream, (1,)) + call_args, iters, batches, sync
+        )
         baseline = elapsed if label == "auto map" else auto_ns
         delta = elapsed - baseline
-        binding_time = f"{bind_ms:.2f}" if bind_ms is not None else "-"
         print(
             f"{label:>19} {elapsed:10.1f} {delta:+10.1f} "
-            f"{delta / baseline * 100:+9.1f} {build_ms:10.2f} {binding_time:>9}"
+            f"{delta / baseline * 100:+9.1f} {build_ms:10.2f}"
         )
         return elapsed
 
@@ -315,29 +282,6 @@ def main(iters=20000, batches=7, no_gpu=False):
             "BLOCK": Constexpr(type=tl.int32, value=128),
         },
         baked_n=True,
-        baked_block=True,
-    )
-    row(
-        "bound tensor",
-        {
-            **fixed,
-            "x": Argument(type=pointer, specialize=NEVER, bind_value=BindValue.TENSOR),
-        },
-        binding=BindValue.TENSOR,
-    )
-    row(
-        "bound pointer",
-        {
-            **fixed,
-            "x": Argument(type=pointer, specialize=NEVER, bind_value=BindValue.POINTER),
-        },
-        binding=BindValue.POINTER,
-    )
-    row("fixed device map", fixed_device=True)
-    row(
-        "fixed device no-map",
-        {**fixed, "BLOCK": Constexpr(type=tl.int32, value=128)},
-        fixed_device=True,
         baked_block=True,
     )
 

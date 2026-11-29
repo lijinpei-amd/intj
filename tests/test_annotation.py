@@ -80,16 +80,6 @@ def test_assume_fact_values_require_exact_int(fact, specialization):
     "build,error,match",
     [
         (lambda: intj.Argument(type=[]), ValueError, "type sequence must not be empty"),
-        (
-            lambda: intj.Argument(bind_value=cast(Any, "tensor")),
-            TypeError,
-            "bind_value",
-        ),
-        (
-            lambda: intj.Argument(value=1, bind_value=intj.BindValue.POINTER),
-            ValueError,
-            "mutually exclusive",
-        ),
         (lambda: intj.Argument(ptr_range=cast(Any, 1)), TypeError, "ptr_range"),
         (lambda: intj.Assume(intj.EqualTo(2)), ValueError, r"EqualTo\(1\)"),
         (lambda: intj.Assume(intj.Aligned(8)), ValueError, r"Aligned\(16\)"),
@@ -330,9 +320,8 @@ def test_optional_tensor_annotations_resolve_as_unannotated_but_none_ok(
         tl.int32,
         None,
         intj.Argument(value=3),
-        intj.Argument(bind_value=intj.BindValue.TENSOR),
     ],
-    ids=["constexpr", "scalar", "none", "baked", "bound"],
+    ids=["constexpr", "scalar", "none", "baked"],
 )
 def test_tensor_annotation_rejects_non_tensor_declarations(tmp_path, extra):
     from intj.annotation import _merge_annotations
@@ -473,46 +462,6 @@ def test_annotation_sources_reject_conflicts(tmp_path, params, extra, decorator,
             "pointer",
         ),
         (
-            "x",
-            {
-                "x": intj.Argument(
-                    bind_value=intj.BindValue.POINTER, specialize=intj.NEVER
-                )
-            },
-            "pointer type",
-        ),
-        (
-            "x",
-            {
-                "x": intj.Argument(
-                    type=[tl.pointer_type(tl.int32)],
-                    bind_value=intj.BindValue.POINTER,
-                    specialize=intj.NEVER,
-                )
-            },
-            "pointer type",
-        ),
-        (
-            "x",
-            {
-                "x": intj.Argument(
-                    type=None, bind_value=intj.BindValue.POINTER, specialize=intj.NEVER
-                )
-            },
-            "pointer type",
-        ),
-        (
-            "x",
-            {
-                "x": intj.Argument(
-                    type=tl.int32,
-                    bind_value=intj.BindValue.TENSOR,
-                    specialize=intj.NEVER,
-                )
-            },
-            "pointer type",
-        ),
-        (
             "x: tl.constexpr",
             {
                 "x": intj.Constexpr(
@@ -525,17 +474,6 @@ def test_annotation_sources_reject_conflicts(tmp_path, params, extra, decorator,
         (
             "x",
             {"x": intj.Argument(specialize=intj.NEVER, ptr_range=True)},
-            "dead ptr_range",
-        ),
-        (
-            "x",
-            {
-                "x": intj.Argument(
-                    specialize=intj.Assume(intj.PointerRange(32)),
-                    bind_value=intj.BindValue.TENSOR,
-                    ptr_range=True,
-                )
-            },
             "dead ptr_range",
         ),
     ],
@@ -696,15 +634,6 @@ def test_baked_ints_refuse_facts_their_value_breaks(tmp_path, specialize, value,
         _merge_annotations(
             kernel, {"x": intj.Argument(value=value, specialize=specialize)}
         )
-
-
-def test_bound_values_still_refuse_auto_specialization(tmp_path):
-    from intj.annotation import _merge_annotations
-
-    kernel = kernel_with_params(tmp_path, "x")
-    tensor = intj.Argument(bind_value=intj.BindValue.TENSOR)
-    with pytest.raises(ValueError, match="AUTO specialization with a bound value"):
-        _merge_annotations(kernel, {"x": tensor})
 
 
 def _modes(annotation):
@@ -928,26 +857,25 @@ def test_make_launcher_resolves_before_target_discovery(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "widths,fixed_device,expected_offsets,device_offset,nwords",
+    "widths,expected_offsets,device_offset,nwords",
     [
-        ((8, 4, 2, 1), False, (0, 8, 12, 14), 15, 2),
-        ((1, 8, 1, 4, 2), False, (14, 0, 15, 8, 12), 16, 3),
-        ((2, 2, 1), True, (0, 2, 4), None, 1),
-        ((), True, (), None, 0),
+        ((8, 4, 2, 1), (0, 8, 12, 14), 15, 2),
+        ((1, 8, 1, 4, 2), (14, 0, 15, 8, 12), 16, 3),
+        ((2, 2, 1), (0, 2, 4), 5, 1),
+        ((), (), 0, 1),
     ],
 )
 def test_layout_key_fields_are_grouped_by_descending_alignment(
-    widths, fixed_device, expected_offsets, device_offset, nwords
+    widths, expected_offsets, device_offset, nwords
 ):
-    from intj.annotation import CacheKeyField, DeviceBinding
+    from intj.annotation import CacheKeyField
     from intj.specialization import _layout_fields
 
     layout = _layout_fields(
         tuple(
             (index, CacheKeyField("payload", width))
             for index, width in enumerate(widths)
-        ),
-        DeviceBinding.FIXED if fixed_device else DeviceBinding.NOT_FIXED,
+        )
     )
     assert tuple(field.offset for _, field in layout.fields) == expected_offsets
     assert layout.device_offset == device_offset
@@ -955,13 +883,13 @@ def test_layout_key_fields_are_grouped_by_descending_alignment(
 
 
 def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path):
-    from intj.annotation import DeviceBinding, _merge_annotations
+    from intj.annotation import _merge_annotations
     from intj.specialization import call_layout, key_layout
 
     kernel = kernel_with_params(
         tmp_path,
         "raw: tl.constexpr, typed: tl.constexpr, power: tl.constexpr, "
-        "nothing: tl.constexpr, fixed: tl.int32, changing: tl.int32, bound, baked",
+        "nothing: tl.constexpr, fixed: tl.int32, changing: tl.int32, baked",
     )
     resolved = _merge_annotations(
         kernel,
@@ -970,15 +898,10 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
             "power": intj.Constexpr(type=tl.int64, power_of_two_or_zero=True),
             "nothing": intj.Constexpr(type=None),
             "fixed": intj.Argument(specialize=intj.NEVER),
-            "bound": intj.Argument(
-                type=tl.pointer_type(tl.int32),
-                specialize=intj.NEVER,
-                bind_value=intj.BindValue.TENSOR,
-            ),
             "baked": intj.Argument(type=tl.int32, specialize=intj.NEVER, value=4),
         },
     )
-    layout = key_layout(call_layout(resolved), DeviceBinding.NOT_FIXED)
+    layout = key_layout(call_layout(resolved))
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
     fields = [
         tuple((f.kind, f.width, f.offset) for f in p.annotation.key_fields)
@@ -992,10 +915,9 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
         (),
         (("descriptor", 1, 15),),
         (),
-        (),
     ]
     assert (device_offset, nwords) == (16, 3)
-    assert tuple(p.call_index for p in params) == (0, 1, 2, 3, 4, 5, None, None)
+    assert tuple(p.call_index for p in params) == (0, 1, 2, 3, 4, 5, None)
     assert hash(params) and json.dumps(dataclasses.asdict(params[0]), sort_keys=True)
 
 

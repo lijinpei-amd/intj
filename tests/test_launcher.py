@@ -48,7 +48,6 @@ from intj import (
     Aligned,
     Argument,
     Assume,
-    BindValue,
     Constexpr,
     EqualTo,
     Exactly,
@@ -134,17 +133,7 @@ def test_benchmark_matrix_runs_without_gpu(sweep):
         ]
         assert all(float(ns) > 0 for _, _, ns in rows)
         return
-    for label in (
-        "auto map",
-        "reduced key",
-        "verify off",
-        "verify on",
-        "baked",
-        "bound tensor",
-        "bound pointer",
-        "fixed device map",
-        "fixed device no-map",
-    ):
+    for label in ("auto map", "reduced key", "verify off", "verify on", "baked"):
         assert label in run.stdout
 
 
@@ -294,196 +283,13 @@ def pointer_kernel(tmp_path):
     return _kernel_from_source(tmp_path, "pointer_kernel", "x")
 
 
-def test_bind_device_takes_one_positional_ordinal(device_kernel):
-    launch = make_launcher(device_kernel, no_gpu=True)
-    with pytest.raises(TypeError):
-        launch.__self__.bind_device_args()  # pyright: ignore[reportCallIssue]
-    with pytest.raises(TypeError):
-        launch.__self__.bind_device_args(0, 1)  # pyright: ignore[reportCallIssue]
-    with pytest.raises(TypeError):
-        launch.__self__.bind_device_args(device_ordinal=0)  # pyright: ignore[reportCallIssue]
-    fixed = launch.__self__.bind_device_args(0)
-    fixed.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(fixed).parameters) == ("stream", "grid", "x")
-    assert type(fixed).__flags__ & (1 << 11)  # Py_TPFLAGS_HAVE_VECTORCALL
-    assert fixed(0, 1, 7) is None
-    with pytest.raises(TypeError, match="arguments"):
-        fixed(0, 0, 1, 7)
-    with pytest.raises(TypeError, match="keyword"):
-        fixed(0, 1, x=7)  # pyright: ignore[reportCallIssue]
-
-
-def test_bind_device_validates_exact_nonnegative_int32(device_kernel):
-    class IntSubclass(int):
-        pass
-
-    factory = make_launcher(
-        device_kernel,
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    launch = factory.__self__.bind_device_args(0)
-    # None is unbind_device_args(): not an error
-    for value in (True, False, 0.0, "0", IntSubclass(0), -1, 2**31, 2**65):
-        with pytest.raises(TypeError, match="device.*int"):
-            factory.__self__.bind_device_args(value).__self__.check()  # pyright: ignore[reportArgumentType]
-    assert launch(0, 1, 7) is None
-
-
-def test_bind_device_host_ordinals_share_artifact_without_gpu_lookup(
-    device_kernel, monkeypatch
-):
-    from intj.annotation import DeviceBinding
-    from intj.render.module import _LOADED
-
-    launcher._imports.ensure_triton_imported()  # Initialize before patching on-demand imports.
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("fixed host binding reached a GPU path")
-
-    for name in (
-        "intj.backend.current_target",
-        "intj.backend.current_device",
-        "intj.compile_options.canonical_options",
-        "intj._imports.make_backend",
-    ):
-        monkeypatch.setattr(name, forbidden)
-    factory = make_launcher(
-        device_kernel,
-        no_gpu=True,
-        extra_annotation={"x": Argument(type=tl.int32, specialize=NEVER)},
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    handles = [
-        factory.__self__.bind_device_args(ordinal)
-        for ordinal in (0, 255, 256, 2**31 - 1)
-    ]
-    module = module_of(handles[0])
-    assert all(module_of(handle) is module for handle in handles)
-    key = next(key for key, loaded in _LOADED.items() if loaded is module)
-    assert key.device_binding is DeviceBinding.FIXED
-    assert key.device_offset is None and key.nwords == 0
-    calls = []
-
-    def compile_for_ordinal(key, nparams, device, *args):
-        calls.append((bytes(key), device))
-        return 0, 1, 0, nparams
-
-    for handle in handles:
-        override_compile(handle, compile_for_ordinal)
-    for handle in handles:
-        assert handle(0, 1, 7) is None
-    assert calls == [(b"", 0), (b"", 255), (b"", 256), (b"", 2**31 - 1)]
-
-
-def test_bind_device_accepts_every_bound_parameter_name(tmp_path):
-    names = ("self", "args", "values", "device", "device_ordinal", "stream", "grid")
-    kernel = _kernel_from_source(
-        tmp_path, "device_binding_names", ", ".join((*names, "n"))
-    )
-    factory = make_launcher(
-        kernel,
-        extra_annotation={
-            name: Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            )
-            for name in names
-        },
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    values = dict.fromkeys(names, 0)
-    with pytest.raises(TypeError, match="missing"):
-        factory.__self__.bind_device_args(0).__self__.check()
-    with pytest.raises(TypeError, match="unknown.*other"):
-        factory.__self__.bind_device_args(0, **values, other=1).__self__.check()
-    launch = factory.__self__.bind_device_args(0, **values)
-    launch.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(launch).parameters) == ("stream", "grid", "n")
-    assert launch(0, 1, 7) is None
-
-
-def test_bind_device_signature_avoids_public_control_names(tmp_path):
-    names = ("self", "device", "stream", "stream_", "grid", "grid_")
-    kernel = _kernel_from_source(tmp_path, "fixed_control_names", ", ".join(names))
+def test_repeated_key_uses_last_lookup_before_hash(device_kernel):
     launch = make_launcher(
-        kernel,
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_device_args(0)
-    launch.__self__.build()  # the build sets the signature
-    signature = inspect.signature(launch)
-    assert tuple(signature.parameters) == ("stream__", "grid__", *names)
-    assert all(
-        p.kind is inspect.Parameter.POSITIONAL_ONLY
-        for p in signature.parameters.values()
-    )
-    assert launch(0, 1, 4, 5, 6, 7, 8, 9) is None
-
-
-def test_fixed_device_handles_own_independent_caches(device_kernel):
-    factory = make_launcher(device_kernel, no_gpu=True)
-    first = factory.__self__.bind_device_args(0)
-    second = factory.__self__.bind_device_args(0)
-    calls = []
-
-    def compile_once_per_handle(key, nparams, device, *args):
-        calls.append((bytes(key), device))
-        return 0, 1, 0, nparams
-
-    override_compile(first, compile_once_per_handle)
-    override_compile(second, compile_once_per_handle)
-    first(0, 1, 7)
-    first(0, 1, 7)
-    second(0, 1, 7)
-    assert len(calls) == 2, "different fixed-device handles must compile independently"
-    assert calls[0] == calls[1]
-
-
-def test_bind_device_dynamic_constexpr_uses_each_handles_map(device_kernel):
-    factory = make_launcher(
         device_kernel,
         no_gpu=True,
         extra_annotation={"x": Constexpr(type=tl.int32)},
         torch_access_mode=TorchAccessMode.INTERPRETER,
     )
-    first, second = (
-        factory.__self__.bind_device_args(0),
-        factory.__self__.bind_device_args(0),
-    )
-    calls = []
-
-    def compile_each_constant(key, nparams, device, value):
-        calls.append((bytes(key), nparams, device, value))
-        return 0, 1, 0, nparams
-
-    override_compile(first, compile_each_constant)
-    override_compile(second, compile_each_constant)
-    for handle, value in ((first, 7), (first, 9), (first, 7), (second, 7), (second, 7)):
-        handle(0, 1, value)
-    assert calls == [(struct.pack("<Q", value), 0, 0, value) for value in (7, 9, 7)], (
-        "each fixed-device handle must own its specialization map"
-    )
-    source = (
-        pathlib.Path(str(module_of(first).__file__))
-        .with_name("device_kernel.c")
-        .read_text()
-    )
-    assert "intj_cache_init(INTJ_BOUND_CACHE_OF(bound))" in source
-    assert "intj_cache_init(&st->cache)" not in source
-
-
-@pytest.mark.parametrize("bind_device", [False, True])
-def test_repeated_key_uses_last_lookup_before_hash(device_kernel, bind_device):
-    factory = make_launcher(
-        device_kernel,
-        no_gpu=True,
-        extra_annotation={"x": Constexpr(type=tl.int32)},
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    launch = factory.__self__.bind_device_args(0) if bind_device else factory
     module = module_of(launch)
     compiled = []
 
@@ -493,10 +299,7 @@ def test_repeated_key_uses_last_lookup_before_hash(device_kernel, bind_device):
 
     override_compile(launch, compile_key)
     for value in (7, 7, 9, 9, 7):
-        if bind_device:
-            launch(0, 1, value)
-        else:
-            launch(0, 0, 1, value)
+        launch(0, 0, 1, value)
     assert compiled == [7, 9]
 
     source = pathlib.Path(str(module.__file__)).with_name("device_kernel.c").read_text()
@@ -515,79 +318,13 @@ def test_repeated_key_uses_last_lookup_before_hash(device_kernel, bind_device):
     assert "intj_hash(key)" not in call and "intj_hash(key)" not in walk_body
 
 
-@pytest.mark.parametrize(
-    "mode,cache",
-    [
-        (TorchAccessMode.INTERPRETER, KernelCache.INTJ),
-        (TorchAccessMode.STATIC_COMPILE, KernelCache.INTJ),
-        (TorchAccessMode.INTERPRETER, KernelCache.TSL),
-        (TorchAccessMode.INTERPRETER, KernelCache.ABSL),
-    ],
-)
-def test_bind_device_no_map_compiles_once_and_has_no_hash_lookup(
-    device_kernel, mode, cache
-):
-    factory = make_launcher(
-        device_kernel,
-        no_gpu=True,
-        extra_annotation={"x": Argument(type=tl.int32, specialize=NEVER)},
-        torch_access_mode=mode,
-        kernel_cache=cache,
-    )
-    launch = factory.__self__.bind_device_args(0)
-    calls = []
-
-    def compile_once(key, nparams, device, value):
-        calls.append((bytes(key), nparams, device, value))
-        return 0, 1, 0, nparams
-
-    override_compile(launch, compile_once)
-    launch(0, 1, 7)
-    launch(0, 1, 9)
-    assert calls == [(b"", 1, 0, 7)]
-    other = factory.__self__.bind_device_args(0)
-    override_compile(other, compile_once)
-    other(0, 1, 9)
-    assert calls == [(b"", 1, 0, 7), (b"", 1, 0, 9)], (
-        "each no-map handle must own its fixed kernel"
-    )
-    source_path = pathlib.Path(str(module_of(launch).__file__))
-    cpp_path = source_path.with_name("device_kernel.cpp")
-    source = (
-        cpp_path if cpp_path.exists() else source_path.with_name("device_kernel.c")
-    ).read_text()
-    call_body = source[
-        source.index("static PyObject *intj_call") : source.index(
-            "static PyObject *intj_bound_entry"
-        )
-    ]
-    walk_body = source[
-        source.index(
-            "static INTJ_ALWAYS_INLINE intj_final *intj_lookup"
-        ) : source.index("static int intj_fill")
-    ]
-    assert "#define INTJ_KEY_BYTES 0" in source
-    assert "intj_hash(" not in call_body + walk_body
-    assert "intj_cache_get(" not in call_body + walk_body
-    assert "intj_cache_put(" not in call_body
-    assert "intj_cache_init(" not in source
-    assert "intj_cache_free(" not in source
-    assert "intj_lookup(" in call_body and "bound->fixed_kernel" in walk_body
-
-
-@pytest.mark.parametrize("has_key", [False, True])
-def test_bind_device_retry_and_reentrant_miss(device_kernel, has_key):
-    annotation = (
-        Constexpr(type=tl.int32)
-        if has_key
-        else Argument(type=tl.int32, specialize=NEVER)
-    )
+def test_retry_and_reentrant_miss(device_kernel):
     launch = make_launcher(
         device_kernel,
         no_gpu=True,
-        extra_annotation={"x": annotation},
+        extra_annotation={"x": Constexpr(type=tl.int32)},
         torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_device_args(0)
+    )
     calls = []
 
     def compile_reentrant(key, nparams, device, value):
@@ -595,150 +332,47 @@ def test_bind_device_retry_and_reentrant_miss(device_kernel, has_key):
         if len(calls) == 1:
             raise ValueError("compile failed")
         if len(calls) == 2:
-            launch(0, 1, value)
+            launch(0, 0, 1, value)
         return 0, 1, 0, nparams
 
     override_compile(launch, compile_reentrant)
-    assert launch(0, 0, 7) is None
+    assert launch(0, 0, 0, 7) is None
     assert calls == []
     with pytest.raises(ValueError, match="compile failed"):
-        launch(0, 1, 7)
-    assert launch(0, 1, 7) is None
-    assert launch(0, 1, 7) is None
+        launch(0, 0, 1, 7)
+    assert launch(0, 0, 1, 7) is None
+    assert launch(0, 0, 1, 7) is None
     assert calls == [7, 7, 7]
     with pytest.raises(TypeError, match="stream"):
-        launch(-1, 1, 7)
-
-
-def test_bound_handles_each_own_a_cache(pointer_kernel):
-    factory = make_launcher(
-        pointer_kernel,
-        no_gpu=True,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    first, second = (
-        factory.__self__.bind_args(x=4096),
-        factory.__self__.bind_args(x=8192),
-    )
-    calls = []
-
-    def compile_for_device(key, nparams, device):
-        calls.append((bytes(key), device))
-        return 0, 1, 0, nparams
-
-    override_compile(first, compile_for_device)
-    override_compile(second, compile_for_device)
-    first(0, 0, 1)
-    second(0, 0, 1)  # its own cache: a miss on a key `first` has
-    second(1, 0, 1)
-    second(1, 0, 1)
-    key0, key1 = b"\0" * 8, b"\1" + b"\0" * 7
-    assert calls == [(key0, 0), (key0, 0), (key1, 1)]
-
-
-@pytest.mark.parametrize("has_key", [False, True])
-@pytest.mark.parametrize(
-    "mode", [TorchAccessMode.INTERPRETER, TorchAccessMode.STATIC_COMPILE]
-)
-def test_bind_device_releases_selected_state_and_owners(bound_kernel, has_key, mode):
-    from intj.render.module import _LOADED
-
-    factory = make_launcher(
-        bound_kernel,
-        no_gpu=True,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-            "p": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-            "n": Constexpr(type=tl.int32)
-            if has_key
-            else Argument(type=tl.int32, specialize=NEVER),
-        },
-        torch_access_mode=mode,
-    )
-    owner = _BoundPointer(4096)
-    bound = factory.__self__.bind_device_args(0, x=owner, p=0)
-    module = module_of(bound)
-    owner_refs = sys.getrefcount(owner)
-    for _ in range(3):
-        bad = factory.__self__.bind_device_args(
-            0, x=owner, p=2**64
-        )  # p fails in C, on the first call
-        with pytest.raises(OverflowError, match="p"):
-            bad(0, 1, 7)
-        del bad
-    assert sys.getrefcount(owner) == owner_refs
-    assert bound(0, 1, 7) is None
-    other = factory.__self__.bind_device_args(0, x=0, p=0)
-    assert other(0, 1, 7) is None
-    module_ref, owner_ref = weakref.ref(module), weakref.ref(owner)
-    key = next(key for key, loaded in _LOADED.items() if loaded is module)
-    _LOADED.pop(key)
-    owner.bound = bound
-    del owner, bound
-    gc.collect()
-    assert owner_ref() is None
-    assert other(0, 1, 7) is None
-    del other, module
-    gc.collect()
-    assert module_ref() is None
+        launch(0, -1, 1, 7)
 
 
 @pytest.mark.parametrize(
     "backend_name,return_compiled",
     [("hip", False), ("hip", True), ("cuda", False), ("cuda", True), ("host", False)],
 )
-def test_bind_device_cuda_template_backend_branches_compile(
+def test_template_backend_branches_compile(
     tmp_path, device_kernel, backend_name, return_compiled
 ):
-    from intj.annotation import DeviceBinding, _merge_annotations
+    from intj.annotation import _merge_annotations
     from intj.backend import BACKENDS, HOST
     from intj.specialization import call_layout, key_layout
 
     backend = BACKENDS.get(backend_name, HOST)
-    assert (
-        backend.device_symbol
-        == {
-            "hip": "hipDeviceGet",
-            "cuda": "cuDeviceGet",
-            "host": "intj_host_device_get",
-        }[backend_name]
-    )
     layout = key_layout(
         call_layout(
             _merge_annotations(
-                device_kernel,
-                {
-                    "x": Argument(type=tl.int32, specialize=NEVER),
-                },
+                device_kernel, {"x": Argument(type=tl.int32, specialize=NEVER)}
             )
-        ),
-        DeviceBinding.FIXED,
+        )
     )
-    params, offset, nwords = layout.params, layout.device_offset, layout.nwords
     key = _make_render_key(
-        params=params,
-        nwords=nwords,
-        device_binding=DeviceBinding.FIXED,
-        device_offset=offset,
+        params=layout.params,
+        nwords=layout.nwords,
+        device_offset=layout.device_offset,
         torch_access_mode="interpreter",
         driver_path="/intj-test-no-driver.so",
         launch_symbol=backend.launch_symbol,
-        device_symbol=backend.device_symbol,
         error_symbol=backend.error_symbol,
         error_style=backend.error_style,
         return_compiled=return_compiled,
@@ -747,226 +381,40 @@ def test_bind_device_cuda_template_backend_branches_compile(
     build(binary, key)  # Build both real-driver branches, but load neither driver.
     assert binary.is_file()
     source = binary.with_suffix(".c").read_text()
-    assert f'intj_dlsym(gpu, "{backend.device_symbol}")' in source
-    assert "st->device_get(&handle," in source
+    assert f'intj_dlsym(gpu, "{backend.launch_symbol}")' in source
 
 
-def test_bind_device_resolves_without_changing_current_and_checks_first_compile(
-    device_kernel, monkeypatch
-):
+def test_first_compile_refuses_a_device_that_is_not_current(device_kernel, monkeypatch):
     current = torch.cuda.current_device()
-    ordinal = (current + 1) % torch.cuda.device_count()
-    factory = make_launcher(
-        device_kernel, torch_access_mode=TorchAccessMode.INTERPRETER
-    )
-    launch = factory.__self__.bind_device_args(ordinal)
-    assert torch.cuda.current_device() == current
-    monkeypatch.setattr("intj.backend.current_device", lambda: ordinal + 1)
+    launch = make_launcher(device_kernel, torch_access_mode=TorchAccessMode.INTERPRETER)
+    monkeypatch.setattr("intj.backend.current_device", lambda: current + 1)
     with pytest.raises(
         UnsupportedKernel,
         match="make the target device current before the first launch",
     ):
-        launch(0, 1, 7)
+        launch(current, 0, 1, 7)
 
 
-def test_bind_device_reports_driver_lookup_failure(device_kernel):
-    # HIP leaves a failed lookup in its last-error slot; keep it out of later GPU tests.
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import runpy, sys\n"
-            "from intj import make_launcher\n"
-            "from intj import TorchAccessMode\n"
-            "kernel = runpy.run_path(sys.argv[1])['device_kernel']\n"
-            "make_launcher(kernel, torch_access_mode=TorchAccessMode.INTERPRETER).__self__.bind_device_args(2**31 - 1)(0, 1, 7)\n",
-            inspect.getfile(device_kernel.fn),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode != 0
-    assert any(
-        f"RuntimeError: intj: {symbol} failed" in result.stderr
-        for symbol in ("hipDeviceGet", "cuDeviceGet")
-    ), result.stderr
-
-
-@pytest.mark.parametrize("has_key", [False, True])
-def test_bind_device_launches_annotated_ast_source_on_gpu(compiled_kernels, has_key):
-    output = torch.empty(1, dtype=torch.int32, device="cuda")
-    factory = make_launcher(
-        annotated_store,
-        extra_annotation={
-            "o": Argument(type=tl.pointer_type(tl.int32), specialize=NEVER),
-            "x": Constexpr(type=tl.int32)
-            if has_key
-            else Argument(type=tl.int32, specialize=NEVER),
-        },
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    bound = factory.__self__.bind_device_args(torch.cuda.current_device())
-    stream = torch.cuda.current_stream().cuda_stream
-    for value in (1, 17, -31, 1):
-        bound(stream, 1, output, value)
-        torch.cuda.synchronize()
-        assert output.item() == value
-    assert len(compiled_kernels) == (3 if has_key else 1)
-
-
-def test_bind_requires_every_bound_name_once(bound_kernel):
-    factory = make_launcher(
-        bound_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.TENSOR,
-            ),
-            "p": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        no_gpu=True,
-    )
-    with pytest.raises(TypeError, match="missing"):
-        factory(0, 0, 1, 4)  # the first call checks: nothing bound
-    with pytest.raises(TypeError, match="missing.*p"):
-        factory.__self__.bind_args(x=torch.ones(4)).__self__.check()
-    with pytest.raises(TypeError, match="unknown.*other"):
-        factory.__self__.bind_args(x=torch.ones(4), p=0, other=1).__self__.check()
-
-
-def test_bound_launcher_is_fastcall_and_hides_bound_parameters(bound_kernel):
-    factory = make_launcher(
-        bound_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.TENSOR,
-            ),
-            "p": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        no_gpu=True,
-    )
-    launch = factory.__self__.bind_args(x=torch.ones(4), p=0)
-    launch.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(launch).parameters) == (
-        "device",
-        "stream",
-        "grid",
-        "n",
-    )
-    assert type(launch).__flags__ & (1 << 11)  # Py_TPFLAGS_HAVE_VECTORCALL
-    assert launch(0, 0, 1, 4) is None
-
-
-@pytest.mark.parametrize("bind_device", [False, True], ids=["bind", "bind_device"])
-def test_bound_launchers_are_fastcall_builtins(bound_kernel, bind_device):
-    factory = make_launcher(
-        bound_kernel,
-        extra_annotation={
-            name: Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            )
-            for name in ("x", "p")
-        },
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    launch = (
-        factory.__self__.bind_device_args(0, x=0, p=0)
-        if bind_device
-        else factory.__self__.bind_args(x=0, p=0)
+def test_launchers_are_fastcall_builtins(scalar_kernel):
+    launch = make_launcher(
+        scalar_kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
     )
     assert isinstance(launch, types.BuiltinFunctionType)
     flags = ctypes.pythonapi.PyCFunction_GetFlags
     flags.argtypes = [ctypes.py_object]
     flags.restype = ctypes.c_int
     assert flags(launch) == 0x80  # METH_FASTCALL without METH_KEYWORDS.
-    call = (lambda: launch(0, 1, 7)) if bind_device else (lambda: launch(0, 0, 1, 7))
+
+    def call():
+        return launch(0, 0, 1, 7)
+
     for _ in range(100):
         assert call() is None
     if sys.version_info[:2] == (3, 12):
         assert "CALL_NO_KW_BUILTIN_FAST" in {
             instruction.opname
-            for instruction in dis.get_instructions(call, adaptive=True)  # pyright: ignore[reportCallIssue]  # 3.8 stubs lack it
+            for instruction in dis.get_instructions(call, adaptive=True)  # pyright: ignore[reportCallIssue]  # adaptive= is 3.11+
         }
-
-
-def test_bind_validates_names_before_loading(bound_kernel, monkeypatch):
-    factory = make_launcher(
-        bound_kernel,
-        extra_annotation={
-            "x": Argument(specialize=NEVER, bind_value=BindValue.TENSOR),
-            "p": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        no_gpu=True,
-    )
-    monkeypatch.setattr(
-        "intj.render.module.load",
-        lambda *args: pytest.fail("loaded before validating binding names"),
-    )
-    for values, error in [
-        ({}, "missing.*x.*p|missing.*p.*x"),
-        ({"x": None}, "missing.*p"),
-        ({"x": None, "p": 0, "n": 4}, "unknown.*n"),
-    ]:
-        with pytest.raises(TypeError, match=error):
-            factory.__self__.bind_args(**values).__self__.check()
-    with pytest.raises(TypeError):
-        factory.__self__.bind_args(None, p=0).__self__.check()  # pyright: ignore[reportCallIssue]
-    with pytest.raises(TypeError, match="multiple values"):
-        factory.__self__.bind_args(x=None, **{"x": None, "p": 0}).__self__.check()
-
-
-def test_bind_uses_declaration_order_and_accepts_method_parameter_names(tmp_path):
-    kernel = _kernel_from_source(tmp_path, "binding_names", "self, n, values, args")
-    factory = make_launcher(
-        kernel,
-        extra_annotation={
-            name: Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            )
-            for name in ("self", "values", "args")
-        },
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    bound = factory.__self__.bind_args(args=12288, values=8192, self=4096)
-    bound.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(bound).parameters) == (
-        "device",
-        "stream",
-        "grid",
-        "n",
-    )
-    assert bound(0, 0, 1, 4) is None
-    with pytest.raises(TypeError, match="arguments"):
-        bound(0, 0, 1, 4096, 4, 8192, 12288)
-    with pytest.raises(TypeError, match="keyword"):
-        bound(0, 0, 1, n=4)  # pyright: ignore[reportCallIssue]
-    for attr in ("__signature__", "__self__"):
-        with pytest.raises(AttributeError):
-            setattr(bound, attr, None)
-    with pytest.raises(TypeError):
-        type(bound)()
-    assert gc.is_tracked(bound)
 
 
 @pytest.mark.parametrize(
@@ -983,525 +431,23 @@ def test_bind_uses_declaration_order_and_accepts_method_parameter_names(tmp_path
         ),
     ],
 )
-def test_bind_signature_control_names_avoid_kernel_names(
+def test_signature_control_names_avoid_kernel_names(
     tmp_path, public_names, control_names
 ):
-    kernel = _kernel_from_source(
-        tmp_path, "binding_control_names", ", ".join(("x", *public_names))
+    kernel = _kernel_from_source(tmp_path, "control_names", ", ".join(public_names))
+    launch = make_launcher(
+        kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
     )
-    factory = make_launcher(
-        kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    bound = factory.__self__.bind_args(x=0)
-    bound.__self__.build()  # the build sets the signature
-    signature = inspect.signature(bound)
+    launch.__self__.build()  # the build sets the signature
+    signature = inspect.signature(launch)
     assert tuple(signature.parameters) == (*control_names, *public_names)
     assert all(
         p.kind is inspect.Parameter.POSITIONAL_ONLY
         for p in signature.parameters.values()
     )
-    other = factory.__self__.bind_args(x=4096)
-    other.__self__.build()
-    assert inspect.signature(other) == signature
-    assert bound(0, 0, 1, *range(4, 4 + len(public_names))) is None
+    assert launch(0, 0, 1, *range(4, 4 + len(public_names))) is None
 
 
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-def test_bind_tensor_infers_effective_type_and_shares_modules(pointer_kernel, mode):
-    from intj.render.module import _LOADED
-
-    factory = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": Argument(specialize=NEVER, bind_value=BindValue.TENSOR),
-        },
-        no_gpu=True,
-        torch_access_mode=mode,
-    )
-    first = factory.__self__.bind_args(x=torch.empty(4))
-    second = factory.__self__.bind_args(x=torch.empty(16))
-    wide = factory.__self__.bind_args(x=torch.empty(4, dtype=torch.float64))
-    assert first is not second
-    assert first.__self__ is not second.__self__
-    assert module_of(first) is module_of(second)
-    assert module_of(first) is not module_of(wide)
-    for bound, ty in ((first, "*fp32"), (wide, "*fp64")):
-        key = next(key for key, module in _LOADED.items() if module is module_of(bound))
-        assert key.params[0].annotation.types == (ty,)
-        assert key.params[0].annotation.bind_value == "tensor"
-        assert key.params[0].annotation.key_fields == ()
-        assert hash(key) and key.digest()
-        assert bound(0, 0, 1) is None
-
-
-@pytest.mark.parametrize(
-    "annotation",
-    [
-        Argument(specialize=NEVER, bind_value=BindValue.TENSOR),
-        Argument(type=None, specialize=NEVER, bind_value=BindValue.TENSOR),
-        Argument(type=(None,), specialize=NEVER, bind_value=BindValue.TENSOR),
-    ],
-    ids=["inferred", "explicit", "sequence"],
-)
-@pytest.mark.parametrize("bind_device", [False, True], ids=["module", "no-map"])
-@pytest.mark.parametrize("verify", [False, True])
-def test_bind_none_materializes_triton_constexpr(
-    pointer_kernel, annotation, bind_device, verify
-):
-    from intj.backend import current_target
-    from intj.render.module import _LOADED
-    from intj.specialization import compiler_input
-    from triton.compiler import make_backend
-
-    factory = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": annotation,
-        },
-        no_gpu=True,
-        verify_annotation=verify,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    )
-    bind = (
-        (lambda **values: factory.__self__.bind_device_args(0, **values))
-        if bind_device
-        else factory.__self__.bind_args
-    )
-    bound = bind(x=None)
-    built = module_of(bound)
-    key = next(key for key, module in _LOADED.items() if module is built)
-    assert key.params[0].annotation.types == (None,)
-    source = compiler_input(
-        pointer_kernel, key.params, (), make_backend(current_target())
-    )
-    assert source.signature == (("x", "constexpr"),)
-    assert source.constants == (((0,), ("none",)),)
-    assert source.ast_source(pointer_kernel).constants == {(0,): None}
-    assert triton_specialization(pointer_kernel, (None,)) == [("constexpr", None)]
-    assert bound(*((0, 1) if bind_device else (0, 0, 1))) is None
-    if annotation.type is None or annotation.type == (None,):
-        with pytest.raises(TypeError, match="x.*None"):
-            bind(x=torch.empty(4)).__self__.check()
-
-
-class _BoundPointer:
-    """A `data_ptr()` object at a fixed address that counts its reads."""
-
-    def __init__(self, address):
-        self.address = address
-        self.reads = 0
-        self.bound: object = None
-
-    def data_ptr(self):
-        self.reads += 1
-        return self.address
-
-
-@pytest.mark.parametrize(
-    "mode,value,valid",
-    [
-        (BindValue.TENSOR, None, True),
-        (BindValue.TENSOR, 0, False),
-        (BindValue.POINTER, None, True),
-        (BindValue.POINTER, 0, True),
-        (BindValue.POINTER, 4096, True),
-    ],
-)
-def test_binding_null_and_structural_rules(mode, value, valid, pointer_kernel):
-    factory = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=mode,
-            )
-        },
-        verify_annotation=True,
-        no_gpu=True,
-    )
-    if valid:
-        factory.__self__.bind_args(x=value)
-    else:
-        with pytest.raises(TypeError, match="x"):
-            factory.__self__.bind_args(x=value).__self__.check()
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-@pytest.mark.parametrize("binding", [BindValue.TENSOR, BindValue.POINTER])
-@pytest.mark.parametrize("verify", [False, True])
-def test_bind_nulls_and_structural_safety(pointer_kernel, mode, binding, verify):
-    factory = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32), specialize=NEVER, bind_value=binding
-            ),
-        },
-        no_gpu=True,
-        torch_access_mode=mode,
-        verify_annotation=verify,
-    )
-    values = [None, torch.empty(4), torch.nn.Parameter(torch.empty(4))]
-    bad = [object(), True, 0.0, 2**64]
-    if binding is BindValue.POINTER:
-        values += [0, 4096, 2**64 - 1, _BoundPointer(4096)]
-        bad += [_BoundPointer(True), _BoundPointer(0.0), _BoundPointer(2**64)]
-    else:
-        bad += [0, 4096, _BoundPointer(4096)]
-    for value in values:
-        assert factory.__self__.bind_args(x=value)(0, 0, 1) is None
-    for value in bad:
-        with pytest.raises((TypeError, OverflowError), match="x"):
-            factory.__self__.bind_args(x=value)(
-                0, 0, 1
-            )  # C-side checks run on the first call
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-@pytest.mark.parametrize("binding", [BindValue.TENSOR, BindValue.POINTER])
-def test_bind_checked_dtype_and_unchecked_promises(pointer_kernel, mode, binding):
-    annotation = {
-        "x": Argument(
-            type=tl.pointer_type(tl.float32), specialize=NEVER, bind_value=binding
-        )
-    }
-    wrong = torch.empty(4, dtype=torch.float64)
-    unchecked = make_launcher(
-        pointer_kernel, extra_annotation=annotation, no_gpu=True, torch_access_mode=mode
-    ).__self__.bind_args(x=wrong)
-    assert unchecked(0, 0, 1) is None
-    checked = make_launcher(
-        pointer_kernel,
-        extra_annotation=annotation,
-        no_gpu=True,
-        verify_annotation=True,
-        torch_access_mode=mode,
-    )
-    with pytest.raises(TypeError, match="x.*type"):
-        checked.__self__.bind_args(x=wrong)(0, 0, 1)
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-@pytest.mark.parametrize("no_gpu", [True, False], ids=["host", "gpu"])
-@pytest.mark.parametrize("bind_device", [False, True], ids=["module", "no-map"])
-def test_bind_tensor_rechecks_storage_after_set(
-    pointer_kernel, mode, no_gpu, bind_device, monkeypatch
-):
-    monkeypatch.setattr("intj.render.module._LOADED", {})
-    factory = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=Assume(Aligned(16), PointerRange(32)),
-                bind_value=BindValue.TENSOR,
-            ),
-        },
-        no_gpu=no_gpu,
-        verify_annotation=True,
-        torch_access_mode=mode,
-    )
-    device = "cpu" if no_gpu else "cuda"
-    tensor = torch.empty(4, device=device)
-    bound = (
-        factory.__self__.bind_device_args(0, x=tensor)
-        if bind_device
-        else factory.__self__.bind_args(x=tensor)
-    )
-    calls = []
-    if no_gpu:
-
-        def record(key, slots, device, *args):
-            calls.append(key)
-            return 0, 1, 0, slots
-
-        override_compile(bound, record)
-    controls = (0, 1) if bind_device else (0, 0, 1)
-    assert bound(*controls) is None
-    tensor.set_(torch.empty(8, device=device).untyped_storage(), 1, (7,), (1,))
-    with pytest.raises(ValueError, match="x.*aligned_16"):
-        bound(*controls)
-    # The view is small; the constraint is on the entire underlying storage.
-    tensor.set_(torch.empty(2**29, device=device).untyped_storage(), 0, (4,), (1,))
-    with pytest.raises(ValueError, match="x.*pointer_range_32"):
-        bound(*controls)
-    tensor.set_(torch.empty(4, device=device).untyped_storage(), 0, (4,), (1,))
-    assert bound(*controls) is None
-    if no_gpu:
-        assert len(calls) == 1  # Both failures preceded even the cached kernel.
-
-
-@pytest.mark.parametrize("verify", [False, True])
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-@pytest.mark.parametrize("no_gpu", [True, False], ids=["host", "gpu"])
-def test_bind_pointer_checks_once_and_warns_at_check(
-    pointer_kernel, verify, mode, no_gpu
-):
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        factory = make_launcher(
-            pointer_kernel,
-            extra_annotation={
-                "x": Argument(
-                    type=tl.pointer_type(tl.float32),
-                    specialize=Assume(Aligned(16), PointerRange(32)),
-                    bind_value=BindValue.POINTER,
-                ),
-            },
-            no_gpu=no_gpu,
-            verify_annotation=verify,
-            torch_access_mode=mode,
-        )
-        assert caught == []  # decoration checks nothing
-        factory.__self__.bind_args(x=4096).__self__.check()
-        assert len(caught) == int(verify)
-        if verify:
-            assert caught[0].category is RuntimeWarning
-            assert "'x'" in str(caught[0].message)
-            assert "cannot be verified from an address" in str(caught[0].message)
-            with pytest.raises(ValueError, match="x.*aligned_16"):
-                factory.__self__.bind_args(x=4100)(0, 0, 1)
-        else:
-            assert factory.__self__.bind_args(x=4100)(0, 0, 1) is None
-        owner = _BoundPointer(4096)
-        bound = factory.__self__.bind_args(x=owner)
-        assert bound(0, 0, 1) is None  # the first call reads the pointer, once
-        owner.address = 4100
-        assert bound(0, 0, 1) is None
-        assert bound(0, 0, 1) is None
-        assert owner.reads == 1
-        # each launcher checks its own options: bind_args(x=4096), bind_args(x=4100), bind_args(x=owner)
-        assert len(caught) == 3 * int(verify)
-
-
-@pytest.mark.parametrize("verify", [False, True])
-@pytest.mark.parametrize("bind_device", [False, True])
-def test_binding_warnings_are_per_parameter_at_check(bound_kernel, verify, bind_device):
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        factory = make_launcher(
-            bound_kernel,
-            extra_annotation={
-                name: Argument(
-                    type=tl.pointer_type(tl.float32),
-                    specialize=Assume(Aligned(16), PointerRange(32)),
-                    bind_value=BindValue.POINTER,
-                )
-                for name in ("x", "p")
-            },
-            no_gpu=True,
-            verify_annotation=verify,
-        )
-        assert caught == []  # decoration checks nothing
-        # Even a tensor's known >2 GiB range is deliberately trusted in POINTER mode.
-        large = torch.empty(2**29)
-        for _ in range(2):
-            bound = (
-                factory.__self__.bind_device_args(0, x=large, p=4096)
-                if bind_device
-                else factory.__self__.bind_args(x=large, p=4096)
-            )
-            controls = (0, 1) if bind_device else (0, 0, 1)
-            for n in (7, 9):
-                assert bound(*controls, n) is None
-        # each launcher checks its own options: one warning per parameter per launcher
-        assert [str(w.message) for w in caught] == (
-            [
-                f"intj: pointer-range assumption for bound pointer {name!r} "
-                "cannot be verified from an address and will be trusted"
-                for name in ("x", "p")
-            ]
-            * 2
-            if verify
-            else []
-        )
-        assert all(
-            w.category is RuntimeWarning and w.filename == __file__ for w in caught
-        )
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-@pytest.mark.parametrize("binding", [BindValue.TENSOR, BindValue.POINTER])
-def test_binding_unchecked_assumptions_keep_structural_safety(
-    pointer_kernel, mode, binding
-):
-    factory = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=Assume(Aligned(16), PointerRange(32)),
-                bind_value=binding,
-            ),
-        },
-        no_gpu=True,
-        torch_access_mode=mode,
-    )
-    large = torch.empty(2**28 + 1, dtype=torch.float64)
-    wrong = large[1:2]  # Wrong dtype, unaligned pointer, and >2 GiB storage.
-    assert factory.__self__.bind_args(x=wrong)(0, 0, 1) is None
-
-    class TensorSubclass(torch.Tensor):
-        pass
-
-    bad = (object(), True, 0.0, 2**64, wrong.as_subclass(TensorSubclass))
-    if binding is BindValue.POINTER:
-        # POINTER deliberately accepts data_ptr() owners, including subclasses.
-        bad = bad[:-1] + (_BoundPointer(True), _BoundPointer(0.0), _BoundPointer(2**64))
-    for value in bad:
-        with pytest.raises((TypeError, OverflowError), match="x"):
-            factory.__self__.bind_args(x=value)(0, 0, 1)
-
-
-@pytest.mark.parametrize(
-    "mode", [TorchAccessMode.INTERPRETER, TorchAccessMode.STATIC_COMPILE]
-)
-@pytest.mark.parametrize("cache_owner", ["module", "handle-map", "no-map"])
-def test_binding_checked_source_checks_only_where_values_change(
-    bound_kernel, mode, cache_owner
-):
-    for verify in (True, False):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            factory = make_launcher(
-                bound_kernel,
-                extra_annotation={
-                    "x": Argument(
-                        type=tl.pointer_type(tl.float32),
-                        specialize=Assume(Aligned(16), PointerRange(32)),
-                        bind_value=BindValue.TENSOR,
-                    ),
-                    "p": Argument(
-                        type=tl.pointer_type(tl.float32),
-                        specialize=Assume(Aligned(16), PointerRange(32)),
-                        bind_value=BindValue.POINTER,
-                    ),
-                    "n": Argument(
-                        type=tl.int32,
-                        specialize=NEVER
-                        if cache_owner == "no-map"
-                        else Assume(Aligned(16)),
-                    ),
-                },
-                no_gpu=True,
-                verify_annotation=verify,
-                torch_access_mode=mode,
-            )
-            bound = (
-                factory.__self__.bind_args(x=None, p=0)
-                if cache_owner == "module"
-                else factory.__self__.bind_device_args(0, x=None, p=0)
-            )
-            bound.__self__.check()  # the check and the build both warn
-            module = module_of(bound)
-        suffix = ".cpp" if mode is TorchAccessMode.STATIC_COMPILE else ".c"
-        source = (
-            pathlib.Path(str(module.__file__))
-            .with_name(f"bound_kernel{suffix}")
-            .read_text()
-        )
-        pack = source[
-            source.index("static INTJ_ALWAYS_INLINE int intj_pack") : source.index(
-                "/* Parse one grid"
-            )
-        ]
-        bind = source[
-            source.index("static PyObject *intj_init") : source.index(
-                "/* Debug/test entry"
-            )
-        ]
-        call = source[
-            source.index("static PyObject *intj_call") : source.index(
-                "static PyObject *intj_bound_entry"
-            )
-        ]
-        walk_body = source[
-            source.index(
-                "static INTJ_ALWAYS_INLINE intj_final *intj_lookup"
-            ) : source.index("static int intj_fill")
-        ]
-        lookup = (
-            "s0 = (intj_final *)bound->fixed_kernel"
-            if cache_owner == "no-map"
-            else "intj_cache_lookup("
-        )
-        assert call.index("intj_pack(") < call.index("intj_lookup("), (
-            "argument validation must precede cache lookup"
-        )
-        assert lookup in walk_body
-        for i, body in ((0, pack), (1, bind), (2, pack)):
-            branch, assume = f"INTJ_UNLIKELY(!valid_{i})", f"INTJ_ASSUME(valid_{i})"
-            assert source.count(branch) == source.count(assume) == int(verify)
-            if verify:
-                assert body.index(branch) < body.index(assume)
-        assert "valid_1" not in pack and "valid_0" not in bind and "valid_2" not in bind
-        assert "pointer_range_32" not in bind and "storage_nbytes" not in bind
-        assert source.count("intj_decode_bound_tensor(") == 1
-        assert source.count("intj_decode_pointer(") == 1
-        assert "intj_decode_pointer(" not in pack
-        if not verify:
-            for expression in (
-                "valid_",
-                "violates",
-                "storage_nbytes <=",
-                "INTJ_ASSUME(",
-            ):
-                assert expression not in source
-
-
-@pytest.mark.parametrize("bind_device", [False, True])
 @pytest.mark.parametrize(
     "annotation,bad,error,constraint",
     [
@@ -1530,34 +476,31 @@ def test_binding_checked_source_checks_only_where_values_change(
 def test_checked_failures_precede_cold_and_hot_lookup(
     scalar_kernel,
     monkeypatch,
-    bind_device,
     annotation,
     bad,
     error,
     constraint,
 ):
     monkeypatch.setattr("intj.render.module._LOADED", {})
-    factory = make_launcher(
+    launch = make_launcher(
         scalar_kernel,
         extra_annotation={"x": annotation},
         no_gpu=True,
         verify_annotation=True,
     )
-    bound = factory.__self__.bind_device_args(0) if bind_device else factory
     calls = []
 
     def record(key, slots, device, value):
         calls.append(key)
         return 0, 1, 0, slots
 
-    override_compile(bound, record)
-    controls = (0, 1) if bind_device else (0, 0, 1)
+    override_compile(launch, record)
     good = 16 if constraint == "aligned_16" else 1
     for warm in (False, True):
         if warm:
-            bound(*controls, good)
+            launch(0, 0, 1, good)
         with pytest.raises(error, match=f"x.*{constraint}"):
-            bound(*controls, bad)
+            launch(0, 0, 1, bad)
         assert len(calls) == int(warm)
 
 
@@ -1593,291 +536,16 @@ def test_baked_constraints_fail_before_materialization(
         ).__self__.check()
 
 
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-@pytest.mark.parametrize("binding", [BindValue.TENSOR, BindValue.POINTER])
-def test_bind_gpu_storage_and_owner_lifetime(mode, binding):
-    factory = make_launcher(
-        scale,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32), specialize=NEVER, bind_value=binding
-            ),
-        },
-        torch_access_mode=mode,
-        verify_annotation=True,
-    )
-    original = torch.arange(16, device="cuda", dtype=torch.float32)
-    tensor = original.detach()
-    out = torch.empty_like(tensor)
-    native_references = getattr(tensor, "_use_count")()
-    bound = factory.__self__.bind_args(x=tensor)
-    owns_native_tensor = (
-        mode is TorchAccessMode.STATIC_COMPILE and binding is BindValue.TENSOR
-    )
-    launch(bound, (1,), out, 16, 2.0, 16)  # the first call binds in C
-    torch.testing.assert_close(out, original * 2)
-    assert getattr(tensor, "_use_count")() == native_references + int(
-        owns_native_tensor
-    )
-    assert (
-        any(obj is tensor for obj in gc.get_referents(bound.__self__))
-        != owns_native_tensor
-    )
-    tensor.set_(torch.full_like(original, 7).untyped_storage(), 0, (16,), (1,))
-    # original keeps the snapshotted allocation alive after set_ changes tensor.
-    if binding is BindValue.TENSOR:
-        expected = torch.full_like(original, 14)
-    else:
-        expected = original * 2
-    reference = weakref.ref(tensor)
-    del tensor
-    gc.collect()
-    # Torch 2.14 itself preserves the Python wrapper while a native Tensor owns
-    # its TensorImpl. CXX must not add a direct PyObject owner on top of that.
-    if not owns_native_tensor:
-        assert reference() is not None
-    launch(bound, (1,), out, 16, 2.0, 16)
-    torch.testing.assert_close(out, expected)
-    del bound
-    gc.collect()
-    assert reference() is None
-
-
-def test_bind_pointer_snapshots_data_ptr_object_on_gpu():
-    tensor = torch.arange(16, device="cuda", dtype=torch.float32)
-    out = torch.empty_like(tensor)
-    owner = _BoundPointer(tensor.data_ptr())
-    bound = make_launcher(
-        scale,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_args(x=owner)
-    launch(bound, (1,), out, 16, 2.0, 16)  # the first call snapshots data_ptr()
-    owner.address = 0
-    out.zero_()
-    launch(bound, (1,), out, 16, 2.0, 16)
-    torch.testing.assert_close(out, tensor * 2)
-    assert owner.reads == 1
-
-
-@pytest.mark.parametrize(
-    "binding,value",
-    [
-        (BindValue.TENSOR, None),
-        (BindValue.POINTER, None),
-        (BindValue.POINTER, 0),
-    ],
-)
-def test_bind_null_pointer_reaches_gpu(binding, value):
-    out = torch.zeros(1, device="cuda", dtype=torch.int32)
-    bound = make_launcher(
-        annotated_null,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32), specialize=NEVER, bind_value=binding
-            ),
-        },
-        verify_annotation=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_args(x=value)
-    launch(bound, (1,), out)
-    assert out.item() == 1
-
-
-def test_bind_inferred_none_reaches_gpu_as_constexpr(compiled_kernels):
-    tensor = torch.arange(16, device="cuda", dtype=torch.float32)
-    out = torch.empty_like(tensor)
-    bound = make_launcher(
-        axpy,
-        extra_annotation={
-            "bias": Argument(specialize=NEVER, bind_value=BindValue.TENSOR),
-        },
-        verify_annotation=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_args(bias=None)
-    launch(bound, (1,), tensor, tensor, out, 16, 2.0, False, 16)
-    torch.testing.assert_close(out, tensor * 2)
-    assert compiled_kernels[-1].src.signature["bias"] == "constexpr"
-    assert compiled_kernels[-1].src.constants[(6,)] is None
-
-
-def test_bind_mixed_and_baked_values_follow_declaration_order_on_gpu():
-    tensor = torch.arange(16, device="cuda", dtype=torch.float32)
-    out = torch.empty_like(tensor)
-    factory = make_launcher(
-        scale,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.TENSOR,
-            ),
-            "o": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-            "n": Argument(type=tl.int32, specialize=NEVER, value=16),
-            "BLOCK": Constexpr(value=16),
-        },
-        verify_annotation=True,
-        torch_access_mode=TorchAccessMode.STATIC_COMPILE,
-    )
-    bound = factory.__self__.bind_args(o=out, x=tensor)
-    bound.__self__.build()  # the build sets the signature
-    assert tuple(inspect.signature(bound).parameters) == (
-        "device",
-        "stream",
-        "grid",
-        "s",
-    )
-    for scale_value in (2.0, 3.0):
-        launch(bound, (1,), scale_value)
-        torch.testing.assert_close(out, tensor * scale_value)
-
-
-def test_bind_no_gpu_never_uses_target_driver_or_compiler(pointer_kernel, monkeypatch):
-    launcher._imports.ensure_triton_imported()  # Initialize before patching on-demand imports.
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("binding reached a GPU path")
-
-    for name in (
-        "intj.backend.current_target",
-        "intj.backend.current_device",
-        "intj.compile_options.canonical_options",
-        "intj._imports.make_backend",
-    ):
-        monkeypatch.setattr(name, forbidden)
-    factory = make_launcher(
+def test_hot_fastcall_creates_no_python_frame(pointer_kernel):
+    launch = make_launcher(
         pointer_kernel,
         extra_annotation={
-            "x": Argument(specialize=NEVER, bind_value=BindValue.TENSOR),
+            "x": Argument(type=tl.pointer_type(tl.float32), specialize=NEVER)
         },
         no_gpu=True,
         torch_access_mode=TorchAccessMode.INTERPRETER,
     )
-    for value in (None, torch.empty(4)):
-        bound = factory.__self__.bind_args(x=value)
-        assert bound(0, 0, 1) is None
-
-
-@pytest.mark.parametrize(
-    "mode,binding",
-    [
-        (TorchAccessMode.RUNTIME_SHIM, BindValue.TENSOR),
-        (TorchAccessMode.INTERPRETER, BindValue.TENSOR),
-        (TorchAccessMode.STATIC_COMPILE, BindValue.POINTER),
-        (TorchAccessMode.RUNTIME_SHIM, BindValue.POINTER),
-        (TorchAccessMode.INTERPRETER, BindValue.POINTER),
-    ],
-)
-def test_bind_retains_extension_and_collects_owner_cycles(
-    pointer_kernel, mode, binding
-):
-    from intj.render.module import _LOADED
-
-    factory = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32), specialize=NEVER, bind_value=binding
-            ),
-        },
-        no_gpu=True,
-        torch_access_mode=mode,
-    )
-    owner = torch.empty(4) if binding is BindValue.TENSOR else _BoundPointer(4096)
-    bound = factory.__self__.bind_args(x=owner)
-    other = factory.__self__.bind_args(
-        x=torch.empty(4) if binding is BindValue.TENSOR else 8192
-    )
-    assert bound is not other and bound.__self__ is not other.__self__
-    assert module_of(bound) is module_of(other)
-    module = module_of(bound)
-    module_ref, owner_ref = weakref.ref(module), weakref.ref(owner)
-    key = next(key for key, loaded in _LOADED.items() if loaded is module)
-    _LOADED.pop(key)
-    del factory, module, other
-    gc.collect()
-    assert module_ref() is module_of(bound)
-    assert bound(0, 0, 1) is None
-    setattr(owner, "bound", bound)
-    del owner, bound
-    gc.collect()
-    assert owner_ref() is None
-    assert module_ref() is None
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        TorchAccessMode.STATIC_COMPILE,
-        TorchAccessMode.RUNTIME_SHIM,
-        TorchAccessMode.INTERPRETER,
-    ],
-)
-def test_bind_native_failure_releases_partial_owners(bound_kernel, mode):
-    factory = make_launcher(
-        bound_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.TENSOR,
-            ),
-            "p": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        no_gpu=True,
-        torch_access_mode=mode,
-    )
-    tensor = torch.empty(4)
-    bound = factory.__self__.bind_args(
-        x=tensor, p=2**64
-    )  # p fails in C, on the first call
-    bound.__self__.check()  # a dry run: it holds nothing, nor does a failed build
-    references, native = sys.getrefcount(tensor), getattr(tensor, "_use_count")()
-    for _ in range(3):
-        with pytest.raises(OverflowError, match="p"):
-            bound(0, 0, 1, 4)
-    assert sys.getrefcount(tensor) == references
-    assert getattr(tensor, "_use_count")() == native
-    module = module_of(factory.__self__.bind_args(x=None, p=0))
-    with pytest.raises(TypeError, match="arguments"):
-        module._init(tensor)
-
-
-def test_bind_hot_fastcall_creates_no_python_frame(pointer_kernel):
-    bound = make_launcher(
-        pointer_kernel,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.POINTER,
-            ),
-        },
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_args(x=4096)
-    bound(0, 0, 1)
+    launch(0, 0, 1, 4096)
     calls = []
 
     def profile(frame, event, arg):
@@ -1887,7 +555,7 @@ def test_bind_hot_fastcall_creates_no_python_frame(pointer_kernel):
     previous = sys.getprofile()
     sys.setprofile(profile)
     try:
-        bound(0, 0, 1)
+        launch(0, 0, 1, 4096)
     finally:
         sys.setprofile(previous)
     assert calls == []
@@ -2681,17 +1349,6 @@ def test_no_gpu_rejects_real_backend_options(monkeypatch):
         make_launcher(scale, no_gpu=True, options={"num_warps": 8}).__self__.check()
 
 
-def test_binding_refusals_come_before_provisioning(monkeypatch):
-
-    def forbidden(*args, **kwargs):
-        raise AssertionError("provisioning was reached before a GPU-free refusal")
-
-    monkeypatch.setattr(render_deps, "provision", forbidden)
-    k = make_launcher(scale, bind_device=-1)  # pyright: ignore[reportArgumentType]
-    with pytest.raises(TypeError, match="device ordinal"):
-        k.__self__.check()
-
-
 def test_no_gpu_does_not_read_gpu_compilation_knobs(scalar_kernel, monkeypatch):
     from triton import knobs
 
@@ -3380,9 +2037,6 @@ def test_int_boundaries_match_triton(axpy_launcher):
 
 
 @pytest.mark.parametrize(
-    "bind_device", [False, True], ids=["dynamic_device", "bind_device"]
-)
-@pytest.mark.parametrize(
     "kernel",
     [
         "plain",
@@ -3392,7 +2046,7 @@ def test_int_boundaries_match_triton(axpy_launcher):
         "optional_generic",
     ],
 )
-def test_spec_key_is_never_coarser_than_triton(axpy_launcher, bind_device, kernel):
+def test_spec_key_is_never_coarser_than_triton(axpy_launcher, kernel):
     """The load-bearing invariant: same intj key => same triton specialization.
 
     A coarser key is the failure mode that does not crash -- it launches, say, a
@@ -3410,15 +2064,11 @@ def test_spec_key_is_never_coarser_than_triton(axpy_launcher, bind_device, kerne
         if kernel.endswith("_generic")
         else None
     )
-    if bind_device:
-        launch = make_launcher(jit, extra_annotation=extra)
-        launch = launch.__self__.bind_device_args(torch.cuda.current_device())
-    else:
-        launch = (
-            axpy_launcher
-            if kernel == "plain"
-            else make_launcher(jit, extra_annotation=extra)
-        )
+    launch = (
+        axpy_launcher
+        if kernel == "plain"
+        else make_launcher(jit, extra_annotation=extra)
+    )
     module = module_of(launch)
     from intj.annotation import _merge_annotations
     from intj.backend import current_target
@@ -4077,65 +2727,6 @@ def test_grid_py_dynamic_options_with_str_and_jit_constexprs(monkeypatch):
     assert module_ref() is None and launch_ref() is None
 
 
-@triton.jit
-def bound_apply_store(o, x, FN: tl.constexpr):
-    tl.store(o, FN(tl.load(x)))
-
-
-def test_bind_device_bound_tensor_dynamic_num_warps_object_constexprs():
-    """bind_device with a bound tensor, dynamic num_warps and objects works.
-
-    Final review minor 1: bind_device with a bound tensor, a dynamic num_warps
-    and object constexprs -- correct outputs, distinct spec_keys and records
-    per num_warps, and clean GC after.
-    """
-    factory = make_launcher(
-        bound_apply_store,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=NEVER,
-                bind_value=BindValue.TENSOR,
-            ),
-        },
-        dynamic_options=("num_warps",),
-        return_compiled=True,
-    )
-    x = torch.tensor([3.0], device="cuda")
-    bound = factory.__self__.bind_device_args(torch.cuda.current_device(), x=x)
-    module = module_of(bound)
-    o = torch.zeros(1, device="cuda")
-    stream = torch.cuda.current_stream().cuda_stream
-
-    two = bound(stream, 1, 2, o, _twice)
-    torch.cuda.synchronize()
-    assert o.item() == 6.0 and two.metadata.num_warps == 2
-
-    four = bound(stream, 1, 4, o, _thrice)
-    torch.cuda.synchronize()
-    assert o.item() == 9.0 and four.metadata.num_warps == 4
-    assert two is not four
-
-    key_two, _ = bound.__self__.spec_key(0, 2, o, _twice)
-    key_four, _ = bound.__self__.spec_key(0, 4, o, _twice)
-    assert key_two != key_four
-
-    # `_LOADED` is the module's only owner (AGENTS.md); dropping it there is
-    # what makes the rest -- factory, bound handle, records -- collectible.
-    from intj.render.module import _LOADED
-
-    loaded_key = next(key for key, loaded in _LOADED.items() if loaded is module)
-    _LOADED.pop(loaded_key)
-    factory_ref, bound_ref, module_ref = (
-        weakref.ref(factory),
-        weakref.ref(bound),
-        weakref.ref(module),
-    )
-    del factory, bound, module, two, four
-    gc.collect()
-    assert factory_ref() is None and bound_ref() is None and module_ref() is None
-
-
 def test_sibling_launchers_intern_independently(monkeypatch):
     """Sibling launchers of one module intern object constexprs independently.
 
@@ -4633,9 +3224,7 @@ def test_annotated_cold_invariant_checks_final_compiler_input(power_kernel, key)
         state.compile_miss(key, 0, device, "b")
 
 
-def _recording_input_launcher(
-    kernel, annotation, *, no_gpu, bind_device, monkeypatch, **bound_values
-):
+def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
     """Builds a launcher of `kernel` whose cache misses record the compiler input.
 
     `annotation` annotates parameter `x`.  Each miss appends `(key, source)` to
@@ -4643,9 +3232,9 @@ def _recording_input_launcher(
     `no_gpu` nothing is compiled.
 
     Returns:
-        A `(launcher, compiler_input, calls)` tuple: the launcher (a bound
-        handle when `bind_device`), a function mapping public arguments to
-        their ASTSource, and the list of recorded misses.
+        A `(launcher, compiler_input, calls)` tuple: the launcher, a function
+        mapping public arguments to their ASTSource, and the list of recorded
+        misses.
     """
     from intj.backend import current_target
     from intj.compiler import KernelCompiler
@@ -4654,18 +3243,15 @@ def _recording_input_launcher(
     from triton.compiler import make_backend
 
     monkeypatch.setattr("intj.render.module._LOADED", {})
-    factory = make_launcher(
+    native = make_launcher(
         kernel,
         extra_annotation={"x": annotation},
         no_gpu=no_gpu,
         verify_annotation=True,
         torch_access_mode=TorchAccessMode.INTERPRETER,
     )
-    native = (
-        factory.__self__.bind_device_args(0, **bound_values) if bind_device else factory
-    )
     module = _launcher_module(native)
-    # Use the placed, resolved annotations, including the inferred bound dtype.
+    # Use the placed, resolved annotations.
     from intj.render.module import _LOADED
 
     params = next(key.params for key, value in _LOADED.items() if value is module)
@@ -4691,7 +3277,6 @@ def _recording_input_launcher(
 
 
 @pytest.mark.parametrize("no_gpu", [True, False], ids=["host", "gpu"])
-@pytest.mark.parametrize("bind_device", [False, True], ids=["module", "handle-map"])
 @pytest.mark.parametrize(
     "annotation,groups,field",
     [
@@ -4743,19 +3328,14 @@ def test_runtime_compiler_input_invariant(
     scalar_kernel,
     monkeypatch,
     no_gpu,
-    bind_device,
     annotation,
     groups,
     field,
 ):
     native, compiler_input, calls = _recording_input_launcher(
-        scalar_kernel,
-        annotation,
-        no_gpu=no_gpu,
-        bind_device=bind_device,
-        monkeypatch=monkeypatch,
+        scalar_kernel, annotation, no_gpu=no_gpu, monkeypatch=monkeypatch
     )
-    controls = (0, 1) if bind_device else (0, 0, 1)
+    controls = (0, 0, 1)
     saved = {}
     for group_index, group in enumerate(groups):
         for value in group:
@@ -4778,7 +3358,6 @@ def test_runtime_compiler_input_invariant(
     assert len(calls) == len(groups)
 
 
-@pytest.mark.parametrize("bind_device", [False, True], ids=["module", "handle-map"])
 @pytest.mark.parametrize(
     "fact",
     [
@@ -4788,9 +3367,7 @@ def test_runtime_compiler_input_invariant(
         pytest.param("range", marks=needs_pointer_range),
     ],
 )
-def test_runtime_pointer_compiler_input_invariant(
-    pointer_kernel, monkeypatch, bind_device, fact
-):
+def test_runtime_pointer_compiler_input_invariant(pointer_kernel, monkeypatch, fact):
     from triton import knobs
 
     # Keep the range expectation independent of the caller's environment.
@@ -4807,7 +3384,7 @@ def test_runtime_pointer_compiler_input_invariant(
         groups = ((base, base[4:]), (large[:4], large[4:8]))
         field = "attrs"
     test_runtime_compiler_input_invariant(
-        pointer_kernel, monkeypatch, False, bind_device, Argument(), groups, field
+        pointer_kernel, monkeypatch, False, Argument(), groups, field
     )
 
 
@@ -4848,66 +3425,25 @@ def _attrs_for_backend(attrs, no_gpu):
             (((0,), (("tt.divisibility", 16), ("tt.pointer_range", 32))),),
         ),
         (Constexpr(type=None), (None, None), "constexpr", (((0,), ("none",)),), ()),
-        (
-            Argument(
-                type=tl.pointer_type(tl.float32),
-                specialize=Assume(Aligned(16), PointerRange(32)),
-                bind_value=BindValue.TENSOR,
-            ),
-            (None, None),
-            "*fp32",
-            (),
-            (((0,), (("tt.divisibility", 16), ("tt.pointer_range", 32))),),
-        ),
     ],
 )
-def test_no_map_compiler_input_invariant(
-    scalar_kernel,
-    monkeypatch,
-    no_gpu,
-    annotation,
-    values,
-    signature,
-    constants,
-    attrs,
+def test_device_only_key_compiler_input_invariant(
+    scalar_kernel, monkeypatch, no_gpu, annotation, values, signature, constants, attrs
 ):
+    """A key holding only the device byte compiles once, with the declared input."""
     from intj.specialization import CompilerInput
 
-    binding = isinstance(annotation, Argument) and annotation.bind_value is not None
-    bound_values = (
-        {"x": torch.empty(4, device="cpu" if no_gpu else "cuda")} if binding else {}
-    )
     native, compiler_input, calls = _recording_input_launcher(
-        scalar_kernel,
-        annotation,
-        no_gpu=no_gpu,
-        bind_device=True,
-        monkeypatch=monkeypatch,
-        **bound_values,
+        scalar_kernel, annotation, no_gpu=no_gpu, monkeypatch=monkeypatch
     )
     expected = CompilerInput(
         (("x", signature),), constants, _attrs_for_backend(attrs, no_gpu), ()
     )
-    saved = None
     for value in values:
-        if bound_values:
-            bound_values["x"].set_(
-                torch.empty(8, device="cpu" if no_gpu else "cuda").untyped_storage(),
-                0,
-                (8,),
-                (1,),
-            )
-        args = () if bound_values else (value,)
-        assert native(0, 1, *args) is None
-        source = compiler_input(
-            *args
-        )  # Compare EVERY accepted call, including the hit.
-        if saved is None:
-            saved = calls[0][1]
-        assert source == saved == expected, (
-            "no-map call changed its saved CompilerInput"
-        )
-        assert calls == [(b"", expected)], "no-map handle must compile exactly once"
+        assert native(0, 0, 1, value) is None
+        # every accepted call, the hit included
+        assert compiler_input(value) == calls[0][1] == expected
+        assert calls == [(bytes(8), expected)]
 
 
 @pytest.mark.parametrize(
@@ -4917,7 +3453,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     """The 7/8 parameter cases straddle the device byte's word boundary."""
     import importlib.util
 
-    from intj.annotation import DeviceBinding, _merge_annotations
+    from intj.annotation import _merge_annotations
     from intj.specialization import call_layout, key_layout
 
     names = [f"p{i}" for i in range(nparams)]
@@ -4933,9 +3469,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
 
-    layout = key_layout(
-        call_layout(_merge_annotations(module.k, None)), DeviceBinding.NOT_FIXED
-    )
+    layout = key_layout(call_layout(_merge_annotations(module.k, None)))
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
 
     assert [p.name for p in params] == names + cxnames
@@ -4947,27 +3481,25 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     assert [p.annotation.key_fields[0].offset for p in params[nparams:]] == [
         8 * i for i in range(nconstexpr)
     ]
-    assert device_offset is not None
     assert device_offset == 8 * nconstexpr + nparams + nconstexpr
     assert nwords == (device_offset + 8) // 8
 
 
 def _make_render_key(**overrides):
     """Returns a valid two-parameter `RenderKey` with `overrides` applied."""
-    from intj.annotation import DeviceBinding, ResolvedParam
+    from intj.annotation import ResolvedParam
     from intj.specialization import call_layout, key_layout
 
     ordinary = CanonicalAnnotation(
-        "argument", None, "auto", "auto", "auto", (), False, None, ()
+        "argument", None, "auto", "auto", "auto", (), False, ()
     )
     constexpr = CanonicalAnnotation(
-        "constexpr", None, "auto", "auto", "auto", (), False, None, ()
+        "constexpr", None, "auto", "auto", "auto", (), False, ()
     )
     layout = key_layout(
         call_layout(
             (ResolvedParam("x", 0, ordinary), ResolvedParam("BLOCK", 1, constexpr))
-        ),
-        DeviceBinding.NOT_FIXED,
+        )
     )
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
     fields = dict(
@@ -4975,14 +3507,12 @@ def _make_render_key(**overrides):
         kernel_repr="a.b",
         params=params,
         nwords=nwords,
-        device_binding=DeviceBinding.NOT_FIXED,
         device_offset=device_offset,
         verify_annotation=False,
         max_slots=1,
         spec_pointer_range=1,
         driver_path="/driver.so",
         launch_symbol="launch",
-        device_symbol="device_get",
         error_symbol="error",
         error_style="return",
         torch_access_mode="runtime_shim",
@@ -6010,7 +4540,6 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams):
         assert blob[field.offset : field.offset + width] == value.to_bytes(
             width, "little"
         )
-    assert key.device_offset is not None
     assert blob[key.device_offset] == 0
     assert blob[key.device_offset + 1 :] == bytes(len(blob) - key.device_offset - 1)
 
@@ -6552,29 +5081,23 @@ def test_custom_sizes_policy_tensors_are_a_known_limitation():
             launch.__self__.spec_key(0, mkl, o, 16, 2.0, 128)
 
 
-def test_bindings_share_a_launcher_type_with_private_state(bound_kernel, device_kernel):
-    """Bindings share a launcher type and keep compile state private."""
+def test_launchers_share_a_launcher_type_with_private_state(
+    bound_kernel, device_kernel
+):
+    """Launchers of two kernels share one launcher type and keep compile state private."""
     from intj.launcher import _stub
 
-    pointer = Argument(
-        type=tl.pointer_type(tl.float32), specialize=NEVER, bind_value=BindValue.POINTER
+    first, second = (
+        make_launcher(
+            kernel, no_gpu=True, torch_access_mode=TorchAccessMode.INTERPRETER
+        )
+        for kernel in (bound_kernel, device_kernel)
     )
-    two = make_launcher(
-        bound_kernel,
-        extra_annotation={"x": pointer, "p": pointer},
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_args(x=0, p=0)
-    none = make_launcher(
-        device_kernel,
-        no_gpu=True,
-        torch_access_mode=TorchAccessMode.INTERPRETER,
-    ).__self__.bind_device_args(0)
-    assert two(0, 0, 1, 7) is None and none(0, 1, 7) is None
-    t2, t0 = type(two.__self__), type(none.__self__)
-    assert t2 is t0 and issubclass(t2, _stub().Launcher)
-    assert t2.__itemsize__ == 0
-    assert two.__self__._compile_state is not none.__self__._compile_state
+    assert first(0, 0, 1, 0, 0, 7) is None and second(0, 0, 1, 7) is None
+    t1, t2 = type(first.__self__), type(second.__self__)
+    assert t1 is t2 and issubclass(t1, _stub().Launcher)
+    assert t1.__itemsize__ == 0
+    assert first.__self__._compile_state is not second.__self__._compile_state
 
 
 def test_sibling_launchers_compile_once_each(monkeypatch):
@@ -6607,7 +5130,7 @@ def test_sibling_launchers_compile_once_each(monkeypatch):
 
 
 def test_decoration_needs_no_gpu(monkeypatch):
-    """Decoration, the decorator form, bind_device and check() never query a target."""
+    """Decoration, the decorator form and check() never query a target."""
 
     def forbidden(*args, **kwargs):
         raise AssertionError("decoration touched the GPU")
@@ -6616,11 +5139,7 @@ def test_decoration_needs_no_gpu(monkeypatch):
         patch.setattr("intj.backend.current_target", forbidden)
         patch.setattr("intj.backend.current_device", forbidden)
         plain = make_launcher(grid_arg_num=1)(scale)
-        fixed = make_launcher(scale).__self__.bind_device_args(
-            torch.cuda.current_device()
-        )
-        plain.__self__.check()
-        fixed.__self__.check()  # check() is GPU-free too
+        plain.__self__.check()  # check() is GPU-free too
     x = torch.ones(64, device="cuda")
     o = torch.zeros_like(x)
     device, stream = (
@@ -6628,9 +5147,8 @@ def test_decoration_needs_no_gpu(monkeypatch):
         torch.cuda.current_stream().cuda_stream,
     )
     plain(device, stream, 1, x, o, 64, 2.0, 64)
-    fixed(stream, (1,), x, o, 64, 3.0, 64)
     torch.cuda.synchronize()
-    assert o[0].item() == 3.0
+    assert o[0].item() == 2.0
 
 
 def test_failed_first_call_leaves_the_launcher_unbuilt(scalar_kernel, monkeypatch):

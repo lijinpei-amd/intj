@@ -10,8 +10,6 @@ launcher = make_launcher(
     # every argument below is keyword-only
     options=None,          # triton compile options, e.g. {"num_warps": 8}
     dynamic_options=(),    # compile options / knobs.<group>.<name> passed per call
-    bind_device=None,      # a device ordinal: the launcher takes no device argument
-    bind_args=None,        # bound parameter name -> value
     grid_arg_num=None,     # 1, 2, or 3 separate grid dimensions
     grid_cpp=None,         # annotated def compiled into the extension
     grid_py=None,          # Python callback evaluated on each launch
@@ -29,14 +27,13 @@ launcher = make_launcher(
 
 `make_launcher` always returns a launcher. Calling it launches the kernel,
 with positional arguments only, in this order: `device`, `stream`, the grid
-controls, the `dynamic_options` values, then the kernel's public parameters
-(bound ones omitted). The grid option picks the grid controls:
+controls, the `dynamic_options` values, then the kernel's public parameters.
+The grid option picks the grid controls:
 
 ```python
 launcher(device, stream, gx[, gy[, gz]], *dynamic_options, *kernel_args)  # grid_arg_num=1, 2 or 3
 launcher(device, stream, *grid_cpp_args, *dynamic_options, *kernel_args)  # grid_cpp=grid_fn: grid_fn's keyword-only inputs
 launcher(device, stream, *dynamic_options, *kernel_args)                  # grid_py=grid_fn: grid_fn(meta) returns the grid
-launcher(stream, grid, *dynamic_options, *kernel_args)                    # bind_device=<ordinal>: no device
 ```
 
 It returns None, or with [`return_compiled=True`](#return_compiled) the
@@ -50,10 +47,6 @@ k = launcher.__self__
 k.options                             # the MakeLauncherOption; once built, the resolved one (delayed=None)
 k.check()                             # run every check the first call would; builds nothing
 k.build()                             # build now if not yet built; returns the rendered module
-k.bind_args(**values)                 # new launcher, values merged into bind_args
-k.bind_device_args(ordinal, **values) # new launcher fixed to a device (None unbinds it), values merged
-k.unbind_args()                       # new launcher with no bound values
-k.unbind_device_args()                # new launcher taking the device per call
 k.replace_delayed(fn)                 # new launcher whose delayed is fn (None drops it)
 k.chain_delayed(fn)                   # new launcher running fn after delayed; fn's keywords win
 k.resolve_delayed()                   # new launcher with delayed called now and applied
@@ -63,13 +56,10 @@ k.spec_key(device, *dynamic_options, *kernel_args)  # debug: (key bytes, nparams
 The methods returning a new launcher return it unbuilt. They raise
 `TypeError` only for a `replace_delayed` or `chain_delayed` argument that is
 not callable; the new launcher's `check()` or first call validates the rest.
-Each has an in-place twin with a leading underscore (`_bind_args()`, ...) that
-edits this launcher instead and raises `RuntimeError` once it is built, except
-`_resolve_delayed()`, which then does nothing: a built launcher has no
-`delayed` left. The bind methods edit the explicit `bind_device` and
-`bind_args`: a `delayed` that returns either still replaces the edited value
-whole when the launcher is built. Call `make_launcher` once, outside any hot
-loop.
+Each has an in-place twin with a leading underscore (`_replace_delayed()`, ...)
+that edits this launcher instead and raises `RuntimeError` once it is built,
+except `_resolve_delayed()`, which then does nothing: a built launcher has no
+`delayed` left. Call `make_launcher` once, outside any hot loop.
 
 ### Device and stream
 
@@ -77,9 +67,6 @@ A call starts with `device`, a device index in `[0, 256)`
 (`torch.cuda.current_device()`), and `stream`, the raw stream handle
 (`torch.cuda.current_stream().cuda_stream`). Each device gets its own keys, so
 one launcher serves every device.
-
-`bind_device=<ordinal>`, or `bind_device_args(ordinal)`, fixes the device: the
-call drops `device` and starts with `stream`.
 
 ### Kernel grid
 
@@ -139,10 +126,6 @@ is:
   a `tl.constexpr` parameter named like a compile option.
 - a dynamic option: a `tl.constexpr` parameter named like a compile option and
   listed in `dynamic_options` is passed with the dynamic values instead.
-- bound: annotated `Argument(specialize=NEVER, bind_value=BindValue.TENSOR)`
-  (or `POINTER`, or another `specialize` that leaves no fact `AUTO`) and given
-  through `bind_args=`, `bind_args()` or `bind_device_args()`. See
-  [Bound values](#bound-values).
 
 Each value is decoded and keyed as Triton would specialize it. See
 [Argument annotations](#argument-annotations).
@@ -161,10 +144,9 @@ the launcher's first call: it takes a function of no arguments returning those
 def k(...): ...
 ```
 
-It may return any keyword but `jit_func` and `delayed`, `dynamic_options`, the
-grid options and `bind_args` included. Each one it returns replaces the
-explicit one whole (a returned `options` dict is not merged into the
-decorator's, nor a `bind_args` into what `bind_args()` merged), entering
+It may return any keyword but `jit_func` and `delayed`, `dynamic_options` and
+the grid options included. Each one it returns replaces the explicit one whole
+(a returned `options` dict is not merged into the decorator's), entering
 module identity the same way.
 
 Each launcher calls it on its first call (`check()` calls it too, storing
@@ -184,8 +166,7 @@ new, unbuilt launcher.
 #### `extra_annotation`
 
 Parameter name -> annotation or shorthand: fixes types or specialization
-facts, bakes values, or marks values for binding. See
-[Argument annotations](#argument-annotations).
+facts, or bakes values. See [Argument annotations](#argument-annotations).
 
 #### `torch_access_mode`
 
@@ -223,14 +204,11 @@ only default compile options, and refuses `dynamic_options` and
 #### `verify_annotation`
 
 With `verify_annotation=True`, intj checks declared types, ranges, and assumed
-facts before a cold or hot lookup. Bound pointer checks happen once when the
-address is captured; bound tensor checks use its current storage on each call.
-With verification off, declarations are promises, but call shape, value
-categories, null handling, and address width remain checked. A false promise
-can select the wrong cached binary. `PointerRange(32)` means the entire
-underlying storage is at most 2**31 - 1 bytes, not just a tensor view. A raw pointer
-address cannot prove that range: even checked `BindValue.POINTER` warns, per
-launcher, on each `check()` and at the build, and trusts the range promise.
+facts before a cold or hot lookup. With verification off, declarations are
+promises, but call shape, value categories, null handling, and address width
+remain checked. A false promise can select the wrong cached binary.
+`PointerRange(32)` means the entire underlying storage is at most 2**31 - 1
+bytes, not just a tensor view.
 
 #### `return_compiled`
 
@@ -351,8 +329,7 @@ launcher(device, stream, cap, out, n, BLOCK)
 
 The function is an undecorated `def` (not a lambda) whose parameters are all
 annotated `int` or `bool`. Positional parameters read the same-name kernel
-values (not bound ones); keyword-only ones are extra call arguments, right
-after `stream`. It may use int/bool literals and names, local assignments,
+values; keyword-only ones are extra call arguments, right after `stream`. It may use int/bool literals and names, local assignments,
 unary `+`/`-`, `+ - * //`, `triton.cdiv`, two-argument `min` and conditional
 expressions, and must return a literal tuple/list of 1–3 ints.
 
@@ -397,7 +374,6 @@ Every field is optional:
 | `type` | both | one dtype, or a tuple allowlist such as `INT_TYPES` (`tl.int32`, `tl.int64`, `tl.uint64`) or `FLOAT_TYPES` (`tl.float32`). Missing or `AUTO` keeps Triton's inference. `Argument` checks the inferred type; `Constexpr` picks the narrowest type that fits, then the name. Neither converts the value. |
 | `specialize` | `Argument` | `AUTO`, `NEVER`, `Assume(...)` or `Exactly(...)`: see [Specialization facts](#specialization-facts) |
 | `value` | both | bakes the value into the module and removes the parameter from the call |
-| `bind_value` | `Argument` | `BindValue.TENSOR` or `BindValue.POINTER`: the value comes from `bind_args` |
 | `ptr_range` | `Argument` | reads a tensor's `ptr_range()` as Triton does: see [Pointer range](#pointer-range-ptr_rangetrue) |
 | `power_of_two_or_zero` | `Constexpr` | keys an integer in one byte: 0 is 0, `2**k` is `k+1`, `-2**k` is `0x80 \| (k+1)`. Other values are refused under `verify_annotation`, else may share a binary. |
 
@@ -437,7 +413,7 @@ These annotations behave specially:
 | written | accepts | behavior |
 |---|---|---|
 | a type Triton recognizes (`n: int`, `tl.int64`, `"tl.int64"`, `x: tl.pointer_type(tl.float32)`, ...) | what Triton's launcher converts: `3` into a `float` is `3.0`; `2.5` into an `int` raises `TypeError`; beyond 64 bits raises `OverflowError`; narrower integers truncate; a pointer takes a tensor of any dtype, `None` or a non-negative int address | equal-to-1 fact is `NEVER`, as in Triton; `verify_annotation` adds no check. A signed integer takes what has `__index__` (a 0-dim int tensor, a numpy int) and specializes on the integer it launches, where Triton's binder reads a tensor's address |
-| `torch.Tensor`, `tl.tensor` | an exact `torch.Tensor` or `torch.nn.Parameter`; anything else raises `TypeError` | specializes like an unannotated tensor; combines with a pointer type, conflicts with a constexpr, a scalar or `None` type, a baked value or a binding |
+| `torch.Tensor`, `tl.tensor` | an exact `torch.Tensor` or `torch.nn.Parameter`; anything else raises `TypeError` | specializes like an unannotated tensor; combines with a pointer type, conflicts with a constexpr, a scalar or `None` type, or a baked value |
 | `torch.Tensor \| None`, `Optional[...]`, `Union[..., None]` | the same, or `None` | `None` is keyed as Triton keys an unannotated `None` |
 
 ### Specialization facts
@@ -520,47 +496,8 @@ that holds, a second lookup and `x.ptr_range()`. Only the first lookup's
 tensor per call, so it is off by default. A miss compiles the range its key
 measured. It applies wherever intj measures the range (an `AUTO` fact on AMD,
 or an assumed one under `verify_annotation=True`); on a parameter whose range is
-never measured (a non-pointer, `NEVER`, `do_not_specialize`, a baked or bound
-value) it raises at `check()`.
-
-### Bound values
-
-A bound parameter leaves the call: its value comes once from `bind_args=`,
-`bind_args(**values)` or `bind_device_args(ordinal, **values)`. Annotate it with
-`bind_value`:
-
-- `BindValue.TENSOR` takes an exact `torch.Tensor` or `torch.nn.Parameter`, or
-  `None`, keeps it alive, and reads its current pointer and storage on every
-  call. Without a pointer `type`, the bound tensor fixes the dtype, and a bound
-  `None` compiles as a constexpr `None`; `type=None` accepts only `None`.
-- `BindValue.POINTER` needs exactly one explicit pointer type
-  (`type=tl.pointer_type(tl.float32)`) and takes a non-negative int address,
-  `None`, a tensor, or an object with `data_ptr()`. The address is read once, at
-  binding, and an object is kept alive.
-
-The module is built before the value is known, so no fact that applies may be
-`AUTO`: use `specialize=NEVER` or `Exactly(...)`. The default, a fact left
-`AUTO`, or `POINTER` without one pointer type raises `ValueError` at
-`check()`; a bound value missing from `bind_args` raises `TypeError` there.
-
-```python
-@triton.jit
-def k(x, out, n, BLOCK: tl.constexpr): ...
-
-launcher = make_launcher(k, extra_annotation={
-    "x": Argument(specialize=NEVER, bind_value=BindValue.TENSOR),
-})
-bound = launcher.__self__.bind_args(x=x)
-bound(device, stream, grid, out, n, 128)          # x is not passed
-
-fixed = launcher.__self__.bind_device_args(device, x=x)
-fixed(stream, grid, out, n, 128)
-```
-
-The other modes hold a bound tensor's Python object; `STATIC_COMPILE` holds an
-`at::Tensor` copy, which the garbage collector cannot see through. There, if
-the tensor's Python object refers back to the launcher, the cycle keeps both
-alive until that reference is cleared (`tensor.bound = None`); untested.
+never measured (a non-pointer, `NEVER`, `do_not_specialize`, a baked value)
+it raises at `check()`.
 
 ## Not supported
 
@@ -571,8 +508,9 @@ first launch that hits it:
   `CudaBackend` ship; any triton backend whose driver exposes a
   `cuLaunchKernel`-shaped entry point is supported by subclassing `Backend` (dylib,
   launch symbol, error-string convention, whether it specializes pointers on a 2 GiB
-  range) and calling `register()`. Both shipped backends run the full GPU test
-  suite: HIP on gfx942, CUDA on sm_89.
+  range) and calling `register()`. HIP runs the full GPU test suite on gfx942.
+  CUDA on NVIDIA sm_89 (Ada) ran the full GPU test suite at `develop` 376e6ca
+  and is untested on this branch.
 - `TRITON_INTERPRET=1` (a kernel decorated while it is on is an
   `InterpretedFunction`, which intj cannot analyze either). Turning it on after
   the build does not stop a built launcher.
@@ -592,6 +530,8 @@ first launch that hits it:
   `jit_cache_hook` and `jit_post_compile_hook`: intj neither keys its kernels
   on them nor calls them. Refused at `check()` and before every compile; a
   hook set later does not stop the launches of kernels already compiled.
+- Triton's launch hooks: launchers from `make_launcher` never run them; leave
+  hook-sensitive launches on Triton.
 - Kernels with pre-run hooks, `num_ctas > 1`, cooperative launches, or non-zero
   global/profile scratch.
 
@@ -615,13 +555,11 @@ argument in the first place.
 1. Parse `device` and `stream` -- passed, never looked up: that lookup is
    where `JITFunction`'s launch overhead goes -- compute the selected grid, and
    return early on a zero-volume grid.
-2. Decode each public or bound argument, checking annotations if requested, and
+2. Decode each public argument, checking annotations if requested, and
    pack the dynamic key fields. How tensor fields are read is `torch_access_mode`'s
    choice; no mode calls an `aoti_torch_*` shim. The direct `AUTO` path accumulates
    descriptor bytes in 32-bit registers.
-3. Hash and look up the key in the launcher's own cache. A fixed-device handle
-   with no dynamic key fields reads its one nullable kernel directly, without
-   hashing or a map.
+3. Hash and look up the key in the launcher's own cache.
 4. On a miss, call back into Python: build the annotated `CompilerInput`, compare
    it with any input this launcher previously recorded for that key, and, unless
    the launcher's Python compiler cache already holds that kernel, pass its
@@ -642,13 +580,12 @@ module stays loaded for as long as that owner lives.
 ## Correctness
 
 The spec key packs only dynamic fields: type and applicable specialization
-descriptors, constexpr payloads, and the device ordinal unless it is fixed.
+descriptors, constexpr payloads, and the device ordinal.
 Fields are laid out by descending alignment (8-, 4-, 2-, then 1-byte widths),
 with stable declaration order among equal widths, and padded to a zeroed
-64-bit word boundary. Baked values, bound values, and fixed facts contribute
-no runtime field. The dtype index for pointers comes from the running torch
-and Triton; `tl.int1` canonicalizes to `u1`. A fixed-device launcher with no
-fields has an empty key (step 3 above).
+64-bit word boundary. Baked values and fixed facts contribute no runtime
+field. The dtype index for pointers comes from the running torch and Triton;
+`tl.int1` canonicalizes to `u1`.
 
 The invariant intj must not break is:
 
@@ -691,9 +628,9 @@ not query a GPU target or driver, compile a GPU kernel, or launch one. The
 second uses GPU tensors and includes driver launch overhead. Each row warms
 its launcher, then reports the median nanoseconds per call across repeated
 batches, absolute and percentage deltas against the same kernel's `auto map`
-baseline, and separate factory construction and binding times in milliseconds.
-The matrix covers reduced keys, checked and unchecked facts, baked values,
-bound tensor and pointer handles, fixed-device map, and fixed-device no-map.
+baseline, and the build time (factory construction plus the first build) in
+milliseconds. The matrix covers tensor annotations, the generic decode path,
+reduced keys, checked and unchecked facts, and baked values.
 These are measurements, not pytest performance limits.
 
 ## Cache

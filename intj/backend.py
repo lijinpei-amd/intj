@@ -23,8 +23,6 @@ class Backend(abc.ABC):
     name: str
     #: f(fn, gx,gy,gz, bx,by,bz, shared, stream, params, extra) -> error code
     launch_symbol: str
-    #: f(int32_t *device, int32_t ordinal) -> error code
-    device_symbol: str
     #: error-string lookup, called as `error_style` says
     error_symbol: str
     #: "return"   const char *f(int)
@@ -46,7 +44,6 @@ class HipBackend(Backend):
 
     name = "hip"
     launch_symbol = "hipModuleLaunchKernel"
-    device_symbol = "hipDeviceGet"
     error_symbol = "hipGetErrorString"
     error_style = "return"
     pointer_range = True
@@ -68,7 +65,6 @@ class CudaBackend(Backend):
 
     name = "cuda"
     launch_symbol = "cuLaunchKernel"
-    device_symbol = "cuDeviceGet"
     error_symbol = "cuGetErrorString"
     error_style = "outparam"
     pointer_range = False
@@ -88,7 +84,6 @@ class HostBackend(Backend):
 
     name = "host"
     launch_symbol = "intj_host_launch"
-    device_symbol = "intj_host_device_get"
     error_symbol = "intj_host_error_string"
     error_style = "return"
     pointer_range = False

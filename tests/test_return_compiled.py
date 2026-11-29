@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from triton.compiler import CompiledKernel
 
-from intj import Argument, BindValue, KernelCache, NEVER, compiler, make_launcher
+from intj import KernelCache, compiler, make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
 from intj.render import module as render_module
 
@@ -98,42 +98,6 @@ def test_return_compiled_refuses_host_mode_before_provision(monkeypatch):
     monkeypatch.setattr("intj.render.deps.provision", forbidden)
     with pytest.raises(UnsupportedKernel, match="return_compiled.*GPU"):
         make_launcher(store_value, no_gpu=True, return_compiled=True).__self__.check()
-
-
-def test_bound_no_map_keeps_kernel_alive_until_bound_handle_is_released():
-    x = torch.zeros(1, device="cuda", dtype=torch.int32)
-    device = torch.cuda.current_device()
-    stream = torch.cuda.current_stream().cuda_stream
-    factory = make_launcher(
-        store_value,
-        return_compiled=True,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.int32),
-                specialize=NEVER,
-                bind_value=BindValue.TENSOR,
-            ),
-            "value": Argument(type=tl.int32, specialize=NEVER),
-        },
-    )
-    bound = factory.__self__.bind_device_args(device, x=x)
-
-    built = module_of(bound)
-    assert any(
-        key.nwords == 0 and module.__file__ == built.__file__
-        for key, module in render_module._LOADED.items()
-    )
-    kernel = bound(stream, (1,), 11)
-    assert bound(stream, (1,), 12) is kernel
-    assert x.item() == 12
-
-    reference = weakref.ref(kernel)
-    del kernel
-    gc.collect()
-    assert reference() is not None
-    del bound
-    gc.collect()
-    assert reference() is None
 
 
 def test_reentrant_cache_miss_returns_winning_record(monkeypatch):
@@ -403,43 +367,17 @@ int traverse_count_without_memory(PyObject *owner, PyObject *trigger) {
 
 
 @pytest.mark.parametrize("cache", list(KernelCache), ids=lambda cache: cache.value)
-@pytest.mark.parametrize("fixed_device", [False, True], ids=["module", "bound"])
 def test_cache_traversal_survives_no_memory_and_a_visitor_that_reenters(
-    traversal_helpers, fixed_device, cache
+    traversal_helpers, cache
 ):
     x = torch.zeros(1, device="cuda", dtype=torch.int32)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
-    factory = make_launcher(
-        gc_resize_store,
-        kernel_cache=cache,
-        return_compiled=True,
-        extra_annotation=(
-            {
-                "x": Argument(
-                    type=tl.pointer_type(tl.int32),
-                    specialize=NEVER,
-                    bind_value=BindValue.TENSOR,
-                )
-            }
-            if fixed_device
-            else None
-        ),
-    )
-    if fixed_device:
-        bound = factory.__self__.bind_device_args(device, x=x)
-        native = bound
-        owner = bound.__self__
+    native = make_launcher(gc_resize_store, kernel_cache=cache, return_compiled=True)
+    owner = native.__self__
 
-        def launch(value):
-            return bound(stream, (0,), value)
-
-    else:
-        native = factory
-        owner = factory.__self__
-
-        def launch(value):
-            return factory(device, stream, (0,), x, value)
+    def launch(value):
+        return native(device, stream, (0,), x, value)
 
     owners = []
 
@@ -468,50 +406,6 @@ def test_cache_traversal_survives_no_memory_and_a_visitor_that_reenters(
 
     assert traversal_helpers.traverse_count(owner, owners[0], grow_cache) == 8
     assert len(owners) == 32
-
-
-def test_bound_no_map_compiled_reference_is_gc_traversed(traversal_helpers):
-
-    x = torch.zeros(1, device="cuda", dtype=torch.int32)
-    factory = make_launcher(
-        gc_cycle_store,
-        return_compiled=True,
-        extra_annotation={
-            "x": Argument(
-                type=tl.pointer_type(tl.int32),
-                specialize=NEVER,
-                bind_value=BindValue.TENSOR,
-            ),
-            "value": Argument(type=tl.int32, specialize=NEVER),
-        },
-    )
-    bound = factory.__self__.bind_device_args(torch.cuda.current_device(), x=x)
-    built = module_of(bound)
-    module = next(
-        module
-        for module in render_module._LOADED.values()
-        if module.__file__ == built.__file__
-    )
-
-    class Owner:
-        bound: object
-
-    owner = Owner()
-    owner.bound = bound
-    owner_ref = weakref.ref(owner)
-
-    def compile_fake(_key, nparams, _device, *_args):
-        return 0, 1, 0, nparams, owner
-
-    override_compile(bound, compile_fake)
-    result = bound(torch.cuda.current_stream().cuda_stream, (0,), 9)
-    assert result is owner
-    assert traversal_helpers.traverse_count_without_memory(bound.__self__, owner) == 1
-    override_compile(bound, lambda *_args: None)
-    del result, owner, compile_fake, bound
-
-    gc.collect()
-    assert owner_ref() is None
 
 
 @triton.jit

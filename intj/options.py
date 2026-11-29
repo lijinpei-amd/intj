@@ -27,8 +27,6 @@ class MakeLauncherOption:
     jit_func: Any
     options: Mapping[str, Any] | None = None
     dynamic_options: Sequence[str] = ()
-    bind_device: int | None = None
-    bind_args: Mapping[str, object] | None = None
     grid_arg_num: int | None = None
     grid_cpp: object | None = None
     grid_py: Callable[[dict[str, object]], object] | None = None
@@ -45,7 +43,7 @@ class MakeLauncherOption:
     def __post_init__(self) -> None:
         # a snapshot: check() reads these later; anything else stays as given
         # for check() to report
-        for name in ("options", "bind_args", "extra_annotation"):
+        for name in ("options", "extra_annotation"):
             value: object = getattr(self, name)
             if isinstance(value, Mapping):
                 object.__setattr__(self, name, dict(value))
@@ -61,8 +59,6 @@ class MakeLauncherKwargs(TypedDict, total=False):
 
     options: Mapping[str, Any] | None
     dynamic_options: Sequence[str]
-    bind_device: int | None
-    bind_args: Mapping[str, object] | None
     grid_arg_num: int | None
     grid_cpp: object | None
     grid_py: Callable[[dict[str, object]], object] | None

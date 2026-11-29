@@ -104,7 +104,7 @@ def main(iters: int, batches: int) -> None:
         functions=["load_hsaco", "launch_empty"],
     )
     mod.load_hsaco(hsaco, block_threads)
-    bound = make_launcher(empty_kernel).__self__.bind_device_args(device)
+    launch = make_launcher(empty_kernel)
     callback_count = 0
 
     def compiled_function(_key, nparams, ordinal, *_args):
@@ -113,11 +113,11 @@ def main(iters: int, batches: int) -> None:
         assert ordinal == device and nparams == 4
         return compiled.function, block_threads, compiled.metadata.shared, nparams
 
-    override_compile(bound, compiled_function)
+    override_compile(launch, compiled_function)
     cases = [
         ("TVM FFI HIP HSACO", mod.launch_empty, ffi_args),
         ("Triton same HSACO", native, (*tensors, 128, 128)),
-        ("INTJ same function", bound, (stream, (1,), *tensors, 128, 128)),
+        ("INTJ same function", launch, (device, stream, (1,), *tensors, 128, 128)),
     ]
     results = {name: [] for name, *_ in cases}
     with tvm_ffi.use_raw_stream(ffi_args[0].device, stream):

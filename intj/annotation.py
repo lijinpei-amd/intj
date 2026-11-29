@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import enum
 import inspect
 import struct
 from collections.abc import Mapping, Sequence
@@ -149,18 +148,6 @@ class _Unset:
 UNSET = _Unset()
 
 
-class BindValue(enum.Enum):
-    """How `Argument(bind_value=...)` binds a parameter's value.
-
-    `TENSOR` binds a tensor (or `None`) and reads its current pointer and
-    storage on every call. `POINTER` captures an address once at binding and
-    needs one explicit pointer type.
-    """
-
-    TENSOR = "tensor"
-    POINTER = "pointer"
-
-
 def _normalize_type_field(value: object) -> object:
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
         value = tuple(value)
@@ -187,24 +174,20 @@ class Argument(Annotation):
         specialize: `AUTO`, `NEVER`, `Assume(...)` or `Exactly(...)`.
         value: A value baked into the launcher, removing the parameter from
             the public call.
-        bind_value: Binds the value later through `bind_args()`; exclusive with
-            `value`.
         ptr_range: Measures a passed tensor's pointer range as Triton does:
             when the tensor has a `ptr_range` attribute, `ptr_range()` decides
             the range instead of the storage size. Off by default, which saves
             an attribute lookup per tensor and call.
 
     Raises:
-        TypeError: `specialize` or `bind_value` has the wrong type, `ptr_range`
-            is not a bool, or `value` is unhashable.
-        ValueError: `type` is an empty sequence, or both `value` and
-            `bind_value` are given.
+        TypeError: `specialize` has the wrong type, `ptr_range` is not a bool,
+            or `value` is unhashable.
+        ValueError: `type` is an empty sequence.
     """
 
     type: Any = UNSET
     specialize: SpecializationPolicy | _Unset = UNSET
     value: object = UNSET
-    bind_value: BindValue | None = None
     ptr_range: bool = False
 
     def __post_init__(self) -> None:
@@ -217,12 +200,6 @@ class Argument(Annotation):
             raise TypeError(
                 "intj: specialize must be AUTO, NEVER, Assume(...) or Exactly(...)"
             )
-        if self.bind_value is not None and not isinstance(
-            cast(object, self.bind_value), BindValue
-        ):
-            raise TypeError("intj: bind_value must be a BindValue or None")
-        if self.value is not UNSET and self.bind_value is not None:
-            raise ValueError("intj: value and bind_value are mutually exclusive")
         if self.value is not UNSET:
             hash(self.value)
 
@@ -284,13 +261,6 @@ class CacheKeyField:
     offset: int = -1
 
 
-class DeviceBinding(str, enum.Enum):
-    """Whether a launcher is fixed to one device or keys on the device."""
-
-    FIXED = "fixed"
-    NOT_FIXED = "not_fixed"
-
-
 #: The specialization facts, in the order every per-fact tuple holds them.
 FACT_NAMES = ("equal_to_one", "aligned_16", "pointer_range_32")
 
@@ -310,7 +280,6 @@ class CanonicalAnnotation:
     pointer_range_32: str
     facts: tuple[tuple[str, int], ...]
     power_of_two_or_zero: bool
-    bind_value: str | None
     baked_value: tuple[object, ...]
     key_fields: tuple[CacheKeyField, ...] = ()
     #: a tl.constexpr named in `dynamic_options`: passed and keyed with the
@@ -631,7 +600,6 @@ def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by 
             baked = _merge_field(name, "value", left.value, right.value)
             power = left.power_of_two_or_zero or right.power_of_two_or_zero
             modes = ("auto", "auto", "auto")
-            bind_value = None
             ptr_range = False
         else:
             left = inline if inline is not None else Argument()
@@ -639,19 +607,7 @@ def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by 
             assert isinstance(left, Argument) and isinstance(right, Argument)
             raw_type = _merge_field(name, "type", left.type, right.type, kind=kind)
             baked = _merge_field(name, "value", left.value, right.value)
-            bind_value = _merge_field(
-                name,
-                "bind_value",
-                left.bind_value if left.bind_value is not None else UNSET,
-                right.bind_value if right.bind_value is not None else UNSET,
-            )
-            if bind_value is UNSET:
-                bind_value = None
             ptr_range = left.ptr_range or right.ptr_range
-            if baked is not UNSET and bind_value is not None:
-                raise ValueError(
-                    f"intj: parameter {name!r} has both value and bind_value"
-                )
             left_modes = _specialization_modes(left.specialize)
             right_modes = _specialization_modes(right.specialize)
             modes = tuple(
@@ -676,13 +632,12 @@ def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by 
         if tensor_only and (
             kind != "argument"
             or baked is not UNSET
-            or bind_value is not None
             or types is not None
             and not all(is_pointer(ty) for ty in types)
         ):
             raise ValueError(
                 f"intj: parameter {name!r} is annotated as a tensor; it cannot also "
-                "be a constexpr, a non-pointer type, baked or bound"
+                "be a constexpr, a non-pointer type or baked"
             )
         if power and types is not None and not all(is_integer(ty) for ty in types):
             raise ValueError(
@@ -740,7 +695,6 @@ def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by 
             if ptr_range and (
                 modes[2] == "never"
                 or baked is not UNSET
-                or bind_value is not None
                 or not any(
                     fact_applies(branch, "pointer_range_32") for branch in branches
                 )
@@ -771,36 +725,6 @@ def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by 
                         raise ValueError(
                             f"intj: parameter {name!r} baked value violates {field}"
                         )
-            if bind_value is BindValue.POINTER and (
-                raw_type is UNSET
-                or raw_type is AUTO
-                or isinstance(raw_type, tuple)
-                or types is None
-                or len(types) != 1
-                or not is_pointer(types[0])
-            ):
-                raise ValueError(
-                    f"intj: parameter {name!r} BindValue.POINTER needs exactly one explicit pointer type"
-                )
-            if (
-                bind_value is BindValue.TENSOR
-                and types is not None
-                and (
-                    len(types) != 1 or types[0] is not None and not is_pointer(types[0])
-                )
-            ):
-                raise ValueError(
-                    f"intj: parameter {name!r} BindValue.TENSOR needs a pointer type or None"
-                )
-            if baked is not UNSET or bind_value is not None:
-                if types is not None and len(types) != 1:
-                    raise ValueError(
-                        f"intj: parameter {name!r} needs one effective type"
-                    )
-                if types is None and bind_value is not BindValue.TENSOR:
-                    raise ValueError(
-                        f"intj: parameter {name!r} needs one effective type"
-                    )
             if baked is not UNSET:
                 assert types is not None
                 # As Triton specializes a passed int: 1 folds into a constexpr, and a
@@ -814,16 +738,6 @@ def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by 
                     aligned = "assume" if divisible else "never"
                 modes = (one, aligned, pointer_range)
                 assumed = _assumed(modes)
-            elif bind_value is not None:
-                # a bound value is unknown until bind_args(), after the module is built
-                applicable = types if types is not None else ("i32", "*fp32")
-                if any(
-                    mode == "auto" and any(fact_applies(ty, field) for ty in applicable)
-                    for field, mode in zip(FACT_NAMES, modes)
-                ):
-                    raise ValueError(
-                        f"intj: parameter {name!r} has AUTO specialization with a bound value"
-                    )
         annotation = CanonicalAnnotation(
             kind,
             types,
@@ -832,7 +746,6 @@ def _merge_annotations(  # pyright: ignore[reportUnusedFunction]  # consumed by 
             cast(str, modes[2]),
             assumed,
             power,
-            bind_value.value if isinstance(bind_value, BindValue) else None,
             tag,
             triton_typed=bool(triton_type) and kind == "argument",
             tensor_only=tensor_only,

@@ -12,7 +12,7 @@ import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..annotation import CacheKeyField, CanonicalAnnotation, DeviceBinding
+from ..annotation import CacheKeyField, CanonicalAnnotation
 from ..scalar_types import SCALARS, is_float, is_integer, is_pointer, narrowness
 from .key import DynamicSlot, Param, RenderKey, Step
 
@@ -95,10 +95,10 @@ class ParamView:
     constexpr: bool
     #: `intj_pack` decodes it: dynamic values and baked constexprs are not
     decoded: bool
-    #: which reader decodes it on the generic path: "baked", "bound_pointer",
-    #: "bound_tensor", "constexpr_memo", "constexpr", "tensor", "pointer"
-    #: (declared one pointer type: refuses what Triton's launcher refuses as
-    #: an address), "typed_float", "typed_int" or "argument"
+    #: which reader decodes it on the generic path: "baked", "constexpr_memo",
+    #: "constexpr", "tensor", "pointer" (declared one pointer type: refuses
+    #: what Triton's launcher refuses as an address), "typed_float",
+    #: "typed_int" or "argument"
     decoder: str
     tensor_only: bool  # it takes only a tensor ...
     none_ok: bool  # ... or None
@@ -115,14 +115,12 @@ class ParamView:
     range_check: bool  # the decoder reads the storage size for the range bit
     #: ... unless a `ptr_range()`, looked up first, replaces it
     ptr_range: bool
-    bound_range_check: bool
     #: where its type code comes from: "constexpr" (the value's own),
     #: "choices", "fixed" or "infer"
     type_from: str
     fixed_type: TypeCode | None
     type_choices: tuple[TypeCode, ...]  # narrowest first: the first that fits wins
     checks: tuple[Check, ...]
-    bound_checks: tuple[Check, ...]  # a bound pointer's, run at bind time
     one_code: bool  # an integer can key as INTJ_B_ONE
     one_tests_value: bool  # ... and only does if it is 1
     align_code: bool  # keys its 16-byte divisibility
@@ -133,8 +131,6 @@ class ParamView:
     descriptor: KeyWrite | None
     descriptor_part: KeyWrite | None  # the descriptor on the auto path
     payload: KeyWrite | None
-    bound_slot: int | None  # its index among the bound parameters
-    init_arg: int | None  # its argument of _init
     hidden_slot: int | None  # grid_py: its index in the fixed-value tuple
     dyn_slot: int | None  # a dynamic option parameter: its dynamic value
 
@@ -164,7 +160,6 @@ class RenderContext:
     spec_pointer_range: int
     driver_path: str
     launch_symbol: str
-    device_symbol: str
     error_symbol: str
     error_style: str
     torch_access_mode: str
@@ -179,18 +174,15 @@ class RenderContext:
 
     # Derived.
     params: tuple[ParamView, ...]
-    bound_params: tuple[ParamView, ...]
     dynamic: tuple[DynamicView, ...]
-    fixed_device: bool
     #: "dims" (grid_arg_num), "cpp", "py" or "object" (one grid argument)
     grid_mode: str
     grid_object: bool  # needs `intj_grid_object`
     grid_count: int  # grid arguments of a call
-    lead_args: int  # device and stream
-    stream_arg: int
     ncontrols: int
-    grid_py_offset: int
-    init_extra: int  # _init's arguments before the bound values
+    grid_py_offset: (
+        int  # _init's arguments before the kernel's: grid_py and its fixed values
+    )
     launch_signature: str
     controls_doc: str
     torch_access_name: str
@@ -198,14 +190,12 @@ class RenderContext:
     final_refs: int  # references a record owns: its CompiledKernel
     auto_decode: bool  # the inlined, unannotated decode
     auto_parts: tuple[AutoPart, ...]
-    device_write: KeyWrite | None
-    nbound: int
+    device_write: KeyWrite
     nhidden: int
     nmemo: int
     nparams: int
     ndyn: int
     nslots: int
-    key_words: int  # the key array, never empty
     key_bytes: int
     param_names_len: int
     nranges: int  # the range observations a miss passes on
@@ -214,7 +204,6 @@ class RenderContext:
     @classmethod
     def from_key(cls, key: RenderKey) -> RenderContext:
         """Derives every value the template reads from `key`."""
-        fixed_device = key.device_binding == DeviceBinding.FIXED
         grid_mode = (
             "cpp"
             if key.grid_cpp is not None
@@ -230,14 +219,11 @@ class RenderContext:
             "object": 1,
             "dims": key.grid_arg_num or 0,
         }[grid_mode]
-        lead_args = 1 if fixed_device else 2
         grid_py_offset = 2 if key.grid_py_mode else 0
-        init_extra = (1 if fixed_device else 0) + grid_py_offset
         auto_decode = not any(_needs_generic_decode(p.annotation) for p in key.params)
         codes: dict[str, int] = {}
         for name, code in key.pointer_types:
             codes.setdefault(name, code)
-        bound = [p for p in key.params if p.annotation.bind_value is not None]
         hidden = [
             p for p in key.params if p.call_index is None and not p.annotation.dynamic
         ]
@@ -255,9 +241,7 @@ class RenderContext:
                 verify=key.verify_annotation,
                 spec_pointer_range=bool(key.spec_pointer_range),
                 codes=codes,
-                bound_slot=bound.index(p) if p in bound else None,
                 range_slot=ranged.index(p) if p in ranged else None,
-                init_extra=init_extra,
                 hidden_slot=hidden.index(p) if p in hidden else None,
                 dyn_slot=dynamic_names.index(p.name) if p.annotation.dynamic else None,
             )
@@ -270,7 +254,6 @@ class RenderContext:
             spec_pointer_range=key.spec_pointer_range,
             driver_path=key.driver_path,
             launch_symbol=key.launch_symbol,
-            device_symbol=key.device_symbol,
             error_symbol=key.error_symbol,
             error_style=key.error_style,
             torch_access_mode=key.torch_access_mode,
@@ -283,36 +266,27 @@ class RenderContext:
             return_compiled=key.return_compiled,
             ndebug=key.ndebug,
             params=params,
-            bound_params=tuple(v for v in params if v.bound_slot is not None),
             dynamic=tuple(_dynamic_view(slot) for slot in key.dynamic),
-            fixed_device=fixed_device,
             grid_mode=grid_mode,
             grid_object=grid_mode in ("object", "py"),
             grid_count=grid_count,
-            lead_args=lead_args,
-            stream_arg=lead_args - 1,
-            ncontrols=lead_args + grid_count,
+            ncontrols=2 + grid_count,
             grid_py_offset=grid_py_offset,
-            init_extra=init_extra,
-            launch_signature=_launch_signature(key, fixed_device, grid_mode),
-            controls_doc=_controls_doc(fixed_device, grid_mode),
+            launch_signature=_launch_signature(key, grid_mode),
+            controls_doc=_controls_doc(grid_mode),
             torch_access_name=key.torch_access_mode.upper(),
-            guarded=fixed_device or bool(bound) or key.grid_py_mode,
+            guarded=key.grid_py_mode,
             final_refs=int(key.return_compiled),
             auto_decode=auto_decode,
             auto_parts=_auto_parts(key) if auto_decode else (),
-            device_write=None
-            if key.device_offset is None
-            else KeyWrite.into_part(key.device_offset)
+            device_write=KeyWrite.into_part(key.device_offset)
             if auto_decode
             else KeyWrite.into_word(key.device_offset, 1),
-            nbound=len(bound),
             nhidden=len(hidden),
             nmemo=sum(p.memo is not None for p in key.params) + len(key.dynamic),
             nparams=sum(p.call_index is not None for p in key.params),
             ndyn=len(key.dynamic),
             nslots=max(key.max_slots, 1),
-            key_words=max(key.nwords, 1),
             key_bytes=key.nwords * 8,
             param_names_len=len(key.params) + 1,
             nranges=len(ranged),
@@ -325,7 +299,6 @@ def _needs_generic_decode(a: CanonicalAnnotation) -> bool:
     return bool(
         a.types is not None
         or a.baked_value
-        or a.bind_value is not None
         or a.power_of_two_or_zero
         or a.ptr_range
         or (
@@ -347,12 +320,11 @@ def _auto_parts(key: RenderKey) -> tuple[AutoPart, ...]:
         for field in p.annotation.key_fields
         if field.width == 1
     }
-    if key.device_offset is not None:
-        parts.add(key.device_offset // 4)
+    parts.add(key.device_offset // 4)
     return tuple(AutoPart(part, part // 2, part % 2 * 32) for part in sorted(parts))
 
 
-def _launch_signature(key: RenderKey, fixed_device: bool, grid_mode: str) -> str:
+def _launch_signature(key: RenderKey, grid_mode: str) -> str:
     grid = {
         "cpp": list(key.grid_extra),
         "py": [],
@@ -361,7 +333,7 @@ def _launch_signature(key: RenderKey, fixed_device: bool, grid_mode: str) -> str
     }[grid_mode]
     return ", ".join(
         [
-            *([] if fixed_device else ["device"]),
+            "device",
             "stream",
             *grid,
             *(slot.name for slot in key.dynamic),
@@ -370,14 +342,14 @@ def _launch_signature(key: RenderKey, fixed_device: bool, grid_mode: str) -> str
     )
 
 
-def _controls_doc(fixed_device: bool, grid_mode: str) -> str:
+def _controls_doc(grid_mode: str) -> str:
     grid = {
         "cpp": ["grid extras"],
         "py": [],
         "object": ["grid"],
         "dims": ["grid dimensions"],
     }[grid_mode]
-    return ", ".join([*([] if fixed_device else ["device"]), "stream", *grid])
+    return ", ".join(["device", "stream", *grid])
 
 
 def _dynamic_view(slot: DynamicSlot) -> DynamicView:
@@ -407,9 +379,7 @@ def _param_view(
     verify: bool,
     spec_pointer_range: bool,
     codes: Mapping[str, int],
-    bound_slot: int | None,
     range_slot: int | None,
-    init_extra: int,
     hidden_slot: int | None,
     dyn_slot: int | None,
 ) -> ParamView:
@@ -423,7 +393,6 @@ def _param_view(
         types[0]
         if a.triton_typed
         and not a.baked_value
-        and a.bind_value is None
         and types is not None
         and len(types) == 1
         and types[0] is not None
@@ -476,7 +445,6 @@ def _param_view(
         baked_negative=baked_negative,
         range_check=range_check,
         ptr_range=a.ptr_range and range_check,
-        bound_range_check=a.pointer_range_32 == "assume" and verify,
         type_from=type_from,
         fixed_type=fixed_type,
         type_choices=tuple(
@@ -485,7 +453,6 @@ def _param_view(
         if type_from == "choices"
         else (),
         checks=_checks(a, verify, codes),
-        bound_checks=_bound_checks(a, verify, codes),
         one_code=a.equal_to_one != "never",
         one_tests_value=a.equal_to_one == "auto",
         align_code=a.aligned_16 == "auto",
@@ -494,8 +461,6 @@ def _param_view(
         descriptor=_write(descriptor),
         descriptor_part=KeyWrite.into_part(descriptor.offset) if descriptor else None,
         payload=_write(fields.get("payload")),
-        bound_slot=bound_slot,
-        init_arg=None if bound_slot is None else bound_slot + init_extra,
         hidden_slot=hidden_slot,
         dyn_slot=dyn_slot,
     )
@@ -509,8 +474,6 @@ def _decoder(p: Param, typed: str | None) -> str:
     a = p.annotation
     if a.baked_value:
         return "baked"
-    if a.bind_value is not None:
-        return f"bound_{a.bind_value}"
     if a.kind == "constexpr":
         return "constexpr_memo" if p.memo is not None else "constexpr"
     if a.tensor_only:
@@ -528,7 +491,7 @@ def _checks(
     codes: Mapping[str, int],
 ) -> tuple[Check, ...]:
     """The checks `verify_annotation` adds to a decoded value, in order."""
-    if not verify or a.baked_value or a.bind_value == "pointer":
+    if not verify or a.baked_value:
         return ()
     checks: list[Check] = []
     type_error = "ValueError" if a.power_of_two_or_zero else "TypeError"
@@ -570,15 +533,4 @@ def _checks(
         for fact, mode in a.fact_modes():
             if mode == "assume":
                 checks.append(Check(fact, fact, "ValueError"))
-    return tuple(checks)
-
-
-def _bound_checks(
-    a: CanonicalAnnotation, verify: bool, codes: Mapping[str, int]
-) -> tuple[Check, ...]:
-    if not verify or a.bind_value != "pointer" or not a.types:
-        return ()
-    checks = [Check("bound_type", "type", "TypeError", _type_code(a.types[0], codes))]
-    if a.aligned_16 == "assume":
-        checks.append(Check("bound_aligned_16", "aligned_16", "ValueError"))
     return tuple(checks)

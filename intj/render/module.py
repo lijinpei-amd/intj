@@ -93,7 +93,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         kernel_repr=get_full_name(b.jit_func),
         params=params,
         nwords=layout.nwords,
-        device_binding=b.device_binding,
         device_offset=layout.device_offset,
         verify_annotation=b.option.verify_annotation,
         max_slots=sum(p.annotation.kind == "argument" for p in params),
@@ -104,7 +103,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         spec_pointer_range=int(backend.pointer_range),
         driver_path=backend.library_path(stub),
         launch_symbol=backend.launch_symbol,
-        device_symbol=backend.device_symbol,
         error_symbol=backend.error_symbol,
         error_style=backend.error_style,
         # `loaded` fills in these and `compiler`, `build_flags`
