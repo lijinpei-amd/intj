@@ -96,10 +96,32 @@ def bench_pair(fn, first, second, iters, batches):
     return statistics.median(samples)
 
 
+def check_outputs(launcher, device, stream, x, y, n, a, block):
+    """Checks one Triton and one INTJ `grid=(1,)` launch into fresh outputs.
+
+    Runs before timing: the timed launches write `o` and are not read back.
+    """
+    want = x[:block] + y[:block] * a
+    runs = (
+        ("triton", lambda o: noop[(1,)](x, y, o, n, a, block)),  # pyright: ignore[reportArgumentType]
+        ("intj", lambda o: launcher(device, stream, (1,), x, y, o, n, a, block)),
+    )
+    for name, run in runs:
+        o = torch.zeros_like(x)
+        run(o)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            o[:block], want, msg=lambda m, name=name: f"{name}: {m}"
+        )
+        assert not o[block:].any(), f"{name} wrote past BLOCK"
+    print(f"outputs checked: triton and intj, {block} values each")
+
+
 def bench_readme(iters, batches):
     """Prints the README comparison of Triton and INTJ launches.
 
-    Times `grid=(1,)` and `grid=(0,)` launches through both and intj's warm
+    Checks both launchers' `grid=(1,)` output first (`check_outputs`), then
+    times `grid=(1,)` and `grid=(0,)` launches through both and intj's warm
     `_C_spec_key` (decode and key), and once, its first build from
     `make_launcher` through `module_of`.
     """
@@ -118,6 +140,7 @@ def bench_readme(iters, batches):
     decode_ns = bench(launcher.__self__._C_spec_key, (0, *args), iters, batches, sync)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
+    check_outputs(launcher, device, stream, x, y, n, 1.5, 128)
     print(f"mode=readme; {iters} calls × {batches} batches; median")
     print(f"{'path':>12} {'triton us':>11} {'intj us':>10} {'speedup':>9}")
     for label, grid in (("grid=(1,)", (1,)), ("grid=(0,)", (0,))):
