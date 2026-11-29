@@ -22,8 +22,10 @@ dropped and driver paths in `intj_dlopen("...")` normalized: `same`,
 `deletions-only` (NEW is an in-order subsequence of OLD), `changed`, `only-old`
 or `only-new`; it exits 1 on `changed` or `only-new`.
 
-`python tests/render_dump.py OLD NEW --expect FILE` checks a planned change
-instead. FILE defines `expected(name, old_lines) -> new_lines` (raising
+`python tests/render_dump.py OLD NEW --expect FILE --inventory FILE` checks a
+planned change instead. The inventory lists every file the parent's capture
+must hold, verified apart from the comparison (two capture runs agree); OLD
+must hold exactly those and NEW exactly their planned successors. FILE defines `expected(name, old_lines) -> new_lines` (raising
 `ValueError` where a planned hunk does not apply as planned), `REMOVED`, the
 exact names of the files deleted tests leave behind (established by a capture
 run of only those tests, not read from OLD), and `ONLY_OLD`, regexes every
@@ -45,6 +47,7 @@ import subprocess
 import sys
 import threading
 import types
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -125,29 +128,39 @@ class _Recorder(collections.abc.MutableMapping):
         return len(self.data)
 
 
+#: Every wrapper `_owned` made. Recognized by identity: `functools.wraps` on a
+#: test's spy copies a wrapper's attributes, not its identity.
+_WRAPPERS: weakref.WeakSet[Any] = weakref.WeakSet()
+
+
 def _owned(load: Any, state: _State) -> Any:
     """Wraps `load` so the render of a just-missed lookup's key is not dumped again.
 
-    Only a load called right after its lookup missed is owned; a test calling
-    `load` itself renders directly. Ownership ends when the call does, raising
-    or not, so a failed or warm load leaves nothing behind.
+    Only the load called right after its lookup missed owns that key's render,
+    including through any loaders it delegates to with the same key (a test's
+    spy calling the saved `load`); a test calling `load` itself renders
+    directly. Each call restores the state it found, raising or not, so a
+    failed or warm load leaves nothing behind.
     """
-    if getattr(load, "_render_dump_owned", False) or not callable(load):
+    if not callable(load) or load in _WRAPPERS:
         return load
 
     @functools.wraps(load)
     def owned(key: Any, *args: Any, **kwargs: Any) -> Any:
         local = state.local
-        mine = getattr(local, "pending", None) is key
-        local.pending = None
         previous = getattr(local, "loading", None)
-        local.loading = key if mine else None
+        pending, local.pending = getattr(local, "pending", None), None
+        if pending is key:
+            local.loading = key  # the load its lookup's miss starts
+        elif previous is not key:
+            local.loading = None  # a direct call
+        # else: the owning load delegating with the same key keeps ownership
         try:
             return load(key, *args, **kwargs)
         finally:
             local.loading = previous
 
-    owned._render_dump_owned = True  # pyright: ignore[reportAttributeAccessIssue]
+    _WRAPPERS.add(owned)
     return owned
 
 
@@ -345,16 +358,32 @@ def _first_difference(want: list[str], got: list[str]) -> str:
     return f"expected {len(want)} lines, got {len(got)}"
 
 
-def check(old_dir: str, new_dir: str, expect_path: str) -> int:
-    """Checks NEW against OLD with the planned change in `expect_path` applied."""
+def _names(path: str) -> set[str]:
+    return {
+        line.strip() for line in Path(path).read_text().splitlines() if line.strip()
+    }
+
+
+def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> int:
+    """Checks NEW against OLD with the planned change in `expect_path` applied.
+
+    `inventory_path` lists every file the parent's capture must hold, verified
+    apart from this comparison; OLD must hold exactly those, and NEW exactly
+    their planned successors, before any content is compared.
+    """
     old, new = Path(old_dir), Path(new_dir)
     expect = _load(expect_path)
+    inventory = _names(inventory_path)
     only_old = [re.compile(p) for p in expect.ONLY_OLD]
     removed = set(expect.REMOVED)
     added = set(getattr(expect, "ADDED", ()))
     rename = getattr(expect, "rename", lambda name: name)
     old_names, new_names = _dumps(old), _dumps(new)
     errors: list[str] = _empty(old, new)
+    if not inventory:
+        errors.append(f"empty-inventory {inventory_path}")
+    errors += [f"missing-old {name}" for name in sorted(inventory - old_names)]
+    errors += [f"extra-old {name}" for name in sorted(old_names - inventory)]
     counts: dict[str, int] = {}
 
     def count(result: str) -> None:
@@ -363,22 +392,33 @@ def check(old_dir: str, new_dir: str, expect_path: str) -> int:
     for name in sorted(removed):
         if not any(p.search(name) for p in only_old):
             errors.append(f"ineligible-removal {name}")
-        if name not in old_names:
-            errors.append(f"missing-removed {name}")  # OLD lacks a deleted test's file
+        if name not in inventory or name not in old_names:
+            errors.append(f"missing-removed {name}")  # a deleted test's file is absent
         elif name in new_names:
             errors.append(f"unexpected-present {name}")
         else:
             count("removed")
             print("removed", name)
+    # every NEW name the plan predicts, from the inventory alone
     sources: dict[str, str] = {}
-    for name in sorted(old_names - removed):
+    for name in sorted(inventory - removed):
         target = rename(name)
         if target in sources:
             errors.append(f"duplicate-target {target}: {sources[target]} and {name}")
-            continue
-        sources[target] = name
-        if target not in new_names:
-            errors.append(f"missing {name}")
+        else:
+            sources[target] = name
+    for name in sorted(added):
+        if name in sources or name in inventory:
+            errors.append(f"added-collides {name}")
+    expected_new = set(sources) | added
+    errors += [f"missing {sources[n]}" for n in sorted(set(sources) - new_names)]
+    errors += [f"missing-added {n}" for n in sorted(added - new_names)]
+    errors += [f"only-new {n}" for n in sorted(new_names - expected_new - removed)]
+    count_added = len(added & new_names)
+    if count_added:
+        counts["added"] = count_added
+    for target, name in sorted(sources.items()):
+        if target not in new_names or name not in old_names:
             continue
         got = lines(new / target)
         try:
@@ -390,13 +430,6 @@ def check(old_dir: str, new_dir: str, expect_path: str) -> int:
             count("as-expected")
         else:
             errors.append(f"unexpected {target}: {_first_difference(want, got)}")
-    for name in sorted(added):
-        if name in old_names or name not in new_names or name in sources:
-            errors.append(f"missing-added {name}")
-        else:
-            count("added")
-    for name in sorted(new_names - set(sources) - added - (removed & new_names)):
-        errors.append(f"only-new {name}")
     for error in errors:
         print(error)
     counts["errors"] = len(errors)
@@ -406,6 +439,8 @@ def check(old_dir: str, new_dir: str, expect_path: str) -> int:
 
 if __name__ == "__main__":
     argv = sys.argv[1:]
-    if len(argv) == 4 and argv[2] == "--expect":
-        sys.exit(check(argv[0], argv[1], argv[3]))
-    sys.exit(main(argv[0], argv[1]))
+    if len(argv) == 2:
+        sys.exit(main(argv[0], argv[1]))
+    if len(argv) == 6 and argv[2] == "--expect" and argv[4] == "--inventory":
+        sys.exit(check(argv[0], argv[1], argv[3], argv[5]))
+    sys.exit("usage: render_dump.py OLD NEW [--expect FILE --inventory FILE]")

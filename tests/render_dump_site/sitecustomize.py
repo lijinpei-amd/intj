@@ -9,6 +9,7 @@ runs, as `sitecustomize`.
 """
 
 import importlib.abc
+import importlib.machinery
 import importlib.util
 import os
 import sys
@@ -47,18 +48,18 @@ class _Finder(importlib.abc.MetaPathFinder):
 
 
 def _chain():
-    """Runs the sitecustomize this file shadows, if any, as `sitecustomize`."""
-    for entry in sys.path:
-        if not entry or Path(entry).resolve() == _HERE:
-            continue
-        candidate = Path(entry) / "sitecustomize.py"
-        if candidate.is_file():
-            spec = importlib.util.spec_from_file_location("sitecustomize", candidate)
-            if spec is not None and spec.loader is not None:
-                module = importlib.util.module_from_spec(spec)
-                sys.modules["sitecustomize"] = module
-                spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
-            return
+    """Runs the sitecustomize this one shadows, if any, as `sitecustomize`.
+
+    Found as `import sitecustomize` would find it on `sys.path` without this
+    directory: a module or a package (whose relative imports then work).
+    """
+    path = [entry for entry in sys.path if not entry or Path(entry).resolve() != _HERE]
+    spec = importlib.machinery.PathFinder.find_spec("sitecustomize", path)
+    if spec is None or spec.loader is None:
+        return
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["sitecustomize"] = module
+    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
 
 
 if os.environ.get("INTJ_RENDER_DUMP") and os.environ.get("INTJ_RENDER_DUMP_TEST"):

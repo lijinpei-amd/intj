@@ -53,36 +53,94 @@ def _lit(text: str) -> str:
     return re.escape(text)
 
 
-def _region(text: str, first: str, definitions: tuple[str, ...]) -> re.Match[str]:
-    """Finds the lines from `first` through the end of the last of `definitions`.
+def _skip_literal(text: str, i: int) -> int:
+    """Returns the index past the comment, string or char literal at `i`, or `i`."""
+    if text.startswith("/*", i):
+        end = text.find("*/", i + 2)
+        if end < 0:
+            raise ValueError("unterminated comment")
+        return end + 2
+    if text.startswith("//", i):
+        end = text.find("\n", i)
+        return len(text) if end < 0 else end
+    if text[i] in "\"'":
+        quote, j = text[i], i + 1
+        while j < len(text) and text[j] != quote:
+            j += 2 if text[j] == "\\" else 1
+        if j >= len(text):
+            raise ValueError("unterminated literal")
+        return j + 1
+    return i
 
-    The region ends at the first column-0 `}` after the last definition starts,
-    and holds nothing at column 0 but comments, closing braces and the listed
-    definitions, each once and in order: an unplanned helper beside them stays
-    in the expected render instead of being replaced with them.
+
+def _declaration(text: str, i: int) -> tuple[int, str]:
+    """Scans the top-level C declaration starting at `i`: its end and its name.
+
+    The name is the identifier before the first top-level `(` or `[`. A body
+    `{...}` ends a function; braces after `=` are an initializer, ended by `;`.
     """
-    found = re.search(
-        "^"
-        + _lit(first)
-        + r"\n(?:.*\n)*?"
-        + _lit(definitions[-1])
-        + r"[^\n]*\n(?:.*\n)*?\}\n",
-        text,
-        flags=re.MULTILINE,
-    )
+    braces = parens = 0
+    name = ""
+    initializer = False
+    j = i
+    while j < len(text):
+        past = _skip_literal(text, j)
+        if past != j:
+            j = past
+            continue
+        c = text[j]
+        if braces == 0 and parens == 0:
+            if c in "([" and not name:
+                found = re.search(r"([A-Za-z_]\w*)\s*$", text[i:j])
+                name = found.group(1) if found else "?"
+            elif c == "=":
+                initializer = True
+            elif c == ";":
+                return j + 1, name
+        if c == "(":
+            parens += 1
+        elif c == ")":
+            parens -= 1
+        elif c == "{":
+            braces += 1
+        elif c == "}":
+            braces -= 1
+            if braces == 0 and parens == 0 and not initializer:
+                return j + 1, name
+        j += 1
+    raise ValueError(f"unterminated declaration {name or text[i : i + 40]!r}")
+
+
+def _region(text: str, first: str, names: tuple[str, ...]) -> tuple[int, int]:
+    """Finds the span from the line `first` through the end of the last of `names`.
+
+    The span is scanned as C: between `first` and the last declaration there
+    may be only comments and the declarations `names`, in order, each once.
+    Anything else (a helper, however indented or commented) raises
+    `ValueError`, so the planned replacement can never swallow it.
+    """
+    found = re.search("^" + _lit(first), text, flags=re.MULTILINE)
     if found is None:
         raise ValueError(f"no region from {first[:40]!r}")
-    seen: list[str] = []
-    for line in found.group(0).splitlines():
-        if not line or line[0].isspace() or line.startswith(("/*", "}")):
+    start = i = found.start()
+    pending = list(names)
+    while pending:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            raise ValueError(f"region ends before {pending}")
+        past = _skip_literal(text, i)
+        if past != i and text[i] in "/":
+            i = past  # a comment
             continue
-        matched = [d for d in definitions if line.startswith(d)]
-        if not matched:
-            raise ValueError(f"unplanned definition in the replaced region: {line!r}")
-        seen += matched
-    if seen != list(definitions):
-        raise ValueError(f"replaced region holds {seen}, planned {list(definitions)}")
-    return found
+        end, name = _declaration(text, i)
+        if name != pending[0]:
+            raise ValueError(f"unplanned declaration {name!r} in the replaced region")
+        pending.pop(0)
+        i = end
+    if text.startswith("\n", i):
+        i += 1
+    return start, i
 
 
 def expected(name: str, old: list[str]) -> list[str]:
@@ -135,17 +193,12 @@ def expected(name: str, old: list[str]) -> list[str]:
 
     # Step 14: Part B replaces the walk, intj_computed_names, intj_dep_value
     # and the fill, rendered with the old render's values
-    region = _region(
+    region_start, region_end = _region(
         text,
         "/* The final record with the read lock held, or NULL with it released:",
-        (
-            "static INTJ_ALWAYS_INLINE intj_final *intj_walk(",
-            "static const char *const intj_computed_names[",
-            "static int intj_dep_value(",
-            "static PyObject *intj_fill(",
-        ),
+        ("intj_walk", "intj_computed_names", "intj_dep_value", "intj_fill"),
     )
-    old_region = region.group(0)
+    old_region = text[region_start:region_end]
     keyless = "  intj_final *s0 = (intj_final *)bound->fixed_kernel;\n" in old_region
     params = [
         {"range_slot": int(slot), "index": int(index)}
@@ -163,7 +216,7 @@ def expected(name: str, old: list[str]) -> list[str]:
         return_compiled=return_compiled,
     )
     part_b = "".join(line + "\n" for line in part_b.splitlines() if line.strip())
-    text = text[: region.start()] + part_b + text[region.end() :]
+    text = text[:region_start] + part_b + text[region_end:]
 
     # Step 13: intj_pack's `(void)comp;` (the walk's and fill's left with Part B)
     text = _sub(text, r"^  \(void\)comp;\n", "")
@@ -233,15 +286,12 @@ def expected(name: str, old: list[str]) -> list[str]:
         "static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key};",
     )
     # Step 15: no intj_key_chain, and intj_spec_key takes no comp
-    chain = _region(
+    chain_start, chain_end = _region(
         text,
         "/* Debug: the key of every level this call would walk, and whether its final",
-        (
-            "static PyObject *intj_key_chain(void *state, PyObject *const *args,"
-            " Py_ssize_t nargs) {",
-        ),
+        ("intj_key_chain",),
     )
-    text = text[: chain.start()] + text[chain.end() :]
+    text = text[:chain_start] + text[chain_end:]
     text = _sub(
         text,
         r"^  int64_t comp\[1\];\n(  int8_t ranges\[\d+\];\n"

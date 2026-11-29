@@ -19,6 +19,7 @@ import render_dump  # noqa: E402
 PACKAGE_PARENT = pathlib.Path(intj.__file__).parents[1]
 
 _INNER = """
+import functools
 import os
 import subprocess
 import sys
@@ -41,6 +42,16 @@ def failing_kernel(x, n):
     pass
 
 
+@triton.jit
+def spy_kernel(x, n):
+    pass
+
+
+@triton.jit
+def decorated_kernel(x, n):
+    pass
+
+
 def _log(what):
     with open(os.environ["INTJ_PROBE_LOG"], "a") as log:
         log.write(f"{what} {os.getpid()} {intj.__file__}\\n")
@@ -53,22 +64,58 @@ def test_resolve(monkeypatch):
     monkeypatch.setattr(module, "_LOADED", {})  # a replaced cache
     make_launcher(probe_kernel, no_gpu=True)(0, 0, 1, 0, 1)
     context.render(next(iter(module._LOADED)))  # a direct render
-    # a child with its own sitecustomize, on a PYTHONPATH it replaces
+    # children with their own sitecustomize (a module, then a package with a
+    # relative import), on a PYTHONPATH each replaces
     here = os.path.dirname(os.path.abspath(__file__))
     script = (
         "import os, sys; sys.path.insert(0, sys.argv[1]); import inner_kernel, intj; "
         "open(os.environ['INTJ_PROBE_LOG'], 'a').write("
-        "f'child {os.getpid()} {intj.__file__}\\\\n'); "
+        "f'child-{sys.argv[2]} {os.getpid()} {intj.__file__}\\\\n'); "
         "from intj import make_launcher; "
         "make_launcher(inner_kernel.probe_kernel, no_gpu=True)(0, 0, 1, 0, 1)"
     )
-    path = os.pathsep.join([os.path.join(here, "ambient"), os.environ["INTJ_PACKAGE_PARENT"]])
-    run = subprocess.run(
-        [sys.executable, "-c", script, here],
-        env={**os.environ, "PYTHONPATH": path},
-        capture_output=True,
-    )
-    assert run.returncode == 0, run.stderr
+    for hook in ("module", "package"):
+        path = os.pathsep.join(
+            [os.path.join(here, f"ambient-{hook}"), os.environ["INTJ_PACKAGE_PARENT"]]
+        )
+        run = subprocess.run(
+            [sys.executable, "-c", script, here, hook],
+            env={**os.environ, "PYTHONPATH": path},
+            capture_output=True,
+        )
+        assert run.returncode == 0, run.stderr
+
+
+def test_delegating_spy(monkeypatch):
+    saved = module.load
+    calls = []
+
+    def spy(key, *rest):
+        calls.append(key)
+        return saved(key, *rest)
+
+    monkeypatch.setattr(module, "_LOADED", {})
+    monkeypatch.setattr(module, "load", spy)
+    make_launcher(spy_kernel, no_gpu=True)(0, 0, 1, 0, 1)  # one capture, cold or warm
+    assert len(calls) == 1
+
+
+def test_decorated_failing_spy(monkeypatch):
+    keys = []
+    saved = module.load
+
+    @functools.wraps(saved)  # copies whatever attributes the saved loader has
+    def spy(key, *rest):
+        keys.append(key)
+        raise RuntimeError("spy")
+
+    monkeypatch.setattr(module, "_LOADED", {})
+    monkeypatch.setattr(module, "load", spy)
+    with pytest.raises(RuntimeError, match="spy"):
+        make_launcher(decorated_kernel, no_gpu=True)(0, 0, 1, 0, 1)
+    # a loader that always renders, called directly: its render is direct
+    monkeypatch.setattr(module, "load", lambda key, *rest: context.render(key))
+    module.load(keys[0], "inner")
 
 
 def test_failed_load(monkeypatch):
@@ -88,16 +135,21 @@ def test_failed_load(monkeypatch):
 
 def _run_inner(tmp_path, out):
     work = tmp_path / "work"
-    (work / "ambient").mkdir(parents=True, exist_ok=True)
+    (work / "ambient-module").mkdir(parents=True, exist_ok=True)
+    (work / "ambient-package" / "sitecustomize").mkdir(parents=True, exist_ok=True)
     (work / "test_inner.py").write_text(_INNER)
     (work / "inner_kernel.py").write_text(
         "import triton\n\n@triton.jit\ndef probe_kernel(x, n):\n    pass\n"
     )
-    (work / "ambient" / "sitecustomize.py").write_text(
+    startup = (
         "import os\n"
         "with open(os.environ['INTJ_PROBE_LOG'], 'a') as log:\n"
-        "    log.write(f'ambient {os.getpid()}\\n')\n"
+        "    log.write(f'ambient-{0} {{os.getpid()}}\\n')\n"
     )
+    (work / "ambient-module" / "sitecustomize.py").write_text(startup.format("module"))
+    package = work / "ambient-package" / "sitecustomize"
+    (package / "__init__.py").write_text("from . import helper\n")
+    (package / "helper.py").write_text(startup.format("package"))
     log = tmp_path / f"{out.name}.log"
     env = {
         **{k: v for k, v in os.environ.items() if not k.startswith("INTJ_RENDER_DUMP")},
@@ -125,6 +177,7 @@ def test_capture_sees_every_resolution_cold_and_warm(tmp_path):
     names, entries = _run_inner(tmp_path, first)
     resolve = "test_inner.py_test_resolve__probe_kernel__"
     failed = "test_inner.py_test_failed_load__failing_kernel__"
+    decorated = "test_inner.py_test_decorated_failing_spy__decorated_kernel__"
     assert names == sorted(
         [
             resolve + "0.c",
@@ -132,16 +185,29 @@ def test_capture_sees_every_resolution_cold_and_warm(tmp_path):
             resolve + "2.c",
             resolve + "direct0.c",
             resolve + "sub0_0.c",
+            resolve + "sub1_0.c",
             failed + "0.c",
             failed + "direct0.c",
+            "test_inner.py_test_delegating_spy__spy_kernel__0.c",
+            decorated + "0.c",
+            decorated + "direct0.c",
         ]
     )
-    # the nested pytest and its child load the intj under test, and the child
-    # that dumped also ran its own sitecustomize
+    # the nested pytest and its children load the intj under test, and each
+    # child that dumped also ran its own sitecustomize, module or package
     by_role = {entry[0]: entry[1:] for entry in entries}
-    assert set(by_role) == {"pytest", "child", "ambient"}, entries
-    assert by_role["pytest"][1] == by_role["child"][1] == intj.__file__
-    assert by_role["ambient"][0] == by_role["child"][0]
+    roles = {
+        "pytest",
+        "child-module",
+        "child-package",
+        "ambient-module",
+        "ambient-package",
+    }
+    assert set(by_role) == roles, entries
+    assert by_role["pytest"][1] == by_role["child-module"][1] == intj.__file__
+    assert by_role["child-package"][1] == intj.__file__
+    for hook in ("module", "package"):
+        assert by_role[f"ambient-{hook}"][0] == by_role[f"child-{hook}"][0]
     # warm disk cache, empty directory: the same files, the same renders
     assert _run_inner(tmp_path, second)[0] == names
     for name in names:
@@ -238,6 +304,10 @@ def rename(name):
             "added=1",
         ),
         ({}, {"keep.c": ["a", "B"]}, {"added": ("new.c",)}, 1, "missing-added new.c"),
+        # both captures lost the same kept file: the parent inventory still has it
+        ({"also.c": None}, {"keep.c": ["a", "B"]}, {}, 1, "missing-old also.c"),
+        # OLD holds a file the parent inventory does not
+        ({}, {"keep.c": ["a", "B"]}, {"stray": "stray.c"}, 1, "extra-old stray.c"),
     ],
     ids=[
         "planned",
@@ -249,6 +319,8 @@ def rename(name):
         "duplicate-target",
         "planned-addition",
         "missing-addition",
+        "paired-omission",
+        "extra-old",
     ],
 )
 def test_expect_checks_each_file_and_the_inventory(
@@ -259,6 +331,10 @@ def test_expect_checks_each_file_and_the_inventory(
     for name, content in files.items():
         if content is not None:
             _write(old, name, *content)
+    if "stray" in expect:
+        _write(old, expect["stray"], "s")
+    inventory = tmp_path / "old.inventory"  # what the parent's capture verified
+    inventory.write_text("".join(f"{name}\n" for name in sorted(files)))
     new.mkdir()
     for name, content in new_files.items():
         _write(new, name, *content)
@@ -266,9 +342,21 @@ def test_expect_checks_each_file_and_the_inventory(
     path.write_text(
         _EXPECT.format(added=expect.get("added", ()), renames=expect.get("renames", {}))
     )
-    got_code, out = _compare(old, new, "--expect", path)
+    got_code, out = _compare(old, new, "--expect", path, "--inventory", inventory)
     assert got_code == code, out
     assert any(report in line for line in out), out
+
+
+def test_expect_requires_the_parent_inventory(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write(old, "keep.c", "a")
+    _write(new, "keep.c", "a")
+    path = tmp_path / "expect.py"
+    path.write_text(
+        "ONLY_OLD = ()\nREMOVED = ()\n\ndef expected(name, old):\n    return old\n"
+    )
+    code, _ = _compare(old, new, "--expect", path)
+    assert code != 0
 
 
 def test_expect_files_list_only_eligible_removals():
@@ -276,6 +364,7 @@ def test_expect_files_list_only_eligible_removals():
     assert paths
     for path in paths:
         expect = render_dump._load(str(path))
-        assert expect.REMOVED, path
+        # explicit, possibly empty (a task deleting no test), each entry eligible
+        assert isinstance(expect.REMOVED, tuple), path
         for name in expect.REMOVED:
             assert any(re.search(p, name) for p in expect.ONLY_OLD), (path, name)
