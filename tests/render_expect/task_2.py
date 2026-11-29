@@ -53,94 +53,118 @@ def _lit(text: str) -> str:
     return re.escape(text)
 
 
-def _skip_literal(text: str, i: int) -> int:
-    """Returns the index past the comment, string or char literal at `i`, or `i`."""
-    if text.startswith("/*", i):
-        end = text.find("*/", i + 2)
-        if end < 0:
-            raise ValueError("unterminated comment")
-        return end + 2
-    if text.startswith("//", i):
-        end = text.find("\n", i)
-        return len(text) if end < 0 else end
-    if text[i] in "\"'":
-        quote, j = text[i], i + 1
-        while j < len(text) and text[j] != quote:
-            j += 2 if text[j] == "\\" else 1
-        if j >= len(text):
-            raise ValueError("unterminated literal")
-        return j + 1
-    return i
+_TOKEN = re.compile(
+    r"(?P<space>\s+)"
+    r"|(?P<comment>/\*.*?\*/|//[^\n]*)"
+    r"|(?P<literal>\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')"
+    r"|(?P<word>[A-Za-z_]\w*|\d[\w.]*)"
+    r"|(?P<punct>.)",
+    re.DOTALL,
+)
 
 
-def _declaration(text: str, i: int) -> tuple[int, str]:
-    """Scans the top-level C declaration starting at `i`: its end and its name.
+def _tokens(text: str, start: int) -> list[tuple[str, str, int, int]]:
+    """Tokenizes C from `start`: (kind, text, begin, end), comments dropped.
 
-    The name is the identifier before the first top-level `(` or `[`. A body
-    `{...}` ends a function; braces after `=` are an initializer, ended by `;`.
+    A `#` that starts a line (after blanks) is one "directive" token running to
+    the end of its logical line.
     """
-    braces = parens = 0
+    found: list[tuple[str, str, int, int]] = []
+    i = start
+    while i < len(text):
+        line_start = text.rfind("\n", 0, i) + 1
+        if text[i] == "#" and not text[line_start:i].strip():
+            end = i
+            while True:
+                end = text.find("\n", end)
+                if end < 0:
+                    end = len(text)
+                    break
+                if text[end - 1] != "\\":
+                    break
+                end += 1
+            found.append(("directive", text[i:end], i, end))
+            i = end
+            continue
+        match = _TOKEN.match(text, i)
+        assert match is not None and match.lastgroup is not None
+        if match.lastgroup not in ("space", "comment"):
+            found.append((match.lastgroup, match.group(), i, match.end()))
+        i = match.end()
+    return found
+
+
+def _declaration(
+    tokens: list[tuple[str, str, int, int]], k: int
+) -> tuple[int, str, str]:
+    """Reads the top-level declaration whose first token is `tokens[k]`.
+
+    Returns the index past it, its name (the word before its first top-level
+    `(` or `[`) and how it ended: "function" (a body), "initializer"
+    (`= {...};`) or "declaration" (`;`). One declarator only.
+    """
+    depth = 0
     name = ""
     initializer = False
-    j = i
-    while j < len(text):
-        past = _skip_literal(text, j)
-        if past != j:
-            j = past
-            continue
-        c = text[j]
-        if braces == 0 and parens == 0:
-            if c in "([" and not name:
-                found = re.search(r"([A-Za-z_]\w*)\s*$", text[i:j])
-                name = found.group(1) if found else "?"
-            elif c == "=":
+    for j in range(k, len(tokens)):
+        kind, text, _, _ = tokens[j]
+        if kind == "directive" and depth == 0:
+            raise ValueError(f"directive {text!r} inside declaration {name or '?'!r}")
+        if depth == 0:
+            if text in "([" and kind == "punct" and not name:
+                previous = tokens[j - 1] if j > k else None
+                name = previous[1] if previous and previous[0] == "word" else "?"
+            elif text == "=" and kind == "punct":
                 initializer = True
-            elif c == ";":
-                return j + 1, name
-        if c == "(":
-            parens += 1
-        elif c == ")":
-            parens -= 1
-        elif c == "{":
-            braces += 1
-        elif c == "}":
-            braces -= 1
-            if braces == 0 and parens == 0 and not initializer:
-                return j + 1, name
-        j += 1
-    raise ValueError(f"unterminated declaration {name or text[i : i + 40]!r}")
+            elif text == "," and kind == "punct":
+                raise ValueError(f"second declarator after {name or '?'!r}")
+            elif text == ";" and kind == "punct":
+                return j + 1, name, "initializer" if initializer else "declaration"
+        if kind != "punct":
+            continue
+        if text in "([{":
+            depth += 1
+        elif text in ")]}":
+            depth -= 1
+            if text == "}" and depth == 0 and not initializer:
+                return j + 1, name, "function"
+    raise ValueError(f"unterminated declaration {name or '?'!r}")
 
 
-def _region(text: str, first: str, names: tuple[str, ...]) -> tuple[int, int]:
-    """Finds the span from the line `first` through the end of the last of `names`.
+def _region(
+    text: str, first: str, planned: tuple[tuple[str, str], ...]
+) -> tuple[int, int]:
+    """Finds the span from the line `first` through the end of the last planned declaration.
 
-    The span is scanned as C: between `first` and the last declaration there
-    may be only comments and the declarations `names`, in order, each once.
-    Anything else (a helper, however indented or commented) raises
-    `ValueError`, so the planned replacement can never swallow it.
+    `planned` lists each declaration's name and how it must end ("function":
+    a body; "initializer": `= {...};`). The span is tokenized as C, comments
+    being whitespace: only those declarations, in order, each a single
+    declarator, may sit in it. A directive, a second declarator, a missing
+    body or initializer, or any other declaration raises `ValueError`.
     """
     found = re.search("^" + _lit(first), text, flags=re.MULTILINE)
     if found is None:
         raise ValueError(f"no region from {first[:40]!r}")
-    start = i = found.start()
-    pending = list(names)
-    while pending:
-        while i < len(text) and text[i].isspace():
-            i += 1
-        if i >= len(text):
-            raise ValueError(f"region ends before {pending}")
-        past = _skip_literal(text, i)
-        if past != i and text[i] in "/":
-            i = past  # a comment
-            continue
-        end, name = _declaration(text, i)
-        if name != pending[0]:
-            raise ValueError(f"unplanned declaration {name!r} in the replaced region")
-        pending.pop(0)
-        i = end
-    if text.startswith("\n", i):
-        i += 1
-    return start, i
+    tokens = _tokens(text, found.start())
+    k = 0
+    end = found.start()
+    for name, ending in planned:
+        if k >= len(tokens):
+            raise ValueError(f"region ends before {name!r}")
+        if tokens[k][0] == "directive":
+            raise ValueError(f"directive {tokens[k][1]!r} in the replaced region")
+        k, got, how = _declaration(tokens, k)
+        if got != name:
+            raise ValueError(f"unplanned declaration {got!r} in the replaced region")
+        if how != ending:
+            raise ValueError(
+                f"{name!r} ends as a {how}, planned a {ending}"
+                + (" (no body)" if ending == "function" else " (no initializer)")
+            )
+        end = tokens[k - 1][3]
+    if text.startswith("\n", end):
+        end += 1
+    return found.start(), end
 
 
 def expected(name: str, old: list[str]) -> list[str]:
@@ -196,7 +220,12 @@ def expected(name: str, old: list[str]) -> list[str]:
     region_start, region_end = _region(
         text,
         "/* The final record with the read lock held, or NULL with it released:",
-        ("intj_walk", "intj_computed_names", "intj_dep_value", "intj_fill"),
+        (
+            ("intj_walk", "function"),
+            ("intj_computed_names", "initializer"),
+            ("intj_dep_value", "function"),
+            ("intj_fill", "function"),
+        ),
     )
     old_region = text[region_start:region_end]
     keyless = "  intj_final *s0 = (intj_final *)bound->fixed_kernel;\n" in old_region
@@ -289,7 +318,7 @@ def expected(name: str, old: list[str]) -> list[str]:
     chain_start, chain_end = _region(
         text,
         "/* Debug: the key of every level this call would walk, and whether its final",
-        ("intj_key_chain",),
+        (("intj_key_chain", "function"),),
     )
     text = text[:chain_start] + text[chain_end:]
     text = _sub(

@@ -307,24 +307,35 @@ def verdict(old: Path, new: Path) -> str:
 
 
 def _dumps(directory: Path) -> set[str]:
-    return {p.name for p in directory.iterdir() if p.suffix == ".c"}
+    """Returns the names of a dump's render files."""
+    return {p.name for p in directory.iterdir() if p.suffix == ".c" and p.is_file()}
 
 
-def _empty(old: Path, new: Path) -> list[str]:
-    """Returns the problems that make a comparison meaningless: no dump, empty files."""
-    problems = [f"empty-dump {d}" for d in (old, new) if not _dumps(d)]
+def _unusable(*dumps: Path) -> list[str]:
+    """Returns what makes a dump unusable by name alone: none, or a `.c` that is no file."""
+    problems = [f"empty-dump {d}" for d in dumps if not _dumps(d)]
     problems += [
-        f"empty-file {d.name}/{name}"
-        for d in (old, new)
-        for name in sorted(_dumps(d))
-        if not lines(d / name)
+        f"not-a-file {d.name}/{p.name}"
+        for d in dumps
+        for p in sorted(d.iterdir())
+        if p.suffix == ".c" and not p.is_file()
     ]
     return problems
 
 
+def _empty_files(*dumps: Path) -> list[str]:
+    return [
+        f"empty-file {d.name}/{name}"
+        for d in dumps
+        for name in sorted(_dumps(d))
+        if not lines(d / name)
+    ]
+
+
 def main(old_dir: str, new_dir: str) -> int:
     old, new = Path(old_dir), Path(new_dir)
-    problems = _empty(old, new)
+    problems = _unusable(old, new)
+    problems += _empty_files(old, new)
     for problem in problems:
         print(problem)
     old_names, new_names = _dumps(old), _dumps(new)
@@ -368,8 +379,11 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
     """Checks NEW against OLD with the planned change in `expect_path` applied.
 
     `inventory_path` lists every file the parent's capture must hold, verified
-    apart from this comparison; OLD must hold exactly those, and NEW exactly
-    their planned successors, before any content is compared.
+    apart from this comparison. Names come first: OLD must hold exactly the
+    inventory and NEW exactly its planned successors (removals, unique renames,
+    additions); any name error is reported and ends the check before a single
+    file is read or `expected()` runs. Then empty files, then each pair's
+    content.
     """
     old, new = Path(old_dir), Path(new_dir)
     expect = _load(expect_path)
@@ -379,16 +393,14 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
     added = set(getattr(expect, "ADDED", ()))
     rename = getattr(expect, "rename", lambda name: name)
     old_names, new_names = _dumps(old), _dumps(new)
-    errors: list[str] = _empty(old, new)
+    counts: dict[str, int] = {}
+
+    # names: nothing below reads a file
+    errors = _unusable(old, new)
     if not inventory:
         errors.append(f"empty-inventory {inventory_path}")
     errors += [f"missing-old {name}" for name in sorted(inventory - old_names)]
     errors += [f"extra-old {name}" for name in sorted(old_names - inventory)]
-    counts: dict[str, int] = {}
-
-    def count(result: str) -> None:
-        counts[result] = counts.get(result, 0) + 1
-
     for name in sorted(removed):
         if not any(p.search(name) for p in only_old):
             errors.append(f"ineligible-removal {name}")
@@ -396,10 +408,6 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
             errors.append(f"missing-removed {name}")  # a deleted test's file is absent
         elif name in new_names:
             errors.append(f"unexpected-present {name}")
-        else:
-            count("removed")
-            print("removed", name)
-    # every NEW name the plan predicts, from the inventory alone
     sources: dict[str, str] = {}
     for name in sorted(inventory - removed):
         target = rename(name)
@@ -410,16 +418,24 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
     for name in sorted(added):
         if name in sources or name in inventory:
             errors.append(f"added-collides {name}")
-    expected_new = set(sources) | added
     errors += [f"missing {sources[n]}" for n in sorted(set(sources) - new_names)]
     errors += [f"missing-added {n}" for n in sorted(added - new_names)]
+    expected_new = set(sources) | added
     errors += [f"only-new {n}" for n in sorted(new_names - expected_new - removed)]
-    count_added = len(added & new_names)
-    if count_added:
-        counts["added"] = count_added
+    if errors:
+        for error in errors:
+            print(error)
+        print(f"errors={len(errors)} (names; no file read)")
+        return 1
+
+    # contents
+    for name in sorted(removed):
+        print("removed", name)
+    counts["removed"] = len(removed)
+    if added:
+        counts["added"] = len(added)
+    errors = _empty_files(old, new)
     for target, name in sorted(sources.items()):
-        if target not in new_names or name not in old_names:
-            continue
         got = lines(new / target)
         try:
             want = expect.expected(name, lines(old / name))
@@ -427,7 +443,7 @@ def check(old_dir: str, new_dir: str, expect_path: str, inventory_path: str) -> 
             errors.append(f"unexpected {target}: plan does not apply: {error}")
             continue
         if want == got:
-            count("as-expected")
+            counts["as-expected"] = counts.get("as-expected", 0) + 1
         else:
             errors.append(f"unexpected {target}: {_first_difference(want, got)}")
     for error in errors:

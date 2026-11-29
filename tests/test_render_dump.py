@@ -368,3 +368,107 @@ def test_expect_files_list_only_eligible_removals():
         assert isinstance(expect.REMOVED, tuple), path
         for name in expect.REMOVED:
             assert any(re.search(p, name) for p in expect.ONLY_OLD), (path, name)
+
+
+def test_expect_rejects_names_before_reading_any_file(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write(old, "keep.c", "a")
+    _write(new, "keep.c", "a")
+    (old / "stray.c").mkdir()  # not a file: reported by name, never read
+    path = tmp_path / "expect.py"
+    path.write_text(
+        "ONLY_OLD = ()\nREMOVED = ()\n\n"
+        "def expected(name, old):\n    raise AssertionError('expected() ran')\n"
+    )
+    inventory = tmp_path / "old.inventory"
+    inventory.write_text("keep.c\nmissing.c\n")  # missing.c: in neither dump
+    code, out = _compare(old, new, "--expect", path, "--inventory", inventory)
+    assert code == 1, out
+    assert "missing-old missing.c" in out and "not-a-file old/stray.c" in out, out
+    assert not any("expected() ran" in line or "Traceback" in line for line in out), out
+
+
+def test_the_plain_comparer_reports_a_directory_by_name(tmp_path):
+    old, new = tmp_path / "old", tmp_path / "new"
+    _write(old, "x.c", "a")
+    _write(new, "x.c", "a")
+    (new / "stray.c").mkdir()
+    code, out = _compare(old, new)
+    assert code == 1 and "not-a-file new/stray.c" in out, out
+
+
+_REGION = """\
+/* first comment
+ * continued */
+static int f(int x) {
+  return x; /* } */
+}
+static const char *const names[1] = {
+    "{", NULL};
+static PyObject *g(void) {
+  return NULL;
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "text,error",
+    [
+        (_REGION, None),
+        # a comment inside a header is whitespace
+        (
+            _REGION.replace("int g(void)", "int g /* harmless */ (void)").replace(
+                "PyObject *g", "PyObject *g"
+            ),
+            None,
+        ),
+        (
+            _REGION.replace(
+                "static PyObject *g", "#define UNPLANNED 1\nstatic PyObject *g"
+            ),
+            "directive",
+        ),
+        (
+            _REGION.replace("static int f", "  #define UNPLANNED 1\nstatic int f"),
+            "directive",
+        ),
+        (
+            _REGION.replace("NULL};", "NULL}, *const other[1] = {NULL};"),
+            "second declarator",
+        ),
+        (
+            _REGION.replace(
+                "static PyObject *g(void) {\n  return NULL;\n}",
+                "static PyObject *g(void);",
+            ),
+            "body",
+        ),
+        (_REGION.replace(' = {\n    "{", NULL};', ";"), "initializer"),
+        (
+            _REGION.replace(
+                "static PyObject *g",
+                "  static int h(void) { return 7; }\nstatic PyObject *g",
+            ),
+            "unplanned",
+        ),
+    ],
+    ids=[
+        "planned",
+        "comment-in-header",
+        "directive",
+        "indented-directive",
+        "second-declarator",
+        "missing-body",
+        "missing-initializer",
+        "helper",
+    ],
+)
+def test_task_2_regions_hold_only_the_planned_declarations(text, error):
+    task_2 = render_dump._load(str(TESTS / "render_expect" / "task_2.py"))
+    planned = (("f", "function"), ("names", "initializer"), ("g", "function"))
+    if error is None:
+        start, end = task_2._region(text, "/* first comment", planned)
+        assert (start, end) == (0, len(text))
+    else:
+        with pytest.raises(ValueError, match=error):
+            task_2._region(text, "/* first comment", planned)
