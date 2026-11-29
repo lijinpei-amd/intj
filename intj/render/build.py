@@ -13,7 +13,7 @@ import sys
 import sysconfig
 import tempfile
 import types
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +73,22 @@ def compiler_identity(language: str = "c") -> tuple[str, ...]:
     return (str(cc), version)
 
 
-_TORCH_HEADER = "torch/csrc/autograd/python_variable.h"
+#: The torch headers the runtime includes (`intj_runtime.h`,
+#: `intj_thpvariable.h`): what a build needs to find, not a proxy for them.
+_TORCH_HEADERS = (
+    "ATen/core/Tensor.h",
+    "c10/core/StorageImpl.h",
+    "c10/core/TensorImpl.h",
+    "c10/util/MaybeOwned.h",
+    "torch/version.h",
+)
+
+
+def _has_torch_headers(includes: Sequence[str]) -> bool:
+    return all(
+        any(os.path.isfile(os.path.join(d, h)) for d in includes)
+        for h in _TORCH_HEADERS
+    )
 
 
 @functools.lru_cache(maxsize=1)
@@ -96,9 +111,7 @@ def cxx_toolchain() -> tuple[list[str], list[str]] | None:
         return None
     includes = [p for p in cpp_extension.include_paths() if os.path.isdir(p)]
     libs = [p for p in cpp_extension.library_paths() if os.path.isdir(p)]
-    if not libs or not any(
-        os.path.exists(os.path.join(d, _TORCH_HEADER)) for d in includes
-    ):
+    if not libs or not _has_torch_headers(includes):
         return None
     return (includes, libs)
 
@@ -155,8 +168,8 @@ def require_cxx_toolchain() -> tuple[str, ...]:
     if libs is None:
         raise UnsupportedKernel(
             "intj: a launcher builds against torch and needs torch's C++ headers "
-            f"({_TORCH_HEADER}) and library directory; this torch ships none, or "
-            "torch.utils.cpp_extension fails to import"
+            f"({', '.join(_TORCH_HEADERS)}) and library directory; this torch "
+            "ships none, or torch.utils.cpp_extension fails to import"
         )
     return libs
 
@@ -168,9 +181,10 @@ def _lib_dirs_without_cpp_extension() -> tuple[str, ...] | None:
     root is `dirname(dirname(its own file))` before 2.14 and
     `torch._utils_internal.get_file_path("torch")` from 2.14 on; where the two
     agree, that is its root on either.  On every torch from 2.2 to 2.14 its
-    first include dir is `<root>/include` and its only library dir
-    `<root>/lib`, so the header in the one and the existence of the other are
-    enough to say yes.
+    first two include dirs are `<root>/include` and
+    `<root>/include/torch/csrc/api/include` and its only library dir
+    `<root>/lib`, so the runtime's headers in the one and the existence of the
+    other are enough to say yes.
     """
     if "torch.utils.cpp_extension" in sys.modules:
         return None  # already imported: asking it is free
@@ -187,8 +201,9 @@ def _lib_dirs_without_cpp_extension() -> tuple[str, ...] | None:
     if get_file_path("torch") != root:
         return None
     lib = os.path.join(root, "lib")
-    header = os.path.join(root, "include", _TORCH_HEADER)
-    if not os.path.isdir(lib) or not os.path.exists(header):
+    include = os.path.join(root, "include")
+    includes = (include, os.path.join(include, "torch", "csrc", "api", "include"))
+    if not os.path.isdir(lib) or not _has_torch_headers(includes):
         return None
     return (lib,)
 

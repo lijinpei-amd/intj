@@ -253,27 +253,50 @@ def test_cxx_lib_dirs_agree_with_cpp_extension(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "lib, header, agree, setuptools, imported, certain",
+    "lib, headers, agree, setuptools, imported, certain",
     [
-        (True, True, True, True, False, True),
-        (False, True, True, True, False, False),
-        (True, False, True, True, False, False),
-        (True, True, False, True, False, False),
-        (True, True, True, False, False, False),
-        (True, True, True, True, True, False),
+        (True, "runtime", True, True, False, True),
+        (False, "runtime", True, True, False, False),
+        (True, None, True, True, False, False),
+        (True, "sentinel", True, True, False, False),
+        (True, "runtime", False, True, False, False),
+        (True, "runtime", True, False, False, False),
+        (True, "runtime", True, True, True, False),
     ],
-    ids=["certain", "no-lib", "no-header", "roots-differ", "no-setuptools", "imported"],
+    ids=[
+        "certain",
+        "no-lib",
+        "no-header",
+        "sentinel-only",
+        "roots-differ",
+        "no-setuptools",
+        "imported",
+    ],
 )
 def test_lib_dirs_without_cpp_extension_answer_only_when_certain(
-    tmp_path, monkeypatch, lib, header, agree, setuptools, imported, certain
+    tmp_path, monkeypatch, lib, headers, agree, setuptools, imported, certain
 ):
+    """Certain only where the runtime's own torch includes are in the two roots.
+
+    `sentinel-only` is the header the probe used to look for, which the runtime
+    does not include.
+    """
     root = tmp_path / "torch"
     if lib:
         (root / "lib").mkdir(parents=True)
-    if header:
-        path = root / "include" / "torch/csrc/autograd/python_variable.h"
-        path.parent.mkdir(parents=True)
-        path.touch()
+    include = root / "include"
+    planted = {
+        "runtime": build._TORCH_HEADERS,
+        "sentinel": ("torch/csrc/autograd/python_variable.h",),
+        None: (),
+    }[headers]
+    for name in planted:
+        # torch/version.h sits in the second root, as in the wheels
+        base = (
+            include / "torch/csrc/api/include" if name == "torch/version.h" else include
+        )
+        (base / name).parent.mkdir(parents=True, exist_ok=True)
+        (base / name).touch()
     real_find_spec = importlib.util.find_spec
 
     def find_spec(name, *args):
@@ -1378,3 +1401,17 @@ def test_miss_gets_the_device_then_the_arguments(built, stub_module):
     public = args[len(_CALL) :]
     assert len(calls[0][1]) == len(public)
     assert all(got is passed for got, passed in zip(calls[0][1], public))
+
+
+def test_torch_header_probe_is_what_the_runtime_includes():
+    """The toolchain probe looks for exactly the torch headers the runtime includes."""
+    import re
+
+    included = {
+        match.group(1)
+        for header in build.RUNTIME.glob("*.h")
+        for match in re.finditer(
+            r"^#include <((?:ATen|c10|torch)/[^>]+)>", header.read_text(), re.M
+        )
+    }
+    assert included and set(build._TORCH_HEADERS) == included

@@ -477,3 +477,72 @@ else:
     assert run.returncode == 0, run.stderr
     assert run.stdout.startswith("refused:"), run.stdout
     assert "needs a C++ compiler" in run.stdout and "intj-review-cxx" in run.stdout
+
+
+@pytest.fixture
+def partial_torch(tmp_path, monkeypatch):
+    """Points torch's C++ toolchain at a tree lacking the runtime's headers.
+
+    Its include dirs hold only `torch/csrc/autograd/python_variable.h`, the
+    header the probe used to look for, which the runtime does not include.
+    Calling it with `fast=True` also makes the tree the root `cxx_lib_dirs`
+    finds without importing cpp_extension.
+    """
+    import importlib.util
+    import os
+    import pathlib
+    import types
+
+    import torch
+    from torch.utils import cpp_extension
+
+    from intj.render import build
+
+    root = tmp_path / "torch"
+    sentinel = root / "include/torch/csrc/autograd/python_variable.h"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.touch()
+    (root / "include/torch/csrc/api/include").mkdir(parents=True)
+    (root / "lib").symlink_to(pathlib.Path(torch.__file__).parent / "lib")
+    includes = [str(root / "include"), str(root / "include/torch/csrc/api/include")]
+    real_find_spec = importlib.util.find_spec
+
+    def install(fast: bool) -> None:
+        monkeypatch.setattr(cpp_extension, "include_paths", lambda *_, **__: includes)
+        monkeypatch.setattr(
+            cpp_extension, "library_paths", lambda *_, **__: [str(root / "lib")]
+        )
+        if fast:
+
+            def find_spec(name, *args, **kwargs):
+                if name == "torch.utils.cpp_extension":
+                    origin = str(root / "utils" / "cpp_extension.py")
+                    return types.SimpleNamespace(origin=origin)
+                return real_find_spec(name, *args, **kwargs)
+
+            monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+            monkeypatch.setattr(
+                "torch._utils_internal.get_file_path",
+                lambda *parts: os.path.join(str(tmp_path), *parts),
+            )
+            monkeypatch.delitem(sys.modules, "torch.utils.cpp_extension", raising=False)
+        build.cxx_toolchain.cache_clear()
+        build.cxx_lib_dirs.cache_clear()
+
+    yield install
+    build.cxx_toolchain.cache_clear()
+    build.cxx_lib_dirs.cache_clear()
+
+
+@pytest.mark.parametrize("fast", [False, True], ids=["cpp_extension", "fast"])
+def test_check_needs_the_headers_the_runtime_includes(partial_torch, fast):
+    """python_variable.h alone is not enough: check() and the first call refuse.
+
+    The tree used to pass both discovery paths and then fail the compile on
+    `c10/core/StorageImpl.h`.
+    """
+    partial_torch(fast=fast)
+    with pytest.raises(UnsupportedKernel, match=r"needs torch's C\+\+ headers"):
+        make_launcher(store, no_gpu=True).__self__.check()
+    with pytest.raises(UnsupportedKernel, match=r"needs torch's C\+\+ headers"):
+        make_launcher(store, no_gpu=True)(0, 0, 1, 0, 4)
