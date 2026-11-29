@@ -23,8 +23,8 @@ from .annotation import (
     canonical_value,
     check_signature,
     resolve_annotations,
-    kernel_view,
 )
+from .kernel_view import kernel_view
 from .compile_options import (
     FORBIDDEN_OPTIONS,
     KNOB_OVERWRITES,

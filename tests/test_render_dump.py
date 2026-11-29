@@ -251,6 +251,41 @@ def test_an_edit_is_changed(tmp_path):
     )
 
 
+_C = (
+    "#ifndef NDEBUG\n#define NDEBUG\n#endif\n"
+    'void *h = intj_dlopen("/a/b.so");\n'
+    "#if defined(A) && \\\n    defined(B)\nint x;\n#endif\n"
+    "bound->intern = Py_NewRef(interner);\n"
+)
+
+
+def _verdict(tmp_path, new_text):
+    old, new = tmp_path / "old.c", tmp_path / "new.c"
+    old.write_text(_C)
+    new.write_text(new_text)
+    return render_dump.verdict(old, new)
+
+
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x85", "\u2028"])
+def test_only_a_newline_ends_a_c_line(tmp_path, separator):
+    """GCC reads `#endif<VT>stmt` as one directive line and drops `stmt`."""
+    joined = _C.replace("#endif\nbound->intern", f"#endif{separator}bound->intern")
+    assert joined != _C
+    assert _verdict(tmp_path, joined) == "changed"
+
+
+def test_a_blank_line_ending_a_continued_directive_counts(tmp_path):
+    split = _C.replace("&& \\\n    defined(B)", "&& \\\n\n    defined(B)")
+    assert split != _C
+    assert _verdict(tmp_path, split) == "changed"
+
+
+def test_a_harmless_blank_line_and_a_driver_path_are_the_same(tmp_path):
+    moved = _C.replace("int x;\n", "int x;\n\n  \n").replace("/a/b.so", "/c/d.so")
+    assert moved != _C
+    assert _verdict(tmp_path, moved) == "same"
+
+
 def test_an_empty_dump_is_refused(tmp_path):
     old, new = tmp_path / "old", tmp_path / "new"
     _write(old, "x.c", "a")

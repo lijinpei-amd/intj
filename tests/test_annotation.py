@@ -522,6 +522,7 @@ _ALIASES = (
     "NO_HINT = None\n"
     "cfg = types.ModuleType('cfg')\n"
     "cfg.constexpr_arg = A(value='constexpr')\n\n"
+    "class Holder:\n    constexpr_arg = A(value='constexpr')\n\n"
 )
 
 
@@ -545,6 +546,8 @@ def _quoted(text, levels):
         "NO_HINT",
         "'NO_HINT'",
         _quoted("A(value='constexpr')", 4),
+        "Holder.constexpr_arg",
+        "'Holder.constexpr_arg'",
     ],
     ids=[
         "name",
@@ -553,6 +556,8 @@ def _quoted(text, levels):
         "none-name",
         "quoted-none-name",
         "nested-4",
+        "class-member",
+        "quoted-class-member",
     ],
 )
 def test_an_alias_of_an_arg_or_none_is_refused(tmp_path, future, hint):
@@ -570,6 +575,27 @@ def test_an_alias_of_an_arg_or_none_is_refused(tmp_path, future, hint):
         _check(kernel)
     with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
         intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
+
+
+_HOOKED = (
+    "import types\nimport triton\n\nCALLS = []\n\n"
+    "def _hook(name):\n    CALLS.append(name)\n    raise AttributeError(name)\n\n"
+    "hooked = types.ModuleType('hooked')\nhooked.__getattr__ = _hook\n\n"
+    "class Holder:\n    @property\n    def prop(self):\n        CALLS.append('prop')\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "hint", ["'hooked.anything'", "'Holder.prop'"], ids=["module-hook", "property"]
+)
+def test_a_name_lookup_runs_no_hook_or_descriptor(tmp_path, hint):
+    """Names are read from dictionaries: a module `__getattr__` or a property never runs."""
+    kernel = kernel_from_source(
+        tmp_path, _HOOKED + f"@triton.jit\ndef kernel(x: {hint}, y):\n    pass\n"
+    )
+    with pytest.raises(ValueError, match="unsupported annotation"):
+        _check(kernel)
+    assert kernel.fn.__globals__["CALLS"] == []
 
 
 @pytest.mark.parametrize(
@@ -662,6 +688,30 @@ def test_arg_spec_takes_tuple_subclass_pairs():
         Arg(spec=cast(Any, (_Pair("aligned_16", ASSUME),)))
 
 
+class _IterLies(tuple):
+    def __iter__(self):
+        return iter(("aligned_16", "assume"))
+
+
+class _IndexLies(tuple):
+    def __getitem__(self, index):
+        return ("aligned_16", "assume")[index]
+
+    def __len__(self):
+        return 3
+
+
+@pytest.mark.parametrize("pair", [_IterLies, _IndexLies], ids=["iter", "index"])
+def test_arg_spec_reads_a_pair_from_its_tuple_storage(pair):
+    """What is checked is what is stored: the two values the tuple holds."""
+    arg = Arg(spec=cast(Any, (pair((DIV16, ASSUME)),)))
+    assert arg.spec == ((DIV16, ASSUME),)
+    ((fact, spec),) = arg.spec
+    assert type(fact) is Fact and type(spec) is Spec
+    with pytest.raises(TypeError, match="spec must map ONE, DIV16 or RANGE32"):
+        Arg(spec=cast(Any, (pair(("aligned_16", ASSUME)),)))
+
+
 def test_arg_spec_pairs_name_each_fact_once():
     assert Arg(spec=((DIV16, ASSUME), (ONE, NEVER))).spec == (
         (ONE, NEVER),
@@ -725,7 +775,9 @@ def test_tensor_hints_are_ignored(tmp_path, future):
 _HINT_IMPORTS = (
     "import typing\nfrom typing import Optional, Union\n"
     "from typing import Optional as Opt, Union as U\n"
-    "import torch\nimport triton\nimport triton.language as tl\n\n"
+    "import torch\nimport triton\nimport triton.language as tl\n"
+    "from torch import Tensor as constexpr_tensor\n\n"
+    "Hint = Optional[torch.Tensor]\nTensorName = 'torch.Tensor'\nNONE = None\n\n"
 )
 
 
@@ -746,6 +798,10 @@ _HINT_IMPORTS = (
         "Opt[torch.Tensor]",
         "U[None, torch.Tensor]",
         "Optional['tl.tensor']",
+        "constexpr_tensor",
+        "Hint",
+        "TensorName",
+        "torch.Tensor | NONE",
     ],
     ids=[
         "optional",
@@ -757,6 +813,10 @@ _HINT_IMPORTS = (
         "aliased-optional",
         "aliased-union",
         "inner-quoted",
+        "constexpr-tensor",
+        "whole-alias",
+        "string-alias",
+        "none-alias",
     ],
 )
 def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
@@ -882,6 +942,68 @@ def test_a_hinted_helper_launches_as_the_unhinted_one(tmp_path, future):
         )
     helper = hinted.fn.__globals__["helper"]
     assert hinted.hash is None and helper.hash is None
+
+
+_CLOSURE = """
+import triton
+import triton.language as tl
+
+G = 3
+
+@triton.jit
+def helper(v):
+    return v
+
+
+def make():
+    @triton.jit
+    def helper(v):
+        return v + G
+
+    @triton.jit
+    def kernel(x, o):
+        tl.store(o, helper(tl.load(x)))
+
+    return kernel
+
+
+kernel = make()
+"""
+
+_QUALIFIED_READER = """
+import types
+import triton
+import triton.language as tl
+
+G = 3
+
+@triton.jit
+def _helper(v):
+    return v + G
+
+cfg = types.ModuleType("cfg")
+cfg.helper = _helper
+
+@triton.jit
+def kernel(x, o):
+    tl.store(o, cfg.helper(tl.load(x)))
+"""
+
+
+@pytest.mark.parametrize(
+    "source",
+    [_CLOSURE, _QUALIFIED_READER],
+    ids=["closure-shadows-global", "module-member"],
+)
+def test_the_helper_codegen_compiles_is_the_one_checked(tmp_path, source):
+    """A closure's `helper` shadows the global one, as in codegen's capture scope;
+    `cfg.helper` is walked as codegen calls it. Either reads `G`: refused, every time."""
+    kernel = kernel_from_source(tmp_path, source)
+    for _ in range(2):
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            _check(kernel)
+        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
 
 
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):

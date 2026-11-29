@@ -3861,6 +3861,104 @@ def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
     assert kernel.hash is None and module.scale.hash is None
 
 
+def _module_from_source(path, source):
+    import importlib.util
+
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_IDENTITY_STORE = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def increment(x):
+    return x + 1
+
+@triton.constexpr_function
+def pick(fn):
+    return 1 if fn is increment else 2
+
+@triton.jit
+def identity_store(o):
+    tl.store(o, pick(increment))
+"""
+
+
+@pytest.mark.parametrize("first", ["triton", "intj"])
+def test_a_constexpr_function_sees_the_jit_function_itself(
+    tmp_path, monkeypatch, first
+):
+    """A JIT function passed as a value is the user's object, as in Triton.
+
+    Both compile to one Triton hash, so in a cold cache whichever compiles first
+    decides the binary for both: each must store 1, in either order.
+    """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _module_from_source(tmp_path / "identity_store.py", _IDENTITY_STORE)
+    kernel = module.identity_store
+    theirs = torch.zeros(1, dtype=torch.int32, device="cuda")
+    ours = torch.zeros(1, dtype=torch.int32, device="cuda")
+    launch = make_launcher(kernel, return_compiled=True)
+    compiled = {}
+
+    def native():
+        compiled["triton"] = kernel[(1,)](theirs)
+
+    def intj_():
+        compiled["intj"] = launch(*_gpu_controls(), ours)
+
+    for run in (native, intj_) if first == "triton" else (intj_, native):
+        run()
+    torch.cuda.synchronize()
+    assert (theirs.item(), ours.item()) == (1, 1)
+    assert compiled["intj"].hash == compiled["triton"].hash
+
+
+_QUALIFIED_STORE = """
+import types
+from typing import Optional
+import triton
+import triton.language as tl
+
+@triton.jit
+def _scale(v: Optional[tl.tensor], n{default}):
+    return v * n
+
+cfg = types.ModuleType("cfg")
+cfg.scale = _scale
+
+@triton.jit
+def qualified_store(o, x, n, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    tl.store(o + i, cfg.scale(tl.load(x + i){n}))
+"""
+
+
+@pytest.mark.parametrize("default", [False, True], ids=["no-default", "default"])
+def test_a_module_qualified_hinted_helper_compiles_from_its_view(tmp_path, default):
+    """`cfg.scale(...)` compiles from the intj view the check walked.
+
+    The user's helper is neither walked nor compiled: no hash, no globals.
+    """
+    source = _QUALIFIED_STORE.format(
+        default="=3" if default else "", n="" if default else ", n"
+    )
+    module = _module_from_source(tmp_path / "qualified_store.py", source)
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    o = torch.empty_like(x)
+    launch = make_launcher(module.qualified_store)
+    launch(*_gpu_controls(), o, x, 3.0, 16)
+    torch.testing.assert_close(o, x * 3.0)
+    assert module.qualified_store.hash is None
+    assert module._scale.hash is None and module._scale.used_global_vals == {}
+
+
 @pytest.mark.parametrize("kernel", [axpy_tensor, axpy_optional])
 def test_tensor_hints_are_ignored_at_launch(kernel):
     """A tensor-hinted parameter keys and launches as an unhinted one, ints too."""

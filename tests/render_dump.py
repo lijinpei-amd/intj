@@ -291,12 +291,19 @@ _DLOPEN = re.compile(r'intj_dlopen\("[^"]*"\)')
 
 
 def lines(path: Path) -> list[str]:
-    """Returns a dump's lines, blank ones dropped and driver paths normalized."""
-    return [
-        _DLOPEN.sub('intj_dlopen("<path>")', line)
-        for line in path.read_text().splitlines()
-        if line.strip()
-    ]
+    """Returns a dump's lines as C reads them, blanks dropped and driver paths normalized.
+
+    Only a newline ends a C line: `str.splitlines` also splits at `\\v`, `\\f`
+    and other separators that C reads as whitespace inside one line. A blank
+    line after a backslash continuation is kept, since it ends the directive.
+    """
+    kept: list[str] = []
+    previous = ""
+    for line in path.read_text().split("\n"):
+        if line.strip() or previous.rstrip().endswith("\\"):
+            kept.append(_DLOPEN.sub('intj_dlopen("<path>")', line))
+        previous = line
+    return kept
 
 
 def _is_subsequence(new: list[str], old: list[str]) -> bool:

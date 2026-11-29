@@ -16,12 +16,12 @@ Usage, from a Task 7 checkout (`$O` a scratch directory):
     git worktree add --detach $O c479d88
     cp tests/render_dump.py $O/tests/; cp -r tests/render_dump_site/. $O/tests/render_dump_site/
     python tests/render_expect/task_7_oracle/make_oracle.py tree $O
-    cd $O && INTJ_RENDER_DUMP=<oracle> \
-      INTJ_ORACLE_DRAWS=<checkout>/tests/render_expect/task_7_oracle/draws.json \
-      PYTHONPATH=$O:$O/tests gpu-lock.sh python -m pytest -p render_dump -p no:cacheprovider \
+    (cd $O && INTJ_RENDER_DUMP=<oracle> \\
+      INTJ_ORACLE_DRAWS=<checkout>/tests/render_expect/task_7_oracle/draws.json \\
+      PYTHONPATH=$O:$O/tests gpu-lock.sh python -m pytest -p render_dump -p no:cacheprovider \\
       tests/test_invariant_host.py tests/test_annotation.py tests/test_launcher.py -k "$(
-        python <checkout>/tests/render_expect/task_7_oracle/make_oracle.py select)"
-    python tests/render_expect/task_7_oracle/make_oracle.py manifest <oracle> \
+        python <checkout>/tests/render_expect/task_7_oracle/make_oracle.py select)")
+    python tests/render_expect/task_7_oracle/make_oracle.py manifest <oracle> \\
       > tests/render_expect/task_7.oracle
 
 `manifest` hashes each render as `render_dump.lines` reads it, so the
@@ -40,6 +40,7 @@ SELECT = (
     " or test_one_assumed or test_spec_default_never_keys_no_fact or test_tensor_hints"
     " or test_verify_annotation_checks_an_assumed_fact or test_optional_and_union"
     " or test_a_hinted_helper or (test_spec_key_is_never_coarser_than_triton and plain)"
+    " or test_a_constexpr_function_sees or test_a_module_qualified_hinted_helper"
 )
 
 
@@ -234,7 +235,7 @@ def test_verify_annotation_checks_an_assumed_fact(tmp_path):
 )
 @pytest.mark.parametrize(
     "hint",
-    range(9),
+    range(13),
     ids=[
         "optional",
         "typing-optional",
@@ -245,6 +246,10 @@ def test_verify_annotation_checks_an_assumed_fact(tmp_path):
         "aliased-optional",
         "aliased-union",
         "inner-quoted",
+        "constexpr-tensor",
+        "whole-alias",
+        "string-alias",
+        "none-alias",
     ],
 )
 def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
@@ -357,6 +362,80 @@ def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
     o = torch.empty_like(x)
     launch = make_launcher(module.hinted_store)
     launch(*_gpu_controls(), o, x, 3.0, 16)
+    torch.testing.assert_close(o, x * 3.0)
+
+
+_IDENTITY_STORE = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def increment(x):
+    return x + 1
+
+@triton.constexpr_function
+def pick(fn):
+    return 1 if fn is increment else 2
+
+@triton.jit
+def identity_store(o):
+    tl.store(o, pick(increment))
+"""
+
+
+def _oracle_module(path, source):
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("first", ["triton", "intj"])
+def test_a_constexpr_function_sees_the_jit_function_itself(tmp_path, monkeypatch, first):
+    """Task 6 compiles the user's objects: both orders store 1."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    kernel = _oracle_module(tmp_path / "identity_store.py", _IDENTITY_STORE).identity_store
+    theirs = torch.zeros(1, dtype=torch.int32, device="cuda")
+    ours = torch.zeros(1, dtype=torch.int32, device="cuda")
+    launch = make_launcher(kernel, return_compiled=True)
+    runs = [lambda: kernel[(1,)](theirs), lambda: launch(*_gpu_controls(), ours)]
+    for run in runs if first == "triton" else runs[::-1]:
+        run()
+    torch.cuda.synchronize()
+    assert (theirs.item(), ours.item()) == (1, 1)
+
+
+_QUALIFIED_STORE = """
+import types
+import triton
+import triton.language as tl
+
+@triton.jit
+def _scale(v, n{default}):
+    return v * n
+
+cfg = types.ModuleType("cfg")
+cfg.scale = _scale
+
+@triton.jit
+def qualified_store(o, x, n, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    tl.store(o + i, cfg.scale(tl.load(x + i){n}))
+"""
+
+
+@pytest.mark.parametrize("default", [False, True], ids=["no-default", "default"])
+def test_a_module_qualified_hinted_helper_compiles_from_its_view(tmp_path, default):
+    """The helper unhinted, under its module and name."""
+    source = _QUALIFIED_STORE.format(
+        default="=3" if default else "", n="" if default else ", n"
+    )
+    module = _oracle_module(tmp_path / "qualified_store.py", source)
+    x = torch.arange(16, device="cuda", dtype=torch.float32)
+    o = torch.empty_like(x)
+    make_launcher(module.qualified_store)(*_gpu_controls(), o, x, 3.0, 16)
     torch.testing.assert_close(o, x * 3.0)
 ''',
     )

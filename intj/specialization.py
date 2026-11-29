@@ -227,15 +227,16 @@ class CompilerInput:
     def ast_source(self, jit_func: JitFunction) -> Any:
         """Returns the triton `ASTSource` (`GluonASTSource` for Gluon) to compile.
 
+        Triton's own, compiling callees through the kernel's view
+        (`kernel_view.ast_source_type`).
+
         Its attrs list parameters in Triton's order, empty entries included.
         """
-        _imports.ensure_triton_imported()
-        source_type = _imports.ASTSource
-        if jit_func.is_gluon():
-            # not cached with the rest: importing gluon costs ~35 ms
-            from triton.experimental.gluon._runtime import GluonASTSource
+        from .kernel_view import ast_source_type
 
-            source_type = GluonASTSource
+        _imports.ensure_triton_imported()
+        # its compile routes each callee through `jit_func`'s view, if it has one
+        source_type = ast_source_type(bool(jit_func.is_gluon()))
         entries = [
             *((path, [list(attr) for attr in attrs]) for path, attrs in self.attrs),
             *((path, []) for path in self.bare),

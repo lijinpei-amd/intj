@@ -13,7 +13,6 @@ import dataclasses
 import enum
 import inspect
 import struct
-import threading
 import types
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -94,21 +93,23 @@ def _normalize_type_field(value: object) -> object:
 
 
 def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
-    # each pair is checked as given: a dict() first would merge a str equal to
-    # a member (`"aligned_16" == DIV16`) and hide it
+    # each pair is read from its tuple storage, checked, and merged as read: a
+    # dict() first would merge a str equal to a member (`"aligned_16" == DIV16`),
+    # and a tuple subclass's own `__iter__` or `__getitem__` could differ
     if isinstance(value, Mapping):
-        pairs: list[object] = list(cast("Mapping[object, object]", value).items())
+        given: list[object] = list(cast("Mapping[object, object]", value).items())
     elif isinstance(value, tuple):
-        pairs = list(cast("tuple[object, ...]", value))
+        given = list(cast("tuple[object, ...]", value))
     else:
-        pairs = []
-        value = None
-    if value is None or not all(
-        isinstance(pair, tuple)
-        and len(pair) == 2
-        and type(pair[0]) is Fact
-        and type(pair[1]) is Spec
-        for pair in pairs
+        given = [None]
+    pairs: list[tuple[object, object]] = []
+    for pair in given:
+        if not (isinstance(pair, tuple) and tuple.__len__(pair) == 2):
+            pairs = []
+            break
+        pairs.append((tuple.__getitem__(pair, 0), tuple.__getitem__(pair, 1)))
+    if len(pairs) != len(given) or not all(
+        type(fact) is Fact and type(spec) is Spec for fact, spec in pairs
     ):
         raise TypeError(
             "intj: Arg spec must map ONE, DIV16 or RANGE32 to RUNTIME, ASSUME or NEVER"
@@ -281,6 +282,8 @@ _TYPING_FORMS = {
     "typing.Union": "Union",
 }
 _MISSING = object()
+#: aliases followed and quotes unwrapped at most, so `A = "A"` ends
+_HINT_DEPTH = 8
 
 
 def _parsed(text: str) -> ast.expr | None:
@@ -299,14 +302,12 @@ def _parsed(text: str) -> ast.expr | None:
 
 
 def _unquoted(node: ast.expr | None) -> ast.expr | None:
-    """Returns `node`, or the expression inside it when it is a string literal."""
     if isinstance(node, ast.Constant) and type(node.value) is str:
         return _parsed(node.value)
     return node
 
 
 def _dotted(node: ast.expr) -> list[str] | None:
-    """Returns `a.b.c`'s parts, or None for anything but a dotted name."""
     parts: list[str] = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
@@ -320,17 +321,19 @@ def _dotted(node: ast.expr) -> list[str] | None:
 def _resolved(node: ast.expr, namespace: Mapping[str, object]) -> object:
     """Returns what a dotted name names in `namespace`, or `_MISSING`.
 
-    A global, then module members read from their dicts: nothing is called or
-    evaluated, not even a module `__getattr__`.
+    A global, then each attribute read from the dictionary that holds it
+    (`inspect.getattr_static`): a module's, a class's or an instance's. Nothing
+    is called, not a module `__getattr__` and not a descriptor, which comes
+    back as found.
     """
     parts = _dotted(node)
     if parts is None:
         return _MISSING
     found = namespace.get(parts[0], _MISSING)
     for attr in parts[1:]:
-        if not isinstance(found, types.ModuleType):
-            return _MISSING
-        found = vars(found).get(attr, _MISSING)
+        if found is _MISSING:
+            break
+        found = inspect.getattr_static(found, attr, _MISSING)
     return found
 
 
@@ -343,34 +346,50 @@ def _tensor_classes() -> tuple[object, ...]:
     return (tensor,) if torch is None else (tensor, torch.Tensor)
 
 
-def _is_tensor_class(node: ast.expr | None, namespace: Mapping[str, object]) -> bool:
-    node = _unquoted(node)
-    if node is None:
+def _is_tensor_class(
+    value: object, namespace: Mapping[str, object], depth: int
+) -> bool:
+    """Whether `value`, an object or an expression, is `torch.Tensor` or `tl.tensor`."""
+    import typing
+
+    if depth > _HINT_DEPTH:
         return False
-    found = _resolved(node, namespace)
-    if found is _MISSING:  # not resolvable here: go by the spelling
-        parts = _dotted(node)
-        return parts is not None and ".".join(parts) in _TENSOR_NAMES
-    return any(found is cls for cls in _tensor_classes())
+    if isinstance(value, ast.expr):
+        node = _unquoted(value)
+        if node is None:
+            return False
+        value = _resolved(node, namespace)
+        if value is _MISSING:  # not resolvable here: go by the spelling
+            parts = _dotted(node)
+            return parts is not None and ".".join(parts) in _TENSOR_NAMES
+    if type(value) is str:
+        return _is_tensor_class(_parsed(value), namespace, depth + 1)
+    if type(value) is typing.ForwardRef:
+        return _is_tensor_class(cast(Any, value).__forward_arg__, namespace, depth + 1)
+    return any(value is cls for cls in _tensor_classes())
+
+
+def _is_none(value: object, namespace: Mapping[str, object]) -> bool:
+    if isinstance(value, ast.expr):
+        node = _unquoted(value)
+        if node is None or isinstance(node, ast.Constant):
+            return node is not None and node.value is None
+        value = _resolved(node, namespace)
+    return value is None or value is type(None)
 
 
 def _is_none_and_tensor(
-    nodes: Sequence[ast.expr], namespace: Mapping[str, object]
+    values: Sequence[object], namespace: Mapping[str, object], depth: int
 ) -> bool:
-    if len(nodes) != 2:
+    if len(values) != 2:
         return False
-    left, right = (_unquoted(node) for node in nodes)
-
-    def none(node: ast.expr | None) -> bool:
-        return isinstance(node, ast.Constant) and node.value is None
-
-    return (none(left) and _is_tensor_class(right, namespace)) or (
-        none(right) and _is_tensor_class(left, namespace)
-    )
+    left, right = values
+    return (
+        _is_none(left, namespace) and _is_tensor_class(right, namespace, depth)
+    ) or (_is_none(right, namespace) and _is_tensor_class(left, namespace, depth))
 
 
 def _typing_form(node: ast.expr, namespace: Mapping[str, object]) -> str | None:
-    """Returns "Optional" or "Union" for a name of `typing.Optional` / `typing.Union`."""
     import typing
 
     found = _resolved(node, namespace)
@@ -382,61 +401,76 @@ def _typing_form(node: ast.expr, namespace: Mapping[str, object]) -> str | None:
     return "Union" if found is typing.Union else None
 
 
-def _is_tensor_hint_node(
-    node: ast.expr | None, namespace: Mapping[str, object]
+def _is_tensor_hint(
+    value: object, namespace: Mapping[str, object], depth: int = 0
 ) -> bool:
-    """Whether an annotation's expression is a tensor hint, names looked up in `namespace`."""
-    node = _unquoted(node)
-    if node is None:
+    """Whether an annotation is a tensor hint: an evaluated object, source text or an expression.
+
+    `torch.Tensor`, `tl.tensor`, or either `| None` (`Optional[...]`,
+    `Union[..., None]`), quoted, aliased or both (`Hint = Optional[torch.Tensor]`):
+    Triton ignores these, and so does intj. A name is looked up in `namespace`
+    (the kernel's globals) as `_resolved` does; one not found there is read by
+    its spelling.
+    """
+    import typing
+
+    if depth > _HINT_DEPTH:
         return False
-    if _is_tensor_class(node, namespace):
-        return True
+    if type(value) is str:
+        return _is_tensor_hint(_parsed(value), namespace, depth + 1)
+    if type(value) is typing.ForwardRef:
+        return _is_tensor_hint(cast(Any, value).__forward_arg__, namespace, depth + 1)
+    if isinstance(value, ast.expr):
+        return _is_tensor_hint_node(value, namespace, depth)
+    if typing.get_origin(value) in (typing.Union, types.UnionType):
+        return _is_none_and_tensor(typing.get_args(value), namespace, depth)
+    return _is_tensor_class(value, namespace, depth)
+
+
+def _is_tensor_hint_node(
+    node: ast.expr, namespace: Mapping[str, object], depth: int
+) -> bool:
+    unquoted = _unquoted(node)
+    if unquoted is None:
+        return False
+    node = unquoted
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        return _is_none_and_tensor((node.left, node.right), namespace)
+        return _is_none_and_tensor((node.left, node.right), namespace, depth)
     if isinstance(node, ast.Subscript):
         form = _typing_form(node.value, namespace)
         inner = _unquoted(node.slice)
         if form == "Optional":
-            return _is_tensor_class(inner, namespace)
+            return inner is not None and _is_tensor_class(inner, namespace, depth)
         if form == "Union" and isinstance(inner, ast.Tuple):
-            return _is_none_and_tensor(inner.elts, namespace)
-    return False
-
-
-def _is_tensor_hint(value: object, namespace: Mapping[str, object]) -> bool:
-    """Whether an annotation, an object or a postponed string, is a tensor hint.
-
-    `torch.Tensor`, `tl.tensor`, or either `| None` (`Optional[...]`,
-    `Union[..., None]`), quoted or aliased: Triton ignores these, and so does
-    intj. A name is looked up in `namespace` (the kernel's globals), never
-    evaluated; one not found there is read by its spelling.
-    """
-    import typing
-
-    if type(value) is str:
-        return _is_tensor_hint_node(_parsed(value), namespace)
-    if type(value) is typing.ForwardRef:  # a quoted name inside an evaluated hint
-        return _is_tensor_hint(cast(Any, value).__forward_arg__, namespace)
-    classes = _tensor_classes()
-    if any(value is cls for cls in classes):
-        return True
-    if typing.get_origin(value) in (typing.Union, types.UnionType):
-        args = typing.get_args(value)
-        if len(args) == 2 and type(None) in args:
-            other = args[0] if args[1] is type(None) else args[1]
-            return any(other is cls for cls in classes) or (
-                type(other) is typing.ForwardRef
-                and _is_tensor_class(
-                    _parsed(cast(Any, other).__forward_arg__), namespace
-                )
-            )
-    return False
+            return _is_none_and_tensor(inner.elts, namespace, depth)
+        return False
+    found = _resolved(node, namespace)
+    if found is _MISSING:  # not resolvable here: go by the spelling
+        return _is_tensor_class(node, namespace, depth)
+    # a tensor class, or an alias of a whole hint (`Hint = Optional[torch.Tensor]`)
+    return _is_tensor_hint(found, namespace, depth + 1)
 
 
 def _namespace(jit_func: Any) -> Mapping[str, object]:
-    """Returns the globals a kernel's annotations are written against."""
     fn = getattr(jit_func, "fn", None)
     return cast("Mapping[str, object]", getattr(fn, "__globals__", {}))
+
+
+def ignored_params(jit_func: Any) -> frozenset[str]:
+    """Returns the names of a JIT function's parameters annotated with a tensor hint.
+
+    Decided once, from the raw signature: an evaluated annotation by the object
+    it is, a postponed or quoted one by the names it reads. `kernel_view` drops
+    these annotations from the parameters and the AST alike.
+    """
+    namespace = _namespace(jit_func)
+    signature = getattr(jit_func, "signature", None) or inspect.signature(jit_func.fn)
+    return frozenset(
+        name
+        for name, param in signature.parameters.items()
+        if param.annotation is not inspect.Parameter.empty
+        and _is_tensor_hint(param.annotation, namespace)
+    )
 
 
 def _type_name(value: object, kind: str, *, element: bool = False) -> str | None:
@@ -527,179 +561,6 @@ def _is_inline_intj(raw: object, namespace: Mapping[str, object]) -> bool:
         return found is Arg
     found = _resolved(node, namespace)
     return found is None or type(found) is Arg
-
-
-def kernel_view(jit_func: Any) -> Any:
-    """Returns an intj-owned view of `jit_func`: what the walk, build and compiler read.
-
-    Triton walks a kernel's dependencies through each callee's own cached
-    `cache_key`. That walk resolves every name in the source, annotations
-    included, and refuses `Optional` and `Union`. A failed walk leaves its
-    recursion placeholder as the callee's hash, and the next walk then reads
-    no globals from it. Triton 3.7 also merges a callee's globals before it
-    walks the callee, so a cold callee contributes none.
-
-    The view, and a view of every JIT function it reaches, is a fresh copy:
-    - `parse()` drops the tensor-hint annotations, on every parameter kind;
-    - the capture scope the compiler reads holds the callees' views;
-    - `cache_key` runs Triton's own code with a finder that walks each callee
-      through its view, its key before its globals.
-
-    So the hash is Triton's, the globals are every callee's, and the user's
-    objects are never walked.
-    """
-    return _Views().of(jit_func)
-
-
-class _Views:
-    """The views of one kernel and of the JIT functions it reaches, made once each."""
-
-    def __init__(self) -> None:
-        # by id; the original is kept alive with its view, so no id is reused
-        self._made: dict[int, tuple[Any, Any]] = {}
-
-    def of(self, func: Any) -> Any:
-        if type(func) in _VIEW_CLASSES.values():
-            return func
-        made = self._made.get(id(func))
-        if made is not None:
-            return made[1]
-        view = object.__new__(_view_class(type(func)))
-        view.__dict__.update(func.__dict__)
-        view.hash = None
-        view.used_global_vals = {}
-        # Triton's cache_key code takes `self._hash_lock` around its walk, and
-        # Triton has no public way to give a copy its own: shared, the view's
-        # walk would hold off the user's object's own Triton use meanwhile
-        view._hash_lock = threading.RLock()  # pyright: ignore[reportPrivateUsage]  # Triton's walk lock
-        view.intj_views = self
-        self._made[id(func)] = (func, view)
-        return view
-
-
-_VIEW_CLASSES: dict[type, type] = {}
-#: makes each view class, and the finder, once
-_VIEW_LOCK = threading.Lock()
-
-
-def _view_class(base: type) -> type:
-    """Returns the view subclass of a JIT function class."""
-    with _VIEW_LOCK:
-        view_class = _VIEW_CLASSES.get(base)
-        if view_class is None:
-            view_class = _make_view_class(base)
-            _VIEW_CLASSES[base] = view_class
-    return view_class
-
-
-def _make_view_class(base: type) -> type:
-    getter = _cache_key_getter()
-
-    def parse(self: Any) -> ast.Module:
-        tree = cast(ast.Module, base.parse(self))
-        args = cast(ast.FunctionDef, tree.body[0]).args
-        namespace = cast("Mapping[str, object]", self.__globals__)
-        for arg in (
-            *args.posonlyargs,
-            *args.args,
-            *args.kwonlyargs,
-            args.vararg,
-            args.kwarg,
-        ):
-            if arg is not None and _is_tensor_hint_node(arg.annotation, namespace):
-                arg.annotation = None
-        return tree
-
-    def get_capture_scope(self: Any) -> dict[str, object]:
-        views: _Views = self.intj_views
-        scope = cast("Mapping[str, object]", base.get_capture_scope(self))
-        return {
-            name: views.of(value) if isinstance(value, _imports.JITFunction) else value
-            for name, value in scope.items()
-        }
-
-    def cache_key(self: Any) -> str:
-        outer = getattr(_WALK, "views", None)
-        _WALK.views = self.intj_views
-        try:
-            return cast(str, getter(self))
-        finally:
-            _WALK.views = outer
-
-    return type(
-        base.__name__,
-        (base,),
-        {
-            "__module__": base.__module__,
-            "__doc__": "An intj view: see `annotation.kernel_view`.",
-            "parse": parse,
-            "get_capture_scope": get_capture_scope,
-            "cache_key": property(cache_key),
-        },
-    )
-
-
-#: the `_Views` of the walk running on this thread
-_WALK = threading.local()
-
-
-def _cache_key_getter() -> Any:
-    """Returns Triton's `JITCallable.cache_key` code, walking with `_ViewFinder`.
-
-    The same code object, so the hash is Triton's own formula; only the name
-    `DependenciesFinder` it looks up is rebound, for this copy alone.
-    """
-    from triton.runtime import jit
-
-    getter: Any = cast(Any, jit.JITCallable).cache_key.fget
-    if "DependenciesFinder" not in getter.__code__.co_names:
-        raise UnsupportedKernel(
-            "intj: this Triton's JITCallable.cache_key does not walk with "
-            "DependenciesFinder; intj cannot check a kernel's callees"
-        )
-    scope = {**getter.__globals__, "DependenciesFinder": _view_finder()}
-    return types.FunctionType(
-        getter.__code__, scope, getter.__name__, getter.__defaults__, getter.__closure__
-    )
-
-
-_FINDER: list[type] = []
-
-
-def _view_finder() -> type:
-    """Returns Triton's `DependenciesFinder`, walking each callee through its view.
-
-    Made under `_VIEW_LOCK`, by `_make_view_class`.
-    """
-    if _FINDER:
-        return _FINDER[0]
-    from triton.runtime.jit import DependenciesFinder
-
-    class _ViewFinder(cast(Any, DependenciesFinder)):
-        def _update_hash(self, func: Any) -> None:
-            views: _Views = _WALK.views
-            # a bound constexpr_function's key is its function's
-            view = views.of(func if hasattr(func, "fn") else func.__func__)
-            key = cast(str, view.cache_key)  # walked before its globals are read
-            ours = cast("dict[tuple[str, int], tuple[Any, Any]]", self.used_global_vals)
-            theirs = cast(
-                "dict[tuple[str, int], tuple[Any, Any]]", view.used_global_vals
-            )
-            for name, scope in ours.keys() & theirs.keys():
-                if ours[name, scope][0] != theirs[name, scope][0]:
-                    raise RuntimeError(  # Triton's own refusal
-                        f"Global variable {name} has value {ours[name, scope][0]} when "
-                        f"compiling {self.name}, but inner kernel {func.__name__} has "
-                        f"conflicting value {theirs[name, scope][0]} from when it was "
-                        "first compiled.  This is not allowed."
-                    )
-            ours.update(theirs)
-            self.hasher.update(
-                (key + str(getattr(func, "noinline", False))).encode("utf-8")
-            )
-
-    _FINDER.append(_ViewFinder)
-    return _ViewFinder
 
 
 def resolve_annotations(

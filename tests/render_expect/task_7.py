@@ -148,6 +148,10 @@ ADDED = (
             "aliased-optional",
             "aliased-union",
             "inner-quoted",
+            "constexpr-tensor",
+            "whole-alias",
+            "string-alias",
+            "none-alias",
         )
         for future in ("evaluated", "postponed")
         for n in (0, 1)
@@ -156,6 +160,15 @@ ADDED = (
         f"tests_test_annotation.py_test_a_hinted_helper_launches_as_the_unhinted_one_{future}___kernel__{n}.c"
         for future in ("evaluated", "postponed")
         for n in (0, 1)
+    ),
+    # Round 11: JIT identity in both cache orders; a module-qualified hinted helper
+    *(
+        f"{_L}a_constexpr_function_sees_the_jit_function_itself_{first}___identity_store__0.c"
+        for first in ("triton", "intj")
+    ),
+    *(
+        f"{_L}a_module_qualified_hinted_helper_compiles_from_its_view_{default}___qualified_store__0.c"
+        for default in ("no-default", "default")
     ),
     *(
         f"{_L}optional_and_union_hints_compile_and_launch_{future}___hinted_store__0.c"
