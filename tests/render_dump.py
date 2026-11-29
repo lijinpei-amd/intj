@@ -24,16 +24,20 @@ or `only-new`; it exits 1 on `changed` or `only-new`.
 
 `python tests/render_dump.py OLD NEW --expect FILE` checks a planned change
 instead. FILE defines `expected(name, old_lines) -> new_lines` (raising
-`ValueError` where a planned hunk does not apply as planned) and `ONLY_OLD`, a
-tuple of regexes naming the files of deleted tests, and may define
-`rename(name) -> name`. Every old file matching `ONLY_OLD` must be gone, every
-other one must be present (renamed) with exactly the expected lines, and no
-other new file may exist; it exits 1 otherwise.
+`ValueError` where a planned hunk does not apply as planned), `REMOVED`, the
+exact names of the files deleted tests leave behind (established by a capture
+run of only those tests, not read from OLD), and `ONLY_OLD`, regexes every
+`REMOVED` name must match; it may define `ADDED`, the exact names of planned
+new-only files, and `rename(name) -> name`. Every `REMOVED` file must be in OLD
+and gone from NEW; every other OLD file must reach its own NEW file with
+exactly the expected lines; every `ADDED` file must be new; nothing else may
+appear, and neither dump may be empty. It exits 1 otherwise.
 """
 
 from __future__ import annotations
 
 import collections.abc
+import functools
 import importlib.util
 import os
 import re
@@ -57,7 +61,9 @@ class _State:
         self.child = child  # a subprocess: names its files `sub<k>_<n>`
         self.sub: int | None = None  # the subprocess's claimed `<k>`
         self.counts: dict[str, int] = {}
-        self.local = threading.local()  # .rendering, .missed
+        # .rendering: our own render; .pending: a lookup's miss, whose load
+        # comes next; .loading: the key that load is rendering
+        self.local = threading.local()
 
     def dump(self, key: Any, kind: str = "") -> None:
         from intj.render import context
@@ -100,16 +106,13 @@ class _Recorder(collections.abc.MutableMapping):
         found = self.data.get(key, default)
         if hasattr(key, "module_name"):
             self.state.dump(key)
-            # a miss loads `key` next, which renders it on a disk miss
-            self.state.local.missed = key if found is None else None
+            self.state.local.pending = key if found is None else None
         return found
 
     def __getitem__(self, key: Any) -> Any:
         return self.data[key]
 
     def __setitem__(self, key: Any, value: Any) -> None:
-        if getattr(self.state.local, "missed", None) is key:
-            self.state.local.missed = None  # loaded: a later render is direct
         self.data[key] = value
 
     def __delitem__(self, key: Any) -> None:
@@ -120,6 +123,32 @@ class _Recorder(collections.abc.MutableMapping):
 
     def __len__(self) -> int:
         return len(self.data)
+
+
+def _owned(load: Any, state: _State) -> Any:
+    """Wraps `load` so the render of a just-missed lookup's key is not dumped again.
+
+    Only a load called right after its lookup missed is owned; a test calling
+    `load` itself renders directly. Ownership ends when the call does, raising
+    or not, so a failed or warm load leaves nothing behind.
+    """
+    if getattr(load, "_render_dump_owned", False) or not callable(load):
+        return load
+
+    @functools.wraps(load)
+    def owned(key: Any, *args: Any, **kwargs: Any) -> Any:
+        local = state.local
+        mine = getattr(local, "pending", None) is key
+        local.pending = None
+        previous = getattr(local, "loading", None)
+        local.loading = key if mine else None
+        try:
+            return load(key, *args, **kwargs)
+        finally:
+            local.loading = previous
+
+    owned._render_dump_owned = True  # pyright: ignore[reportAttributeAccessIssue]
+    return owned
 
 
 def install(root: Path, test: str, child: bool = False) -> _State:
@@ -133,23 +162,26 @@ def install(root: Path, test: str, child: bool = False) -> _State:
     root.mkdir(parents=True, exist_ok=True)
 
     class Watched(type(module)):
-        # a test that replaces `_LOADED` gets a recorder over its mapping
+        # a test that replaces `_LOADED` or `load` gets them recorded too
         def __setattr__(self, name: str, value: Any) -> None:
             if name == "_LOADED" and not isinstance(value, _Recorder):
                 value = _Recorder(value, state)
+            elif name == "load":
+                value = _owned(value, state)
             super().__setattr__(name, value)
 
     module.__class__ = Watched  # pyright: ignore[reportAttributeAccessIssue]
     module._render_dump_state = state  # pyright: ignore[reportAttributeAccessIssue]
     module._LOADED = module._LOADED  # pyright: ignore[reportAttributeAccessIssue]
+    module.load = module.load  # pyright: ignore[reportAttributeAccessIssue]
 
     from_key = context.RenderContext.__dict__["from_key"].__func__
 
     def recorded(cls: Any, key: Any) -> Any:
         local = state.local
-        if getattr(local, "missed", None) is key:
-            local.missed = None  # the load of a lookup just dumped
-        elif not getattr(local, "rendering", False):
+        if getattr(local, "loading", None) is not key and not getattr(
+            local, "rendering", False
+        ):
             state.dump(key, "direct")
         return from_key(cls, key)
 
@@ -182,10 +214,12 @@ def pytest_configure(config: Any) -> None:
             and env.get("INTJ_RENDER_DUMP", root) == root
         ):
             path = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+            # first: a sitecustomize further on would shadow the capture
+            # bootstrap, which runs it in turn
             env.update(
                 INTJ_RENDER_DUMP=root,
                 INTJ_RENDER_DUMP_TEST=_state.test,
-                PYTHONPATH=os.pathsep.join([*path, str(SITE_DIR)]),
+                PYTHONPATH=os.pathsep.join([str(SITE_DIR), *path]),
             )
             kwargs["env"] = env
         _popen_init(self, args, *rest, **kwargs)
@@ -263,8 +297,23 @@ def _dumps(directory: Path) -> set[str]:
     return {p.name for p in directory.iterdir() if p.suffix == ".c"}
 
 
+def _empty(old: Path, new: Path) -> list[str]:
+    """Returns the problems that make a comparison meaningless: no dump, empty files."""
+    problems = [f"empty-dump {d}" for d in (old, new) if not _dumps(d)]
+    problems += [
+        f"empty-file {d.name}/{name}"
+        for d in (old, new)
+        for name in sorted(_dumps(d))
+        if not lines(d / name)
+    ]
+    return problems
+
+
 def main(old_dir: str, new_dir: str) -> int:
     old, new = Path(old_dir), Path(new_dir)
+    problems = _empty(old, new)
+    for problem in problems:
+        print(problem)
     old_names, new_names = _dumps(old), _dumps(new)
     counts: dict[str, int] = {}
     for name in sorted(old_names | new_names):
@@ -278,7 +327,7 @@ def main(old_dir: str, new_dir: str) -> int:
         if result != "same":
             print(result, name)
     print(" ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-    return 1 if counts.get("changed") or counts.get("only-new") else 0
+    return 1 if problems or counts.get("changed") or counts.get("only-new") else 0
 
 
 def _load(path: str) -> types.ModuleType:
@@ -301,38 +350,58 @@ def check(old_dir: str, new_dir: str, expect_path: str) -> int:
     old, new = Path(old_dir), Path(new_dir)
     expect = _load(expect_path)
     only_old = [re.compile(p) for p in expect.ONLY_OLD]
+    removed = set(expect.REMOVED)
+    added = set(getattr(expect, "ADDED", ()))
     rename = getattr(expect, "rename", lambda name: name)
-    new_names = _dumps(new)
+    old_names, new_names = _dumps(old), _dumps(new)
+    errors: list[str] = _empty(old, new)
     counts: dict[str, int] = {}
-    seen: set[str] = set()
-    for name in sorted(_dumps(old)):
-        target = rename(name)
-        if any(p.search(name) for p in only_old):
-            result = "removed" if target not in new_names else "unexpected-present"
-            seen.add(target)
-        elif target not in new_names:
-            result = "missing"
-        else:
-            seen.add(target)
-            got = lines(new / target)
-            try:
-                want = expect.expected(name, lines(old / name))
-            except ValueError as error:
-                result, detail = "unexpected", f"plan does not apply: {error}"
-            else:
-                result = "as-expected" if want == got else "unexpected"
-                detail = _first_difference(want, got)
-            if result == "unexpected":
-                print(f"unexpected {target}: {detail}")
+
+    def count(result: str) -> None:
         counts[result] = counts.get(result, 0) + 1
-        if result in ("removed", "unexpected-present", "missing"):
-            print(result, name)
-    for name in sorted(new_names - seen):
-        counts["only-new"] = counts.get("only-new", 0) + 1
-        print("only-new", name)
+
+    for name in sorted(removed):
+        if not any(p.search(name) for p in only_old):
+            errors.append(f"ineligible-removal {name}")
+        if name not in old_names:
+            errors.append(f"missing-removed {name}")  # OLD lacks a deleted test's file
+        elif name in new_names:
+            errors.append(f"unexpected-present {name}")
+        else:
+            count("removed")
+            print("removed", name)
+    sources: dict[str, str] = {}
+    for name in sorted(old_names - removed):
+        target = rename(name)
+        if target in sources:
+            errors.append(f"duplicate-target {target}: {sources[target]} and {name}")
+            continue
+        sources[target] = name
+        if target not in new_names:
+            errors.append(f"missing {name}")
+            continue
+        got = lines(new / target)
+        try:
+            want = expect.expected(name, lines(old / name))
+        except ValueError as error:
+            errors.append(f"unexpected {target}: plan does not apply: {error}")
+            continue
+        if want == got:
+            count("as-expected")
+        else:
+            errors.append(f"unexpected {target}: {_first_difference(want, got)}")
+    for name in sorted(added):
+        if name in old_names or name not in new_names or name in sources:
+            errors.append(f"missing-added {name}")
+        else:
+            count("added")
+    for name in sorted(new_names - set(sources) - added - (removed & new_names)):
+        errors.append(f"only-new {name}")
+    for error in errors:
+        print(error)
+    counts["errors"] = len(errors)
     print(" ".join(f"{k}={v}" for k, v in sorted(counts.items())))
-    bad = ("unexpected", "unexpected-present", "missing", "only-new")
-    return 1 if any(counts.get(k) for k in bad) else 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

@@ -319,7 +319,7 @@ Expected: all pass (`test_compile_options.py`: 12 passed).
 ```bash
 grep -rnE "intj\.compat|compat\.launch|launch_or_interpret|test_compat|tensor_wrapper_compat|_knob_key|is_compile_warmup|_imports\.TensorWrapper|_imports\.canonicalize_dtype|migration bridge" \
   intj tests benchmarks ci docs/Usage.md README.md AGENTS.md TODO.md CONCETPS.md \
-  --exclude-dir=out --exclude-dir=__pycache__
+  --exclude-dir=out --exclude-dir=__pycache__ --exclude-dir=render_expect
 ```
 
 Expected: no output; it prints 56 lines on 377e2fb. `MIGRATION_GAP.md` is left out on purpose: it records the removal (Step 7). `docs/superpowers/` holds the historical plans.
@@ -1314,7 +1314,7 @@ with `-Wall -Werror`, which catches an unused local in the new template.
 ```bash
 grep -rnE 'TunedLauncher|TunedCompileState|intj\.tuning|intj\.heuristic|intj/tuning|intj/heuristic|tuning\.py|heuristic\.py|key_chain|test_tuned|test_tuning|TuningRender|tuned_meta|tuned_level|intj_tuned|exact_key|for_candidates|is_chain|_tuned_type|bench_tuned|--tuned|intj_walk|intj_computed_names|intj_dep_value|intj_heur_|grid_input_dep|intj_grid_next_pow2|intj_grid_mod|hit_child|bench_child|computed_fields|plan_tuning|tuning_render|_check_target|autotune-and-heuristics|INTJ_V0_RELEASE' \
   intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md \
-  --exclude-dir=out --exclude-dir=__pycache__ --exclude-dir=journals
+  --exclude-dir=out --exclude-dir=__pycache__ --exclude-dir=journals --exclude-dir=render_expect
 ```
 
 Expected: no output; it prints 219 lines on 377e2fb. `docs/superpowers/` and
@@ -2656,7 +2656,7 @@ No edits to `README.md`, `AGENTS.md`, `MIGRATION_GAP.md`, `ci/AGENTS.md` or `ben
 `git grep` searches tracked files only, so the untracked `ci/out/` is skipped.
 ```bash
 git grep -n -i -E 'bind_value|bind_device|bind_args|BindValue|DeviceBinding|device_binding|fixed.device|bound_params|bound_slot|bound_checks|bound_range_check|bound_(pointer|tensor)|init_arg|init_extra|INTJ_NBOUND|INTJ_BOUND_SLOTS|bound->device_ordinal|fixed_kernel|device_symbol|device_get|intj_bind_tensor|intj_decode_bound_tensor|intj_decode_pointer\(|pointer_bits|bound->owners|bound->tensors|keyless|no.map|unbind|_BoundPointer|binding arguments|\[device\], \*bound' \
-  -- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md ':!benchmarks/journals'
+  -- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md ':!benchmarks/journals' ':!tests/render_expect'
 git grep -n -i -E '\bbinding|\bbound (value|tensor|pointer|parameter|argument|ones|to a device)|baked, bound|or bound' \
   -- docs/Usage.md CONCETPS.md README.md MIGRATION_GAP.md TODO.md AGENTS.md ci/AGENTS.md benchmarks/AGENTS.md
 ```
@@ -3253,8 +3253,8 @@ Expected: all pass, and pyright reports `0 errors`. `tests/test_return_compiled.
 - [ ] **Step 10: Gate greps (both must print nothing)**
 
 ```bash
-git grep -n -E '\bkernel_cache\b|KernelCache|render[./]deps|import deps|toolchain_for|\bToolchain\b|cache_include_dirs|cache_archives|INTJ_CACHE_|robin_map|flat_hash_map|INSTALL_ERRORS|_INSTALL_FAILED|test_kernel_cache|_provisioned|fake_tsl' -- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md pyproject.toml ':!benchmarks/journals'
-git grep -n -i -E '\btsl\b|\babsl\b|abseil|provision|intj/deps' -- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md pyproject.toml ':!benchmarks/journals'
+git grep -n -E '\bkernel_cache\b|KernelCache|render[./]deps|import deps|toolchain_for|\bToolchain\b|cache_include_dirs|cache_archives|INTJ_CACHE_|robin_map|flat_hash_map|INSTALL_ERRORS|_INSTALL_FAILED|test_kernel_cache|_provisioned|fake_tsl' -- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md pyproject.toml ':!benchmarks/journals' ':!tests/render_expect'
+git grep -n -i -E '\btsl\b|\babsl\b|abseil|provision|intj/deps' -- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md pyproject.toml ':!benchmarks/journals' ':!tests/render_expect'
 ```
 
 `benchmarks/journals/` and `review/structure.md` are historical records and keep their mentions.
@@ -4451,11 +4451,11 @@ Delete the `mode` parametrize decorator, the `mode` argument and `torch_access_m
 ```bash
 grep -rnE "TorchAccessMode|torch_access|RUNTIME_SHIM|INTJ_TORCH_ACCESS|torch_intf|torch_abi/|abi_detect|CppExtensionUnavailable|_resolve_torch_access_mode|layout_for|itemsize_table|TensorABI|probe_layout|INTJ_TEST_TORCH_MODES|torch_skip_modes|intj_dtype_selfcheck|INTJ_CDATA_IMPL_OFFSET|intj_str_untyped_storage|\bINTERPRETER\b|(^|[^_])STATIC_COMPILE" \
   intj tests benchmarks ci .github docs/Usage.md README.md AGENTS.md CONCETPS.md TODO.md MIGRATION_GAP.md pyproject.toml \
-  --exclude-dir=journals --exclude-dir=out --exclude-dir=__pycache__
+  --exclude-dir=journals --exclude-dir=out --exclude-dir=__pycache__ --exclude-dir=render_expect
 grep -rniE "access mode" \
   intj tests benchmarks ci .github docs/Usage.md README.md AGENTS.md CONCETPS.md TODO.md MIGRATION_GAP.md \
-  --exclude-dir=journals --exclude-dir=out --exclude-dir=__pycache__
-grep -rnE 'with_name\(f?"[A-Za-z_{}]*\.c"\)|with_suffix\("\.c"\)|else "\.c"' tests
+  --exclude-dir=journals --exclude-dir=out --exclude-dir=__pycache__ --exclude-dir=render_expect
+grep -rnE 'with_name\(f?"[A-Za-z_{}]*\.c"\)|with_suffix\("\.c"\)|else "\.c"' tests --exclude-dir=render_expect
 ```
 All three must print nothing. `INTJ_CPYTHON_STATIC_COMPILE_HEADER` and `cpython_static_compile_header` survive by design (Task 6). The third grep catches a test still reading a `.c` source.
 
@@ -5181,7 +5181,7 @@ Expected: `0 errors`; all pass.
 - [ ] **Step 17: Grep gate**
 
 ```bash
-P='-- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md pyproject.toml .github :!benchmarks/journals'
+P='-- intj tests benchmarks ci docs/Usage.md README.md AGENTS.md MIGRATION_GAP.md TODO.md CONCETPS.md pyproject.toml .github :!benchmarks/journals :!tests/render_expect'
 git grep -n -E 'python_intf|cpython_abi\.py|header_for|_verified_cpython_header|cpython_static_compile_header|INTJ_CPYTHON_STATIC_COMPILE_HEADER|PYTHON_INTF|pyobject_size|tools\.check|tools/check|run_python_matrix' $P
 git grep -n -E 'PY_VERSION_HEX (<|>=) 0x030[89]|3\.8 stubs|Loader stubs lack|py3\.[89]\b|python3\.[89]\b|python3[89]\b|cp3[89]-|"3\.[89]"|>=3\.8|Python 3\.8|3\.8\+|3\.8 to|3\.8-3|3\.8–|3\.8 and 3\.9|before 3\.(9|10)\b|version_info < \(3, 10\)|`__int__` before|get_default_scheme", None|"gpu":|cell\["gpu"\]|triton-free|typing\.Callable on|importorskip\("triton"\)' $P
 ```
@@ -7473,9 +7473,9 @@ def test_tensor_hints_are_ignored_at_launch(kernel):
   purpose.
 
 ```
-git grep -nE '\b(Argument|Constexpr|Assume|Exactly|EqualTo|Aligned|PointerRange|SpecializationPolicy)\(|\b(AUTO|extra_annotation|_merge_annotations|tensor_only|none_ok|intj_not_a_tensor)\b|\bintj_decode_tensor\(' -- intj tests benchmarks/*.py ci docs/Usage.md README.md AGENTS.md TODO.md MIGRATION_GAP.md CONCETPS.md benchmarks/AGENTS.md
-git grep -nE '^\s+(Argument|Constexpr|Assume|Exactly|EqualTo|Aligned|PointerRange|Annotation|SpecializationPolicy),$|import .*\b(Argument|Constexpr|Assume|Exactly|EqualTo|Aligned|PointerRange|Annotation|SpecializationPolicy)\b' -- intj tests benchmarks/*.py
-git grep -nE "[!=]= ?['\"](auto|assume|never)['\"]" -- intj tests
+git grep -nE '\b(Argument|Constexpr|Assume|Exactly|EqualTo|Aligned|PointerRange|SpecializationPolicy)\(|\b(AUTO|extra_annotation|_merge_annotations|tensor_only|none_ok|intj_not_a_tensor)\b|\bintj_decode_tensor\(' -- intj tests benchmarks/*.py ci docs/Usage.md README.md AGENTS.md TODO.md MIGRATION_GAP.md CONCETPS.md benchmarks/AGENTS.md ':!tests/render_expect'
+git grep -nE '^\s+(Argument|Constexpr|Assume|Exactly|EqualTo|Aligned|PointerRange|Annotation|SpecializationPolicy),$|import .*\b(Argument|Constexpr|Assume|Exactly|EqualTo|Aligned|PointerRange|Annotation|SpecializationPolicy)\b' -- intj tests benchmarks/*.py ':!tests/render_expect'
+git grep -nE "[!=]= ?['\"](auto|assume|never)['\"]" -- intj tests ':!tests/render_expect'
 ```
 
   Expected: all three print nothing.

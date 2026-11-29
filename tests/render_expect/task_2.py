@@ -20,6 +20,10 @@ ONLY_OLD = (
     r"^tests_test_launcher\.py_test_key_chain_of_a_keyless_launcher_is_one_empty_key__",
 )
 
+#: The files the deleted tests leave behind: a capture run of only those tests
+#: on the parent tree (59efb38), not a reading of the dump under check.
+REMOVED = tuple(Path(__file__).with_suffix(".removed").read_text().split())
+
 _PLAN = (
     Path(__file__).parents[2] / "docs/superpowers/plans/2026-11-28-simplified-intj.md"
 )
@@ -47,6 +51,38 @@ def _sub(text: str, pattern: str, replacement: str, count: int | set[int] = 1) -
 
 def _lit(text: str) -> str:
     return re.escape(text)
+
+
+def _region(text: str, first: str, definitions: tuple[str, ...]) -> re.Match[str]:
+    """Finds the lines from `first` through the end of the last of `definitions`.
+
+    The region ends at the first column-0 `}` after the last definition starts,
+    and holds nothing at column 0 but comments, closing braces and the listed
+    definitions, each once and in order: an unplanned helper beside them stays
+    in the expected render instead of being replaced with them.
+    """
+    found = re.search(
+        "^"
+        + _lit(first)
+        + r"\n(?:.*\n)*?"
+        + _lit(definitions[-1])
+        + r"[^\n]*\n(?:.*\n)*?\}\n",
+        text,
+        flags=re.MULTILINE,
+    )
+    if found is None:
+        raise ValueError(f"no region from {first[:40]!r}")
+    seen: list[str] = []
+    for line in found.group(0).splitlines():
+        if not line or line[0].isspace() or line.startswith(("/*", "}")):
+            continue
+        matched = [d for d in definitions if line.startswith(d)]
+        if not matched:
+            raise ValueError(f"unplanned definition in the replaced region: {line!r}")
+        seen += matched
+    if seen != list(definitions):
+        raise ValueError(f"replaced region holds {seen}, planned {list(definitions)}")
+    return found
 
 
 def expected(name: str, old: list[str]) -> list[str]:
@@ -87,7 +123,7 @@ def expected(name: str, old: list[str]) -> list[str]:
         )
         + r"\n"
         + _lit("                        PyObject *const *kargs, PyObject *tuned,")
-        + r"\n(.*?)\n"
+        + r"\n([^\n]*)\n"
         + _lit("  (void)dyn; (void)tuned;")
         + "$",
         " * call's, a dynamic value, or a fixed one. */\n"
@@ -99,15 +135,16 @@ def expected(name: str, old: list[str]) -> list[str]:
 
     # Step 14: Part B replaces the walk, intj_computed_names, intj_dep_value
     # and the fill, rendered with the old render's values
-    region = re.search(
-        "^"
-        + _lit("/* The final record with the read lock held, or NULL with it released:")
-        + r".*?(?=^static int intj_eval_grid\(|^static INTJ_ALWAYS_INLINE int intj_parse_call\()",
+    region = _region(
         text,
-        flags=re.MULTILINE | re.DOTALL,
+        "/* The final record with the read lock held, or NULL with it released:",
+        (
+            "static INTJ_ALWAYS_INLINE intj_final *intj_walk(",
+            "static const char *const intj_computed_names[",
+            "static int intj_dep_value(",
+            "static PyObject *intj_fill(",
+        ),
     )
-    if region is None:
-        raise ValueError("no walk-and-fill region")
     old_region = region.group(0)
     keyless = "  intj_final *s0 = (intj_final *)bound->fixed_kernel;\n" in old_region
     params = [
@@ -196,17 +233,15 @@ def expected(name: str, old: list[str]) -> list[str]:
         "static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key};",
     )
     # Step 15: no intj_key_chain, and intj_spec_key takes no comp
-    text = _sub(
+    chain = _region(
         text,
-        "^"
-        + _lit(
-            "/* Debug: the key of every level this call would walk, and whether its final"
-        )
-        + r".*?^\}\n(?="
-        + _lit("/* _set_torch_abi(")
-        + ")",
-        "",
+        "/* Debug: the key of every level this call would walk, and whether its final",
+        (
+            "static PyObject *intj_key_chain(void *state, PyObject *const *args,"
+            " Py_ssize_t nargs) {",
+        ),
     )
+    text = text[: chain.start()] + text[chain.end() :]
     text = _sub(
         text,
         r"^  int64_t comp\[1\];\n(  int8_t ranges\[\d+\];\n"
