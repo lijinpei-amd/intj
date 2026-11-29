@@ -153,7 +153,7 @@ def bench_sweep(iters, batches):
             spec = importlib.util.spec_from_file_location(path.stem, path)
             assert spec is not None and spec.loader is not None
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+            spec.loader.exec_module(module)
             launcher = make_launcher(module.noop, no_gpu=True)
             for kind, value in (("int", 17), ("tensor", torch.empty(4096))):
                 args = (0, 0, (1,)) + (value,) * count
@@ -180,7 +180,7 @@ def bench_last_key(iters, batches):
             spec = importlib.util.spec_from_file_location(path.stem, path)
             assert spec is not None and spec.loader is not None
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+            spec.loader.exec_module(module)
             launcher = make_launcher(module.noop, no_gpu=True)
             first = (0, 0, (1,)) + (17,) * count
             second = first[:-1] + (16,)

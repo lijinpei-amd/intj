@@ -1,6 +1,7 @@
 # pyright: standard
 """The render-dump plugin captures every resolution, and its comparer is exact."""
 
+import importlib.util
 import os
 import pathlib
 import re
@@ -173,6 +174,9 @@ def _run_inner(tmp_path, out):
 
 
 def test_capture_sees_every_resolution_cold_and_warm(tmp_path):
+    # the comparer cases below need no triton; only this one builds launchers
+    if importlib.util.find_spec("triton") is None:
+        pytest.skip("triton is not installed")
     first, second = tmp_path / "first", tmp_path / "second"
     names, entries = _run_inner(tmp_path, first)
     resolve = "test_inner.py_test_resolve__probe_kernel__"

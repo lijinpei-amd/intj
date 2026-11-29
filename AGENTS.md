@@ -15,12 +15,10 @@ so there is no `_python.h` and no nanobind dependency in the tree — add both w
 first thing that actually needs sharing.
 
 `intj/runtime/` also holds the launcher runtime itself: `intj_runtime.h`, the helpers
-included by every rendered module.
+included by every rendered module, and `cpython_abi.h`, the CPython layer it includes.
 
-ABI checking tools live in `intj/tools/`: `check.py` checks the CPython layer, and
-`cpp_detect.py` checks `runtime/intj_thpvariable.h` against Torch's C++ headers.
-CPython ABI definitions stay in `python_intf/`. Run tools with
-`python -m intj.tools.<name>`.
+`intj/tools/cpp_detect.py` checks the THPVariable layout against Torch's C++
+headers: `python -m intj.tools.cpp_detect`.
 
 ## Rendering lives in `intj/render/`
 
@@ -175,6 +173,34 @@ certain. Where it then cannot import, the build raises `UnsupportedKernel`.
 `triton.runtime.interpreter` (~4 ms) is never imported: only code that imported
 it can hold an `InterpretedFunction`, so `_imports.interpreted_function()` reads
 it from `sys.modules`. `test_warm_first_call_skips_unneeded_imports` guards both.
+
+## CPython internals live in `runtime/cpython_abi.h`
+
+Every read past CPython's public API (a struct field, an `_Py` macro, a
+`PyUnstable_` call) and every shim for a call 3.10 or 3.11 lacks goes in
+`runtime/cpython_abi.h`, never inline in `intj_runtime.h` or the template: one
+place to audit when a CPython changes a layout. A shim is guarded by the
+version that added its call. Never define `Py_LIMITED_API`: each module is
+built for, and loaded into, one interpreter, and the stable ABI would turn the
+inline int, float and refcount reads into calls.
+
+intj runs on CPython 3.10 to 3.14, default and free-threaded builds;
+`_PYTHONS` in `plan.py` lists them and `check()` refuses any other. 3.13t is
+admitted but untested: triton has no wheel for it and no CI cell runs it. To
+add a version, run `tests/test_python_compat.py` and `tests/test_runtime.py` on
+both of its builds, and recheck what the entry swap relies on: CPython reads
+`PyCFunctionObject.m_ml->ml_meth` at every call, specialized call sites
+included (`test_first_call_builds_and_swaps_for_old_references`), and
+`meth_dealloc` does not read `m_ml` after dropping `m_self` (checked by a
+throwaway probe, not a test).
+
+On a free-threaded build, modules declare `Py_MOD_GIL_NOT_USED`. A launcher's
+`intj_rwlock` (`runtime/intj_launcher_base.h`, compiled out with the GIL) is
+held shared across a launch's lookups and the GPU launch, exclusive by a put,
+and never while Python runs; a miss checks again under the write lock before
+inserting, since another thread may have filled the key while it compiled.
+The publication order (`_init` release-stores `state`, then the shim the
+entry) is untested on non-TSO hosts.
 
 ## Refusals are loud and early
 

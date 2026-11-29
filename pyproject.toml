@@ -2,7 +2,7 @@
 name = "intj"
 dynamic = ["version"]
 description = "Incompatible Triton Jit: a low-overhead host launcher for triton kernels on AMD and NVIDIA GPUs"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = ["jinja2", "setuptools", "torch>=2.2"]
 
 [project.optional-dependencies]
@@ -19,13 +19,13 @@ include = ["intj*"]
 version = {attr = "intj._version.__version__"}
 
 [tool.setuptools.package-data]
-intj = ["runtime/*", "render/*.jinja", "python_intf/*.h"]
+intj = ["runtime/*", "render/*.jinja"]
 
 [tool.pytest.ini_options]
 markers = ["gpu: needs a GPU; `ninja -C ci test-cpu` deselects it"]
 
 [tool.pyright]
-pythonVersion = "3.8"
+pythonVersion = "3.10"
 include = ["intj", "tests", "benchmarks"]
 typeCheckingMode = "strict"
 # triton, torch and jinja2 ship no type information, so every value coming out of

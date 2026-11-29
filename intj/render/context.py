@@ -164,7 +164,6 @@ class RenderContext:
     error_style: str
     python_version: tuple[int, int, int]
     free_threaded: bool
-    cpython_static_compile_header: str
     grid_arg_num: int | None
     grid_py_mode: bool
     grid_cpp: tuple[Step, ...] | None  # `grid_cpp`, lowered
@@ -256,7 +255,6 @@ class RenderContext:
             error_style=key.error_style,
             python_version=key.python_version,
             free_threaded=key.free_threaded,
-            cpython_static_compile_header=key.cpython_static_compile_header,
             grid_arg_num=key.grid_arg_num,
             grid_py_mode=key.grid_py_mode,
             grid_cpp=key.grid_cpp,

@@ -187,7 +187,7 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
             spec = importlib.util.spec_from_file_location(path.stem, path)
             assert spec is not None and spec.loader is not None
             kernel_module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(kernel_module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+            spec.loader.exec_module(kernel_module)
             kernel = getattr(kernel_module, f"sweep_kernel_{count}")
             annotation = {
                 f"a{i}": Argument(

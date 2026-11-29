@@ -5,8 +5,8 @@ allocates launchers from `_intj_launcher_base` at decoration time (see
 runtime/intj_launcher_base.c). It also exports the host backend's no-op driver,
 which `no_gpu=True` modules launch through.
 Cached on disk per interpreter and intj version; loaded by hand, never
-imported, like every module intj builds.  No triton here: the Python-version
-matrix (tests/run_python_matrix.sh) loads it on interpreters triton skips.
+imported, like every module intj builds.  No triton here: tests/test_runtime.py
+loads it without triton, which would turn a free-threaded build's GIL back on.
 """
 
 from __future__ import annotations
@@ -31,12 +31,10 @@ _HEADER = _RUNTIME / "intj_launcher_base.h"
 
 def python_include() -> str:
     """Returns this interpreter's `Python.h` directory, Debian's posix_local too."""
-    get_scheme = getattr(sysconfig, "get_default_scheme", None)  # 3.10+
-    scheme = get_scheme() if get_scheme is not None else None
+    scheme = sysconfig.get_default_scheme()
     if scheme == "posix_local":
         scheme = "posix_prefix"
-    paths = sysconfig.get_paths(scheme=scheme) if scheme else sysconfig.get_paths()
-    return paths["include"]
+    return sysconfig.get_paths(scheme=scheme)["include"]
 
 
 def _digest(cc: str) -> str:
@@ -95,5 +93,5 @@ def load_stub(root: Path, cc: str) -> types.ModuleType:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"intj: cannot load {so}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(module)
     return module

@@ -119,12 +119,11 @@ class RenderKey:
     torch_version: str
     cxx_abi: int
     #: The interpreter the module is built for and loaded into.  The module reads
-    #: CPython internals (see intj/python_intf), so a module is never shared
+    #: CPython internals (see runtime/cpython_abi.h), so a module is never shared
     #: across versions, patch releases included; the render refuses to compile
     #: against any other `Python.h`.  ABI flags (`t`, `d`) are also in `ext_suffix`.
     python_version: tuple[int, int, int]
     free_threaded: bool
-    cpython_static_compile_header: str  # intj/python_intf header for that version
     # Explicit pointer names -> live torch ScalarType codes; their compact key
     # indices come from the table `_set_torch_abi` installs.
     pointer_types: tuple[tuple[str, int], ...] = ()

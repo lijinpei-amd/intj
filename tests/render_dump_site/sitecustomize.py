@@ -27,7 +27,7 @@ class _Finder(importlib.abc.MetaPathFinder):
         if spec is None or spec.loader is None:
             return spec
         loader = spec.loader
-        run = loader.exec_module  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+        run = loader.exec_module
 
         def exec_module(module):
             run(module)
@@ -36,7 +36,7 @@ class _Finder(importlib.abc.MetaPathFinder):
             )
             assert dump_spec is not None and dump_spec.loader is not None
             dump = importlib.util.module_from_spec(dump_spec)
-            dump_spec.loader.exec_module(dump)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+            dump_spec.loader.exec_module(dump)
             dump.install(
                 Path(os.environ["INTJ_RENDER_DUMP"]),
                 os.environ["INTJ_RENDER_DUMP_TEST"],
@@ -59,7 +59,7 @@ def _chain():
         return
     module = importlib.util.module_from_spec(spec)
     sys.modules["sitecustomize"] = module
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(module)
 
 
 if os.environ.get("INTJ_RENDER_DUMP") and os.environ.get("INTJ_RENDER_DUMP_TEST"):

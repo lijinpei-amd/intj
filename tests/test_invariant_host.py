@@ -26,17 +26,15 @@ from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("triton")
+import torch
+import triton
+import triton.language as tl
+from triton import knobs
+from triton.backends.compiler import GPUTarget
+from triton.compiler import make_backend
+from triton.runtime.jit import create_function_from_signature
 
-import torch  # noqa: E402
-import triton  # noqa: E402
-import triton.language as tl  # noqa: E402
-from triton import knobs  # noqa: E402
-from triton.backends.compiler import GPUTarget  # noqa: E402
-from triton.compiler import make_backend  # noqa: E402
-from triton.runtime.jit import create_function_from_signature  # noqa: E402
-
-from intj import (  # noqa: E402
+from intj import (
     AUTO,
     NEVER,
     Argument,
@@ -45,17 +43,17 @@ from intj import (  # noqa: E402
     Exactly,
     make_launcher,
 )
-from intj import backend as backends  # noqa: E402
-from intj import specialization  # noqa: E402
-from intj.annotation import (  # noqa: E402
+from intj import backend as backends
+from intj import specialization
+from intj.annotation import (
     Aligned,
     EqualTo,
     PointerRange,
     _merge_annotations,
     canonical_value,
 )
-from intj.scalar_types import fits, is_pointer, triton_name  # noqa: E402
-from intj.specialization import call_layout, compiler_input  # noqa: E402
+from intj.scalar_types import fits, is_pointer, triton_name
+from intj.specialization import call_layout, compiler_input
 
 REFUSALS = (TypeError, ValueError, OverflowError)
 
@@ -591,7 +589,7 @@ def typed(tmp_path_factory):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(module)
     return module
 
 
@@ -656,17 +654,15 @@ INT_NAMES = {f"{sign}{bits}" for sign in "iu" for bits in (8, 16, 32, 64)}
 def launched(jit, args):
     """`args` as a launch passes them.
 
-    A Triton-typed integer is converted as its C decode does (`__index__`, or
-    `__int__` before Python 3.10). Triton's binder specializes a 0-dim tensor
-    there by its address, which it never launches; intj by the integer it does.
+    A Triton-typed integer is converted as its C decode does (`__index__`).
+    Triton's binder specializes a 0-dim tensor there by its address, which it
+    never launches; intj by the integer it does.
     """
 
     def convert(value):
         if type(value) in (int, bool):
             return value
-        return (
-            operator.index(value) if hasattr(type(value), "__index__") else int(value)
-        )
+        return operator.index(value)
 
     return tuple(
         convert(value) if param.annotation_type in INT_NAMES else value

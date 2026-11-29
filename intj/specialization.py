@@ -432,13 +432,10 @@ def _lists_attrs(
 def _launched_int(value: object) -> object:
     # What a Triton-typed integer launches, which its C decode converts with
     # PyLong_AsLongLong (or PyLong_AsUnsignedLongLong, which takes ints only):
-    # an int's own value, else `__index__`'s, or before Python 3.10 `__int__`'s
-    # for a type without `__index__`. A bool stays a bool: neither Triton nor
-    # the key derives a fact from it.
+    # an int's own value, else `__index__`'s. A bool stays a bool: neither
+    # Triton nor the key derives a fact from it.
     if value is None or type(value) is bool or type(value) is int:
         return value
     if isinstance(value, int):
         return int.__index__(value)
-    if sys.version_info < (3, 10) and not hasattr(type(value), "__index__"):
-        return int(cast(Any, value))
     return operator.index(cast(Any, value))

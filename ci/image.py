@@ -55,11 +55,6 @@ def selected():
     if cell_id not in cells:
         die("unknown CELL %r; ids are in ci/matrix.json" % cell_id)
     cell = cells[cell_id]
-    if flavor == "rocm" and not cell["gpu"]:
-        die(
-            "CELL %s has no rocm image: triton %s has no wheel for its python"
-            % (cell_id, PINS["triton"])
-        )
     return cell, flavor
 
 
@@ -70,7 +65,7 @@ def build(cell, flavor):
         "PY_ENSURE": cell["py_ensure"],
         "PY_BIN": cell["py_bin"],
         "TORCH_INDEX": PINS["torch_index"][flavor],
-        "TRITON": PINS["triton"] if cell["gpu"] else "",
+        "TRITON": PINS["triton"],
     }
     command = [
         "docker",
@@ -138,7 +133,7 @@ def matrix():
     out = {
         "primary": tag(next(c for c in cells if c["id"] == data["primary"]), "cpu"),
         "cpu": [{"id": c["id"], "image": tag(c, "cpu")} for c in cells],
-        "rocm": [{"id": c["id"], "image": tag(c, "rocm")} for c in cells if c["gpu"]],
+        "rocm": [{"id": c["id"], "image": tag(c, "rocm")} for c in cells],
         "tests": tests(data),
     }
     # The cells the workflows' image jobs still have to build; an unreachable

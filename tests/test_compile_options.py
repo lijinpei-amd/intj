@@ -6,19 +6,17 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("triton")
+from triton import knobs
+from triton.backends.compiler import GPUTarget
+from triton.compiler import make_backend
 
-from triton import knobs  # noqa: E402
-from triton.backends.compiler import GPUTarget  # noqa: E402
-from triton.compiler import make_backend  # noqa: E402
-
-from intj import compile_options  # noqa: E402
-from intj.compile_options import (  # noqa: E402
+from intj import compile_options
+from intj.compile_options import (
     knob_options,
     parameter_options,
     resolve,
 )
-from intj.errors import UnsupportedKernel  # noqa: E402
+from intj.errors import UnsupportedKernel
 
 TARGET = GPUTarget("hip", "gfx942", 64)
 DEBUG = "knobs.runtime.debug"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import os
+import sys
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -30,7 +31,6 @@ from .compile_options import (
 )
 from .errors import UnsupportedKernel
 from .options import MakeLauncherOption
-from .render import module as render_module
 from .render.build import require_cxx_toolchain
 from .render.key import Param
 from .specialization import KeyLayout, call_layout, key_layout
@@ -214,6 +214,11 @@ def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
     return declared
 
 
+#: The CPython minors `runtime/cpython_abi.h` is tested on; another is refused
+#: rather than read with a neighbour's int layout.
+_PYTHONS = ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14))
+
+
 def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
     """Returns `option.jit_func` unless it is interpreted or a tuner wrapper."""
     _imports.ensure_triton_imported()
@@ -221,7 +226,12 @@ def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
     # imports under the interpreter; check() and the first call refuse.
     if _imports.knobs.runtime.interpret:
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
-    render_module._verified_cpython_header()  # pyright: ignore[reportPrivateUsage]  # shared ABI check
+    if sys.version_info[:2] not in _PYTHONS:
+        raise UnsupportedKernel(
+            f"intj: python {'%d.%d.%d' % sys.version_info[:3]} is not supported "
+            "(CPython 3.10 to 3.14); add it to `_PYTHONS` in intj/plan.py once "
+            "tests/test_python_compat.py and tests/test_runtime.py pass on it"
+        )
     kernel = option.jit_func
     if isinstance(kernel, (_imports.Autotuner, _imports.Heuristics)):
         raise UnsupportedKernel(

@@ -479,7 +479,7 @@ def test_grid_cpp_refuses_shadowed_helpers(tmp_path):
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     module.__dict__["__builtins__"] = {**vars(builtins), "min": max}
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # Loader stubs lack exec_module
+    spec.loader.exec_module(module)
     with pytest.raises(UnsupportedKernel, match="min"):
         make_launcher(
             write_programs, grid_cpp=module.grid, no_gpu=True

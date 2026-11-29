@@ -10,6 +10,7 @@ import dataclasses
 import functools
 import hashlib
 import os
+import sys
 import sysconfig
 import threading
 import types
@@ -20,8 +21,6 @@ from typing import TYPE_CHECKING, Any
 from .. import _imports
 from .. import backend as backends
 from ..compile_options import refuse_unknown_options, resolve
-from ..errors import UnsupportedKernel
-from ..python_intf import cpython_abi
 from ..scalar_types import dtype_index_table, is_pointer, live_dtypes, triton_name
 from .build import (
     compiler_identity,
@@ -90,9 +89,8 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         # `compiler` and `build_flags` are filled in from `digest_flags` below
         torch_version=_torch_version(),
         cxx_abi=_cxx_abi(),
-        python_version=cpython_abi.python_version(),
+        python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
-        cpython_static_compile_header=_verified_cpython_header(),
         pointer_types=_pointer_types(params),
         grid_arg_num=b.grid.dims,
         grid_py_mode=b.grid.mode == "py",
@@ -220,17 +218,6 @@ def _triton_identity() -> tuple[Any, ...]:
 def get_full_name(fn: Any) -> str:
     """Returns `fn`'s `<module>.<qualname>`."""
     return f"{fn.__module__}.{fn.__qualname__}"
-
-
-def _verified_cpython_header() -> str:
-    header = cpython_abi.header_for()
-    if header is None:
-        raise UnsupportedKernel(
-            f"intj: no verified CPython layer for python {'%d.%d.%d' % cpython_abi.python_version()} "
-            f"(have {', '.join('%d.%d' % v for v in cpython_abi.supported_versions())}); "
-            "run `python -m intj.tools.check` on it and add it to intj/python_intf/cpython_abi.py"
-        )
-    return header
 
 
 _LOADED: dict[RenderKey, types.ModuleType] = {}

@@ -2,9 +2,9 @@
 """The rendered module, end to end, without triton or a GPU.
 
 Builds the real `entry.c.jinja` render with the system compiler against a stub
-driver that records each launch, so it runs on any CPython intj supports, with
-nothing but torch installed.  That is what makes the python-version matrix
-testable: triton 3.8 has no wheel below 3.10.  See `tests/run_python_matrix.sh`.
+driver that records each launch, with nothing but torch installed: importing
+triton would turn a free-threaded build's GIL back on, which
+`test_gil_stays_off_on_a_free_threaded_build` checks.
 
 The module is C++ against torch's headers, so this needs a C++ compiler (`$CXX`,
 else `c++`) and torch's headers; the `built` fixture fails without them.
@@ -42,7 +42,6 @@ from intj.render import module as render_module
 from intj.render.context import render
 from intj.render.key import RenderKey
 from intj.specialization import call_layout, key_layout
-from intj.python_intf import cpython_abi
 from intj.scalar_types import NDTYPES
 
 _STUB = r"""
@@ -155,9 +154,8 @@ def _key(driver_path: str = "") -> RenderKey:
         error_style="return",
         torch_version=render_module._torch_version(),
         cxx_abi=render_module._cxx_abi(),
-        python_version=cpython_abi.python_version(),
+        python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
-        cpython_static_compile_header=cpython_abi.header_for() or "",
         # rendered and built here directly, so never hashed or read
         template="",
         runtime_header="",
@@ -642,22 +640,6 @@ def test_concurrent_launches(built, launch):
         t.join()
     assert errors == []
     assert stub.calls() - before == nthreads * iters
-
-
-def test_cpython_layer_matches_this_python():
-    """The header `cpython_abi` selects reads what python itself reports.
-
-    The table in `cpython_abi` lists versions this check passed on; this keeps the
-    running one honest.  Other versions: `python -m intj.tools.check`.
-    """
-    from intj.tools.check import check
-
-    assert check() == []
-
-
-def test_verified_python_versions_share_one_header():
-    headers = {cpython_abi.header_for((3, minor)) for minor in range(8, 15)}
-    assert None not in headers and len(headers) == 1
 
 
 def test_load_stub_reports_a_missing_compiler_as_unsupported(tmp_path_factory):

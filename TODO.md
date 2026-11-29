@@ -24,14 +24,11 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   *not* a performance item:
   measured identical codegen with and without, because intj has no non-trivial
   destructors and so no landing pads to elide.
-- **The triton half below 3.10.** intj installs on Python 3.8+ (`torch>=2.2`),
-  but every triton it accepts (`triton>=3.7`; 3.5.0 through 3.8.0 alike) requires
-  `>=3.10,<3.15`. So `make_launcher` and the compile callback are only exercised
-  from 3.10 to 3.14t: the CI cells `manylinux_2_28-py3.8`, `manylinux_2_28-py3.9`
-  and `alma9-py3.9` are `"gpu": false`, build without triton, and run only
-  the triton-free tests (`tests/run_python_matrix.sh` runs only
-  `tests/test_runtime.py` on every version).
-  The same bound leaves the 3.15/3.15t torch pins untested with triton.
+- **CPython 3.15.** Every triton intj accepts (`triton>=3.7`) requires
+  `<3.15`, and `check()` refuses 3.15 (`_PYTHONS` in `intj/plan.py`), so the
+  3.15/3.15t torch pins in `ci/matrix.json` have no cell. Add it once triton
+  ships a wheel and `tests/test_python_compat.py` and `tests/test_runtime.py`
+  pass on its default and free-threaded builds.
 - **Develop a Torch and CPython interface spec.** Define the binary data each
   interface reads, supported versions and build variants, how those facts are
   verified, and when intj refuses an unsupported combination.
@@ -79,9 +76,9 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   common shapes ~1.5 ns (journal `2026-09-28_lazy-task5_0_8d95e66.md`); the
   upgrade path is a hot/cold section split (`__attribute__((hot/cold))` or
   `.text.hot`) so cold code cannot move the hit path.
-- **Launch calls with more than 30 positional arguments.** CPython 3.10+
-  compiles a call site with 31 or more positional arguments to `BUILD_LIST` /
-  `LIST_APPEND` + `CALL_FUNCTION_EX` instead of `CALL` (3.8 and 3.9 do not),
+- **Launch calls with more than 30 positional arguments.** CPython compiles
+  a call site with 31 or more positional arguments to `BUILD_LIST` /
+  `LIST_APPEND` + `CALL_FUNCTION_EX` instead of `CALL`,
   so the launcher loses `CALL_BUILTIN_FAST` and every call builds a list and a
   tuple. Device, stream, grid dimensions and dynamic options all count. On
   gfx942 a 27-parameter kernel went from 4123 ns at 30 positional arguments to
@@ -109,6 +106,6 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   tensor counts.
 - **Measure compact-int decoding.** Compare the existing inline CPython helpers
   with a direct `lv_tag`/`ob_digit[0]` path on supported builds; use custom
-  decoding only if it is faster and passes `intj/tools/check.py`.
+  decoding only if it is faster and passes `tests/test_python_compat.py`.
 - Annotated fast paths: pinning a parameter's type skips the generic classifier
   (~185 ns vs ~275 ns measured upstream on a 10-arg kernel).

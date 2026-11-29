@@ -493,6 +493,10 @@ first launch that hits it:
 - `TRITON_INTERPRET=1` (a kernel decorated while it is on is an
   `InterpretedFunction`, which intj cannot analyze either). Turning it on after
   the build does not stop a built launcher.
+- CPython other than 3.10 to 3.14 (`_PYTHONS` in `intj/plan.py`): the launch
+  path reads CPython's int and float objects directly (`runtime/cpython_abi.h`),
+  so a version it was not tested on is refused rather than read with a
+  neighbour's layout.
 - Unsupported parameter annotations, `*args`/`**kwargs`, keyword-only parameters.
 - `@triton.autotune` and `@triton.heuristics` wrappers. Make the launcher for
   the `@triton.jit` function inside, and give it the values they would choose:

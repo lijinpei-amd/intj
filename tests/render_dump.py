@@ -360,7 +360,7 @@ def _load(path: str) -> types.ModuleType:
     spec = importlib.util.spec_from_file_location("_render_expect", path)
     assert spec is not None and spec.loader is not None
     expect = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(expect)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(expect)
     return expect
 
 

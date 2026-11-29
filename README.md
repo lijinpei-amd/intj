@@ -10,7 +10,7 @@ INTJ aims at reducing host launch overhead, from our benchmark, triton `JitFunct
 
 This is an early version with limited argument types and grid expressions. Unsupported cases are refused; see `docs/Usage.md`. AMD is tested on gfx942 (full GPU test suite). NVIDIA sm_89 (Ada) ran the full GPU test suite at `develop` 376e6ca and is untested on this branch.
 
-The base package supports Python 3.8+; launching kernels requires Triton 3.7+.
+intj supports CPython 3.10 to 3.14 and refuses any other at `check()`; launching kernels requires Triton 3.7+.
 Tested combinations:
 
 | Python | Triton | Torch | Coverage |
@@ -29,10 +29,10 @@ python -m pip install '.[launcher]'
 ```
 
 On x86-64 Linux, Triton 3.8 wheels are available for CPython 3.10–3.14 with
-the GIL and free-threaded 3.14, but not 3.8, 3.9, or free-threaded 3.13. On
-those builds, `python -m pip install .` installs the base package. Torch may
-bring in an older Triton as a dependency; that does not satisfy the launcher's
-Triton 3.7 requirement.
+the GIL and free-threaded 3.14, but not free-threaded 3.13. On that build,
+`python -m pip install .` installs the base package. Torch may bring in an
+older Triton as a dependency; that does not satisfy the launcher's Triton 3.7
+requirement.
 
 Building a launcher needs a C++ compiler and torch's C++ headers, which torch's
 wheels ship; without either, `check()` raises `UnsupportedKernel`.

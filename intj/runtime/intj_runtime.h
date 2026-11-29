@@ -19,21 +19,7 @@
 
 #include "intj_map.h"
 
-/* C++ modules build with -fvisibility=hidden, and before 3.9 PyMODINIT_FUNC
- * does not mark the init function visible: the module would import as "does
- * not define module export function". */
-#if defined(__cplusplus) && PY_VERSION_HEX < 0x03090000
-#undef PyMODINIT_FUNC
-#define PyMODINIT_FUNC                                                         \
-  extern "C" __attribute__((visibility("default"))) PyObject *
-#endif
-
-/* The CPython layer selects its layout by PY_VERSION_HEX. */
-#ifndef INTJ_CPYTHON_STATIC_COMPILE_HEADER
-#error                                                                         \
-    "define INTJ_CPYTHON_STATIC_COMPILE_HEADER to a header from intj/python_intf"
-#endif
-#include INTJ_CPYTHON_STATIC_COMPILE_HEADER
+#include "cpython_abi.h" /* selects the int layout by PY_VERSION_HEX */
 #include "intj_launcher_base.h"
 
 #if defined(__clang__)

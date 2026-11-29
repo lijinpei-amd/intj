@@ -5,7 +5,7 @@
  * allocates and fills the launcher's state block and returns its entry; the
  * shim swaps def.ml_meth to that entry.  The rest of the Python side runs
  * under the same build lock through `_C_locked`.  CPython reads
- * m_ml->ml_meth on every call (tests/test_runtime.py pins it, 3.8 to 3.14t),
+ * m_ml->ml_meth on every call (tests/test_runtime.py pins it in every CI cell),
  * so references taken before the build reach the entry as well. */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
@@ -299,11 +299,7 @@ static PyObject *intj_launcher_base_member(PyObject *self, void *closure) {
 static int intj_launcher_base_traverse(PyObject *self, visitproc visit,
                                        void *arg) {
   intj_launcher *h = (intj_launcher *)self;
-#if PY_VERSION_HEX < 0x03090000
-  /* 3.8's subtype_traverse visits a Python subclass's type itself */
-  if (Py_TYPE(self)->tp_traverse == intj_launcher_base_traverse)
-#endif
-    Py_VISIT(Py_TYPE(self));
+  Py_VISIT(Py_TYPE(self));
   Py_VISIT(h->options);
   Py_VISIT(h->module);
   /* the module's hook visits what `_init` stored in the state block */
@@ -440,12 +436,8 @@ static PyObject *header_size(PyObject *m, PyObject *unused) {
 static int intj_launcher_base_exec(PyObject *m) {
   intj_launcher_base_state *st =
       (intj_launcher_base_state *)PyModule_GetState(m);
-#if PY_VERSION_HEX >= 0x03090000
   st->type = (PyTypeObject *)PyType_FromModuleAndSpec(
       m, &intj_launcher_base_spec, NULL);
-#else
-  st->type = (PyTypeObject *)PyType_FromSpec(&intj_launcher_base_spec);
-#endif
   if (!st->type)
     return -1;
   Py_INCREF(st->type);

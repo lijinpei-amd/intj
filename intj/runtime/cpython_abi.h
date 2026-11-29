@@ -1,6 +1,6 @@
-/* CPython internals for the verified 3.8 to 3.14 layouts.  PY_VERSION_HEX
+/* CPython internals for the verified 3.10 to 3.14 layouts.  PY_VERSION_HEX
  * selects the int layout at compile time.  The free-threaded lock is
- * intj_rwlock, in runtime/intj_launcher_base.h.
+ * intj_rwlock, in intj_launcher_base.h.
  * Needs INTJ_ALWAYS_INLINE / INTJ_LIKELY / INTJ_UNLIKELY defined first.
  */
 #pragma once
@@ -8,8 +8,8 @@
 #include <Python.h>
 #include <stdint.h>
 
-#if PY_VERSION_HEX < 0x03080000
-#error "intj: unsupported CPython int layout"
+#if PY_VERSION_HEX < 0x030A0000
+#error "intj: needs CPython 3.10 or later"
 #endif
 #if PY_VERSION_HEX < 0x030B0000
 #include <longintrepr.h> /* Python.h includes it itself from 3.11 */
@@ -125,33 +125,8 @@ static INTJ_ALWAYS_INLINE int intj_as_int(PyObject *o, uint64_t *out) {
  * are the same field read, in every CPython. */
 #define INTJ_FLOAT_VALUE(o) (((PyFloatObject *)(o))->ob_fval)
 
-/* Public calls the older interpreters predate. */
+/* Public calls 3.10 and 3.11 predate. */
 #if PY_VERSION_HEX < 0x030C0000
-#if PY_VERSION_HEX < 0x03090000
-#define PyObject_Vectorcall _PyObject_Vectorcall
-static inline PyObject *PyObject_VectorcallMethod(PyObject *name,
-                                                  PyObject *const *args,
-                                                  size_t nargsf,
-                                                  PyObject *kwnames) {
-  PyObject *method = PyObject_GetAttr(args[0], name);
-  if (!method)
-    return NULL;
-  PyObject *result = PyObject_Vectorcall(
-      method, args + 1, PyVectorcall_NARGS(nargsf) - 1, kwnames);
-  Py_DECREF(method);
-  return result;
-}
-static inline PyObject *PyObject_CallMethodNoArgs(PyObject *self,
-                                                  PyObject *name) {
-  return PyObject_CallMethodObjArgs(self, name, NULL);
-}
-#endif
-#if PY_VERSION_HEX < 0x030A0000
-static inline PyObject *Py_NewRef(PyObject *o) {
-  Py_INCREF(o);
-  return o;
-}
-#endif
 /* Before 3.12, the error indicator is a (type, value, traceback) triple that
  * must be normalized before returning the raised exception. */
 static inline PyObject *PyErr_GetRaisedException(void) {

@@ -1,8 +1,7 @@
-"""Checks and generates ABI information for INTJ's interface layers.
+"""Checks intj's binary interface against Torch.
 
 Modules:
-    check: compares the CPython header's readers with the running interpreter.
-    cpp_detect: checks runtime/intj_thpvariable.h against Torch's C++ headers.
+    cpp_detect: checks the THPVariable layout against Torch's C++ headers.
 
-Run each tool with `python -m intj.tools.<module>`.
+Run it with `python -m intj.tools.cpp_detect`.
 """

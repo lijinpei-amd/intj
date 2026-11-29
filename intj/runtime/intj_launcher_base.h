@@ -16,8 +16,7 @@ typedef PyObject *(*intj_fast_fn)(PyObject *, PyObject *const *, Py_ssize_t);
  * cache, memos and intern writes.  Launches take it shared across their
  * lookups and the launch, because records live in the map and a put can move
  * them; a put takes it exclusive.  Compiled out with the GIL, so a default
- * build pays nothing.  CPython's own rwlock is private, hence pthread.
- * (Moved from python_intf/cpython_abi.h: it is not a CPython internal.) */
+ * build pays nothing.  CPython's own rwlock is private, hence pthread. */
 #ifdef Py_GIL_DISABLED
 #include <pthread.h>
 typedef pthread_rwlock_t intj_rwlock;

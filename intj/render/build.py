@@ -23,17 +23,11 @@ from .context import render
 from .key import RenderKey
 
 RUNTIME = Path(__file__).parent.parent / "runtime"
-PYTHON_INTF = Path(__file__).parent.parent / "python_intf"
 
 
 def runtime_headers() -> bytes:
-    """Returns every header the rendered module can include, concatenated.
-
-    That is the runtime's own headers, and the CPython layer `intj_runtime.h`
-    includes from `python_intf/`.
-    """
-    headers = [*sorted(RUNTIME.glob("*.h")), *sorted(PYTHON_INTF.glob("*.h"))]
-    return b"".join(p.read_bytes() for p in headers)
+    """Returns every header the rendered module can include, concatenated."""
+    return b"".join(p.read_bytes() for p in sorted(RUNTIME.glob("*.h")))
 
 
 @functools.lru_cache(maxsize=2)
@@ -235,7 +229,7 @@ def load(key: RenderKey, kernel_module: str) -> types.ModuleType:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"intj: cannot load {so_path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(module)
     return module
 
 
@@ -361,7 +355,7 @@ def digest_flags(key: RenderKey) -> dict[str, Any]:
     # rows +-1 ns either way by layout alone.
     return {
         "language": "c++",
-        "include_dirs": [str(RUNTIME), str(PYTHON_INTF)],
+        "include_dirs": [str(RUNTIME)],
         "library_dirs": list(libs),
         "libraries": ["c10"],
         "ccflags": [

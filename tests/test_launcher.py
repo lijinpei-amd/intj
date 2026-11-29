@@ -66,7 +66,6 @@ from knob_helpers import (
     needs_pointer_range,
     triton_specialization,
 )
-from intj.python_intf import cpython_abi
 from intj import specialization
 from intj.render import module as render_module
 from intj.render.build import build, compiler_identity
@@ -232,7 +231,7 @@ def _kernel_from_source(tmp_path, name, signature):
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(module)
     return getattr(module, name)
 
 
@@ -2773,7 +2772,7 @@ def test_equal_hash_different_content_is_another_str(monkeypatch):
     neg = launch.__self__.spec_key(0, o, 2.0, "neg")[0]
     forged = "".join(["g", "e", "n"])
     hash(forged)  # fill the cache, then overwrite it
-    # PyASCIIObject: PyObject_HEAD, Py_ssize_t length, Py_hash_t hash (3.8-3.14,
+    # PyASCIIObject: PyObject_HEAD, Py_ssize_t length, Py_hash_t hash (3.10-3.14,
     # free-threaded too: object.__basicsize__ covers the larger head)
     ctypes.c_ssize_t.from_address(id(forged) + object.__basicsize__ + 8).value = hash(
         "neg"
@@ -3393,7 +3392,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(module)
 
     layout = key_layout(call_layout(_merge_annotations(module.k, None)))
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
@@ -3443,9 +3442,8 @@ def _make_render_key(**overrides):
         error_style="return",
         torch_version="2.14.0+rocm7.2",
         cxx_abi=1,
-        python_version=cpython_abi.python_version(),
+        python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
-        cpython_static_compile_header=cpython_abi.header_for() or "",
         pointer_types=(),
         template="aa",
         runtime_header="bb",
@@ -3547,8 +3545,7 @@ def test_free_threaded_build_changes_module_digest():
 
 def test_render_rejects_mismatched_free_threaded_headers(tmp_path, capfd):
     key = _make_render_key(
-        python_version=cpython_abi.python_version(),
-        cpython_static_compile_header=cpython_abi.header_for() or "",
+        python_version=sys.version_info[:3],
         free_threaded=not bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
     )
     with pytest.raises(subprocess.CalledProcessError):
@@ -3650,8 +3647,7 @@ def test_refuses_non_jit_function():
 def test_importing_intj_imports_neither_triton_nor_torch():
     """Every module reaches them through `intj._imports`, on first use."""
     code = (
-        "import sys, intj, intj.grid, "
-        "intj.tools.check, intj.tools.cpp_detect; "
+        "import sys, intj, intj.grid, intj.tools.cpp_detect; "
         "print(sorted({'triton', 'torch'} & set(sys.modules)))"
     )
     run = subprocess.run(
@@ -3815,7 +3811,7 @@ def _module_kernel(path, source):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(module)
     return module.kernel
 
 
@@ -4179,7 +4175,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     kernel = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(kernel)  # pyright: ignore[reportAttributeAccessIssue]  # 3.8 stubs lack it
+    spec.loader.exec_module(kernel)
 
     annotation = {
         f"C{bits}": intj.Constexpr(type=getattr(tl, f"int{bits}"))
