@@ -477,6 +477,28 @@ def _edit(text, old, new):
             ),
             "directive",
         ),
+        # the preprocessor joins spliced lines before it tokenizes
+        (
+            _edit(
+                _REGION,
+                "static PyObject *g",
+                "%\\\n:define UNPLANNED 1\nstatic PyObject *g",
+            ),
+            "continuation",
+        ),
+        (
+            _edit(
+                _REGION,
+                "static PyObject *g",
+                "??/\n#define UNPLANNED 1\nstatic PyObject *g",
+            ),
+            "continuation",
+        ),
+        # a pragma operator acts like a directive, from inside a body too
+        (
+            _edit(_REGION, "  return x;", '  _Pragma("GCC poison g")\n  return x;'),
+            "_Pragma",
+        ),
         (
             _edit(_REGION, "NULL};", "NULL}, *const other[1] = {NULL};"),
             "second declarator",
@@ -508,6 +530,9 @@ def _edit(text, old, new):
         "comment-prefixed-directive",
         "digraph-directive",
         "directive-in-body",
+        "spliced-digraph",
+        "trigraph-splice",
+        "pragma-operator",
         "second-declarator",
         "missing-body",
         "missing-initializer",

@@ -63,6 +63,27 @@ _TOKEN = re.compile(
 )
 
 
+class _ScanError(ValueError):
+    """A refusal of the scan, with the text offset it reached."""
+
+    def __init__(self, message: str, pos: int) -> None:
+        super().__init__(message)
+        self.pos = pos
+
+
+def _no_splice(text: str, start: int, end: int) -> None:
+    """Refuses a backslash or `??/` line continuation in `text[start:end]`.
+
+    The preprocessor joins spliced lines before it tokenizes, so a splice can
+    hide a directive (or rebuild a name) from the scan.
+    """
+    splice = re.search(r"(\\|\?\?/)\n", text[start:end])
+    if splice:
+        raise ValueError(
+            f"line continuation {splice.group(1)!r} in the replaced region"
+        )
+
+
 #: `#` and its alternative spellings (`%:` digraph, `??=` trigraph).
 _DIRECTIVE_MARKERS = ("#", "%:", "??=")
 
@@ -116,7 +137,11 @@ def _declaration(
         # anywhere, bodies included: a macro defined there affects later C too,
         # and a comment before `#` is whitespace to the preprocessor
         if kind == "directive" or (kind == "punct" and text in _DIRECTIVE_MARKERS):
-            raise ValueError(f"directive {text!r} in declaration {name or '?'!r}")
+            raise _ScanError(
+                f"directive {text!r} in declaration {name or '?'!r}", tokens[j][3]
+            )
+        if kind == "word" and text == "_Pragma":
+            raise _ScanError(f"_Pragma in declaration {name or '?'!r}", tokens[j][3])
         if depth == 0:
             if text in "([" and kind == "punct" and not name:
                 previous = tokens[j - 1] if j > k else None
@@ -126,10 +151,14 @@ def _declaration(
                 following = tokens[j + 1] if j + 1 < len(tokens) else None
                 braced = following is not None and following[1] == "{"
             elif text == "," and kind == "punct":
-                raise ValueError(f"second declarator after {name or '?'!r}")
+                raise _ScanError(
+                    f"second declarator after {name or '?'!r}", tokens[j][3]
+                )
             elif text == ";" and kind == "punct":
                 if initializer and not braced:
-                    raise ValueError(f"initializer of {name or '?'!r} is not braced")
+                    raise _ScanError(
+                        f"initializer of {name or '?'!r} is not braced", tokens[j][3]
+                    )
                 return j + 1, name, "initializer" if initializer else "declaration"
         if kind != "punct":
             continue
@@ -139,7 +168,7 @@ def _declaration(
             depth -= 1
             if text == "}" and depth == 0 and not initializer:
                 return j + 1, name, "function"
-    raise ValueError(f"unterminated declaration {name or '?'!r}")
+    raise _ScanError(f"unterminated declaration {name or '?'!r}", tokens[-1][3])
 
 
 def _region(
@@ -159,22 +188,33 @@ def _region(
     tokens = _tokens(text, found.start())
     k = 0
     end = found.start()
-    for name, ending in planned:
-        if k >= len(tokens):
-            raise ValueError(f"region ends before {name!r}")
-        if tokens[k][0] == "directive" or tokens[k][1] in _DIRECTIVE_MARKERS:
-            raise ValueError(f"directive {tokens[k][1]!r} in the replaced region")
-        k, got, how = _declaration(tokens, k)
-        if got != name:
-            raise ValueError(f"unplanned declaration {got!r} in the replaced region")
-        if how != ending:
-            raise ValueError(
-                f"{name!r} ends as a {how}, planned a {ending}"
-                + (" (no body)" if ending == "function" else " (no initializer)")
-            )
-        end = tokens[k - 1][3]
+    try:
+        for name, ending in planned:
+            if k >= len(tokens):
+                raise _ScanError(f"region ends before {name!r}", len(text))
+            if tokens[k][0] == "directive" or tokens[k][1] in _DIRECTIVE_MARKERS:
+                raise _ScanError(
+                    f"directive {tokens[k][1]!r} in the replaced region", tokens[k][3]
+                )
+            k, got, how = _declaration(tokens, k)
+            if got != name:
+                raise _ScanError(
+                    f"unplanned declaration {got!r} in the replaced region",
+                    tokens[k - 1][3],
+                )
+            if how != ending:
+                raise _ScanError(
+                    f"{name!r} ends as a {how}, planned a {ending}"
+                    + (" (no body)" if ending == "function" else " (no initializer)"),
+                    tokens[k - 1][3],
+                )
+            end = tokens[k - 1][3]
+    except _ScanError as error:
+        _no_splice(text, found.start(), error.pos)  # a splice explains it first
+        raise
     if text.startswith("\n", end):
         end += 1
+    _no_splice(text, found.start(), end)
     return found.start(), end
 
 
