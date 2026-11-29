@@ -16,8 +16,11 @@ The `--readme` rows report host time per launch for a trivial kernel:
   `cuLaunchKernel` on CUDA).
 - `grid=(0,)` skips the driver call. intj also returns before decoding arguments,
   so this row measures its early-out path, not its full host cost.
-- `spec_key` measures intj's argument decoding plus key computation, the work
-  the zero-volume row skips, and the first build's time.
+- `decode ns` times the warm `_C_spec_key`: intj's argument decoding plus key
+  computation, the work the zero-volume row skips, without the Python frame
+  the public `spec_key` adds.
+- `build s` is a separate, one-shot timer: the first build, from
+  `make_launcher` through `module_of` (render, C++ compile and load).
 """
 
 import argparse
@@ -96,8 +99,9 @@ def bench_pair(fn, first, second, iters, batches):
 def bench_readme(iters, batches):
     """Prints the README comparison of Triton and INTJ launches.
 
-    Times `grid=(1,)` and `grid=(0,)` launches through both, then intj's
-    `spec_key` and its first build.
+    Times `grid=(1,)` and `grid=(0,)` launches through both and intj's warm
+    `_C_spec_key` (decode and key), and once, its first build from
+    `make_launcher` through `module_of`.
     """
     n = 4096
     x = torch.randn(n, device="cuda")
