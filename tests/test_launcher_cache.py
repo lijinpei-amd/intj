@@ -209,6 +209,38 @@ def test_a_pure_constexpr_method_needs_no_promise(
     assert compiled.hash == native.hash
 
 
+_REBOUND = """
+import triton
+import triton.language as tl
+
+@triton.constexpr_function
+def select_type():
+    reader = getattr
+    dtype = reader(tl, "int32")
+    reader = min
+    return dtype
+
+@triton.jit
+def rebound_store(out):
+    tl.store(out, tl.full((), 7, select_type()))
+"""
+
+
+def test_a_rebound_lookup_alias_needs_no_promise(tmp_path, monkeypatch):
+    """`reader = getattr`, `reader(tl, "int32")`, then `reader = min`: each callee
+    `reader` can be is `getattr` on Triton's module or an ordinary builtin, so
+    `check()` admits it by default. The compile stores what a cold native Triton
+    compile stores, under its hash."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "intj"))
+    kernel = _module_from_source(tmp_path / "k.py", _REBOUND).rebound_store
+    make_launcher(kernel).__self__.check()
+    value, compiled = _intj(kernel)
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "native"))
+    native_value, native = _native(kernel)
+    assert value == native_value == 7
+    assert compiled.hash == native.hash
+
+
 @pytest.mark.parametrize("first", ["intj", "native"])
 def test_a_plain_string_constexpr_keeps_triton_s_identity(tmp_path, monkeypatch, first):
     """`ACTIVATION="relu"`: one source hash and one binary with native Triton, in

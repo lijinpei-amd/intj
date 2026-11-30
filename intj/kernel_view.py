@@ -645,15 +645,19 @@ def verified(src: Any, kernel: Any, recompile: Any) -> Any:
     """Returns `kernel`, unless it is a cached binary built from other IR than intj's.
 
     Under Triton's own identity, a cache hit means some compile, intj's or
-    Triton's, stored a binary under the same key. Only a compile that recorded
-    no input outside Triton's key has that identity, so every intj writer of the
-    group lowered the same IR. Triton records the frontend IR each group was
-    lowered from (`<name>.source`). If it is missing, does not parse, or is not
-    the IR intj's frontend built (`_same_ir`), the binary is not this
-    compile's: `recompile` then compiles under intj's IR-keyed identity, which
-    lowers the module the identity fingerprints, once. A miss lowered intj's
-    own IR, and an IR-keyed hit carries the IR's fingerprint, so neither needs
-    the check.
+    Triton's, stored a group under the same key, possibly from other IR:
+    Triton's key does not tell `7` from `"7"`. Triton records the frontend IR
+    each group was lowered from (`<name>.source`). If it is missing, does not
+    parse, or is not the IR intj's frontend built (`_same_ir`), the binary is
+    not this compile's: `recompile` then compiles under intj's IR-keyed
+    identity, which lowers the module the identity fingerprints, once. A miss
+    lowered intj's own IR, and an IR-keyed hit carries the IR's fingerprint, so
+    neither needs the check.
+
+    The check reads the record, not the binary: a group whose record and binary
+    two compiles wrote (concurrent writers, or a writer interrupted after its
+    record) passes with the other compile's binary. docs/Usage.md lists this as
+    a known limitation.
     """
     prepared = src.__dict__.get("intj_module")
     if prepared is None:  # a miss lowered it, or no frontend ran

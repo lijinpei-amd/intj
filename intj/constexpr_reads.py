@@ -314,9 +314,11 @@ def dynamic_reads(fn: Any) -> list[str]:
                 continue  # a method of a value: an argument, or a global the walk checks
             found.append(f"{ast.unparse(sub.func)}(...), a callee it cannot resolve")
             continue
-        if not any(id(callee) in _ACCESSOR_IDS for callee in callees):
+        accessors = [c for c in callees if id(c) in _ACCESSOR_IDS]
+        if not accessors:
             continue
-        lookups = all(c is builtins.getattr or c is builtins.hasattr for c in callees)
+        # each other callee is a known ordinary one (`reader = min` after the lookup)
+        lookups = all(c is builtins.getattr or c is builtins.hasattr for c in accessors)
         first = sub.args[0] if sub.args else None
         targets = (
             []

@@ -371,6 +371,8 @@ ADDED = (
     ),
     f"{_L}native_triton_s_group_at_another_path_is_reused__int_store__0.c",
     f"{_L}a_native_key_override_reaches_intj_s_compile__store__0.c",
+    # Round 20: a lookup alias rebound to an ordinary builtin
+    f"{_L}a_rebound_lookup_alias_needs_no_promise__rebound_store__0.c",
 )
 
 #: renders whose parent test now draws other annotations (Step 4's `_SPECS`)

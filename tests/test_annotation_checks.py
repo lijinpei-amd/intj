@@ -586,6 +586,20 @@ def mixed(flag):
     return get(tl, "int32")
 
 @triton.constexpr_function
+def accessors(flag):
+    get = getattr
+    if flag:
+        get = vars
+    return get(tl, "int32")
+
+@triton.constexpr_function
+def rebound():
+    reader = getattr
+    dtype = reader(tl, "int32")
+    reader = min
+    return dtype
+
+@triton.constexpr_function
 def impostor():
     return getattr(fake, "G")
 
@@ -614,6 +628,14 @@ def k_method(x, o):
 @triton.jit
 def k_mixed(x, o):
     tl.store(o, x.to(mixed(0)))
+
+@triton.jit
+def k_accessors(x, o):
+    tl.store(o, x.to(accessors(0)))
+
+@triton.jit
+def k_rebound(x, o):
+    tl.store(o, x.to(rebound()))
 
 @triton.jit
 def k_impostor(x, o):
@@ -646,14 +668,19 @@ kernel = k_declared
         ("width", False),
         ("literal", False),
         ("mixed", True),
+        ("accessors", True),
+        ("rebound", False),
         ("impostor", True),
         ("declared", False),
         ("comprehension", False),
     ],
 )
 def test_a_constexpr_function_s_reads_follow_python_s_scopes(tmp_path, name, refused):
-    """A callee one of whose bindings is unknown, and a module merely named
-    `triton.language`, read module state: refused. A `global tl` and a
+    """A callee one of whose bindings is unknown, a callee that may be an
+    accessor other than `getattr`/`hasattr`, and a module merely named
+    `triton.language`, read module state: refused. A callee that is either
+    `getattr` on Triton's module or an ordinary builtin (`reader = min` after
+    the lookup) reads nothing else. A `global tl` and a
     comprehension's own `tl` leave Triton's module in place. A method of a
     value it cannot resolve is the value's own: `n.bit_length()` and
     `(123).bit_length()` pass, and so, as a documented limitation, does a

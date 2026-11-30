@@ -393,7 +393,8 @@ name. One classification holds for a dot, a builtin and a default alike:
   `x.__dict__`, and a call through a callee it cannot resolve (a parameter, a
   subscript, a name one of whose bindings is unknown). A method of a value
   (`n.bit_length()`) is the value's own and is not. `getattr`/`hasattr` on
-  Triton's own module object, however aliased, is not a read; a module merely
+  Triton's own module object, however aliased, is not a read, even if the
+  alias is rebound to an ordinary builtin (`reader = min`); a module merely
   named like Triton's is.
 
 A compile keeps Triton's identity, and shares Triton's binary, only when its
@@ -419,13 +420,19 @@ as different. Otherwise intj compiles the IR it built, once, under its own
 identity.
 
 Known limitations:
-- **Concurrent writers of Triton's disk cache.** Triton writes a cache group
-  file by file. Two processes compiling under one key at once (native Triton or
-  intj, in any mix, with inputs Triton's key does not tell apart, such as the
-  constexprs `7` and `"7"`) can leave one compile's frontend IR beside another's
-  binary. intj checks the recorded frontend IR, not which compile wrote the
-  binary, so it can load such a group's binary. Sequential compiles are not
-  affected.
+- **Triton's disk cache groups.** Triton's key does not tell some inputs apart,
+  such as the constexprs `7` and `"7"`, and Triton writes a cache group file by
+  file. intj compares the frontend IR a group records, not which compile wrote
+  the binary beside it, so it can load another compile's binary:
+  - from concurrent writers under one key (native Triton or intj, in any mix),
+    which can leave one compile's frontend IR beside another's binary;
+  - from a writer interrupted after it recorded its frontend IR, which leaves
+    that IR beside the binary an earlier compile stored.
+
+  Native Triton checks no record: after intj compiled `"7"`, a native compile
+  with `7` loads that binary, as it does after a native compile with `"7"`. An
+  intj reader of a complete group from other IR compiles its own. A private
+  `TRITON_CACHE_DIR` avoids all three cases.
 - **Reads intj cannot resolve statically.** The checks above follow names,
   module attributes and `getattr`/`hasattr` calls codegen makes, and the names a
   `triton.constexpr_function` uses. A read they cannot see is neither refused

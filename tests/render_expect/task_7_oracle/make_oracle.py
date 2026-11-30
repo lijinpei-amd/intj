@@ -64,6 +64,7 @@ SELECT = (
     " or test_jit_data_from_any_origin or test_two_intj_writers_never_mix"
     " or test_a_pure_constexpr_method or test_a_plain_string_constexpr"
     " or test_native_triton_s_group_at_another or test_a_native_key_override"
+    " or test_a_rebound_lookup_alias"
 )
 
 
@@ -1805,6 +1806,30 @@ def test_a_native_key_override_reaches_intj_s_compile(tmp_path, monkeypatch):
     """The Task 7 test's one intj launch, on Task 6."""
     module = _r19_ordinary(tmp_path, monkeypatch)
     _r19_launch(module.store)
+
+
+# Task 7 render oracle (Round 20) -----------------------------------------------
+_R20_REBOUND = """
+import triton
+import triton.language as tl
+
+@triton.constexpr_function
+def select_type():
+    reader = getattr
+    dtype = reader(tl, "int32")
+    reader = min
+    return dtype
+
+@triton.jit
+def rebound_store(out):
+    tl.store(out, tl.full((), 7, select_type()))
+"""
+
+
+def test_a_rebound_lookup_alias_needs_no_promise(tmp_path, monkeypatch):
+    """The Task 7 test's one intj launch, on Task 6 (its check renders nothing)."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "intj"))
+    _r19_launch(_oracle_module(tmp_path / "k.py", _R20_REBOUND).rebound_store)
 ''',
     )
 
