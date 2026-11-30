@@ -654,7 +654,7 @@ The invariant intj must not break is:
 > inputs have the same signature, constexpr values, and specialization attributes
 
 A coarser key does not crash — it launches, say, a `tt.divisibility = 16` binary on an
-unaligned pointer. `tests/test_launcher.py::test_spec_key_is_never_coarser_than_triton`
+unaligned pointer. `tests/test_launcher_parity.py::test_spec_key_is_never_coarser_than_triton`
 checks it directly through the launcher's `k.__self__.spec_key(device, *args)` debug
 entry point, and every GPU cache miss rejects a key whose `CompilerInput` (the
 final annotated signature, tagged constexpr values and attributes) differs from
@@ -673,7 +673,7 @@ not a hash: Triton lists no entry for a Triton-typed integer (`n: int`,
 `n: tl.int32`) equal to 1 or a bool, and an empty one for other values not
 divisible by 16. These compile alike, so intj keys them together, and the
 first to miss decides which of Triton's hashes the binary has.
-`tests/test_launcher.py::test_compiled_kernel_hash_matches_triton_launch`
+`tests/test_launcher_parity.py::test_compiled_kernel_hash_matches_triton_launch`
 and `test_ast_source_hashes_as_triton_launch` check this.
 
 ## Launch benchmark

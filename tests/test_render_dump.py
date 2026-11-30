@@ -218,6 +218,65 @@ def test_capture_sees_every_resolution_cold_and_warm(tmp_path):
         assert render_dump.lines(first / name) == render_dump.lines(second / name)
 
 
+_HOME = """
+import triton
+from intj import make_launcher
+
+@triton.jit
+def home_kernel(x, n):
+    pass
+
+def test_here():
+    make_launcher(home_kernel, no_gpu=True)(0, 0, 1, 0, 1)
+"""
+
+_MOVED = """
+import pytest
+from intj import make_launcher
+from test_home import home_kernel
+
+RENDER_DUMP_FILE = "test_home.py"
+
+@pytest.fixture(scope="module")
+def built():
+    make_launcher(home_kernel, no_gpu=True)(0, 0, 1, 0, 1)
+
+def test_moved(built):
+    make_launcher(home_kernel, no_gpu=True)(0, 0, 1, 0, 1)
+"""
+
+
+def test_a_moved_test_keeps_its_render_names(tmp_path):
+    """A module setting `RENDER_DUMP_FILE` has its tests' and its module-scoped
+    fixtures' renders named under that file."""
+    if importlib.util.find_spec("triton") is None:
+        pytest.skip("triton is not installed")
+    work, out = tmp_path / "work", tmp_path / "out"
+    work.mkdir()
+    (work / "test_home.py").write_text(_HOME)
+    (work / "test_moved.py").write_text(_MOVED)
+    env = {
+        **{k: v for k, v in os.environ.items() if not k.startswith("INTJ_RENDER_DUMP")},
+        "INTJ_RENDER_DUMP": str(out),
+        "PYTHONPATH": os.pathsep.join([str(PACKAGE_PARENT), str(TESTS), str(work)]),
+        "TRITON_HOME": str(tmp_path / "triton-home"),
+    }
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "render_dump"]
+        + ["test_home.py", "test_moved.py"],
+        cwd=work,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert sorted(p.name for p in out.iterdir()) == [
+        "test_home.py_built__home_kernel__0.c",
+        "test_home.py_test_here__home_kernel__0.c",
+        "test_home.py_test_moved__home_kernel__0.c",
+    ]
+
+
 def _write(directory, name, *lines):
     directory.mkdir(exist_ok=True)
     (directory / name).write_text("".join(f"{line}\n" for line in lines))

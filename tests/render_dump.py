@@ -15,7 +15,9 @@ render is written to `<dir>/<id>__<kernel>__<n>.c`:
 
 `<id>` is the test's node id, or, for a fixture broader than one test,
 `<scope node id>::<fixture>[<param id>]`, so it does not depend on which test
-first requested it.
+first requested it. A test module that sets `RENDER_DUMP_FILE = "x.py"` has
+its ids read under that file of its directory: tests moved out of `x.py` keep
+their renders' names.
 
 `python tests/render_dump.py OLD NEW` compares two dumps, with blank lines
 dropped and driver paths in `intj_dlopen("...")` normalized: `same`,
@@ -257,10 +259,21 @@ def _hookimpl(**kwargs: Any) -> Any:
     return pytest.hookimpl(**kwargs)
 
 
+def _render_id(node: Any) -> str:
+    # the node's id, with its file read as the one its module names, if any
+    nodeid: str = node.nodeid
+    home = getattr(getattr(node, "module", None), "RENDER_DUMP_FILE", None)
+    if isinstance(home, str):  # a file name in the same directory
+        path, sep, rest = nodeid.partition("::")
+        directory = path.rpartition("/")[0]
+        nodeid = (f"{directory}/" if directory else "") + home + sep + rest
+    return nodeid
+
+
 @_hookimpl(tryfirst=True)
 def pytest_runtest_setup(item: Any) -> None:
     if _state is not None:
-        _state.test = _sanitize(item.nodeid)
+        _state.test = _sanitize(_render_id(item))
 
 
 @_hookimpl(hookwrapper=True)
@@ -268,7 +281,7 @@ def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
     if _state is None or fixturedef.scope == "function":
         yield
         return
-    name = f"{request.node.nodeid}::{fixturedef.argname}"
+    name = f"{_render_id(request.node)}::{fixturedef.argname}"
     if hasattr(request, "param"):
         ids = fixturedef.ids
         if callable(ids):
