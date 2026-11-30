@@ -611,10 +611,11 @@ def _inline(
 
 
 def _is_arg_class(value: object) -> bool:
-    # `Arg` or a subclass, read from the class's own MRO slot: no metaclass runs
+    # `Arg` or a subclass, read from the class's own MRO slot and compared by
+    # identity: no metaclass code runs
     if not issubclass(type(value), type):
         return False
-    return Arg in type.__dict__["__mro__"].__get__(value, type)
+    return any(entry is Arg for entry in type.__dict__["__mro__"].__get__(value, type))
 
 
 def resolve_annotations(

@@ -17,6 +17,7 @@ from . import _imports
 from . import backend as backends
 from . import compile_options
 from .errors import UnsupportedKernel
+from .kernel_view import verified
 from .render.key import Param
 from .specialization import CompilerInput, compiler_input
 
@@ -44,12 +45,17 @@ def triton_load(
     src = source.ast_source(jit_func)
     # what the frontend runs with before Triton's cache lookup (`src.hash()`)
     src.intj_frontend = (target, canonical_options.__dict__)
+
     # through the module, so a patched `triton.compiler.compile` is the one called
-    kernel = _imports.triton.compiler.compile(
-        src,
-        target=target,
-        options=canonical_options.__dict__,
-    )
+    def compile_src() -> CompiledKernel:
+        return _imports.triton.compiler.compile(
+            src,
+            target=target,
+            options=canonical_options.__dict__,
+        )
+
+    # a cached binary built from other IR than intj's frontend's is not used
+    kernel = verified(src, compile_src(), compile_src)
     kernel._init_handles()
     return kernel
 

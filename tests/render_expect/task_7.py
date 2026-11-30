@@ -272,6 +272,51 @@ ADDED = (
         f"tests_test_launcher_object.py_test_the_layout_flag_reaches_only_a_compiler_that_takes_it_{cxx}___k__sub0_0.c"
         for cxx in ("g", "clang")
     ),
+    # Round 16: constexpr values, JIT selectors, constexpr-function reads, JIT
+    # objects in one launcher, one read classification, the cache-hit check
+    *(
+        f"{_L}a_constexpr_callee_s_noinline_is_keyed_however_codegen_uses_it_{case}-{first}___{store}__{n}.c"
+        for case, store in (
+            ("read-not-called", "noinline_value_store"),
+            ("walked-and-passed", "walked_and_passed_store"),
+        )
+        for first in (0, 1)
+        for n in range(4)
+    ),
+    *(
+        f"{_L}{test}_{first}___{store}__{n}.c"
+        for test, store in (
+            ("a_jit_function_getattr_selects_is_in_the_identity", "selector_is_store"),
+            (
+                "a_constexpr_function_s_dynamic_read_meets_the_policy",
+                "constexpr_read_store",
+            ),
+        )
+        for first in (0, 1)
+        for n in range(4)
+    ),
+    *(
+        f"{_L}one_launcher_tells_same_source_helpers_apart__{store}__0.c"
+        for store in ("passed_default_store", "identity_store")
+    ),
+    *(
+        f"{_L}dot_builtin_and_default_reads_agree_{store}-{outcome}___{store}__0.c"
+        for store, outcome in (
+            ("none_getattr_store", "refused"),
+            ("none_default_store", 1),
+            ("class_getattr_store", 5),
+            ("class_dot_store", 5),
+            ("class_default_store", 5),
+        )
+    ),
+    f"{_L}a_supported_tuple_read_through_getattr_is_admitted__nested_tuple_store__0.c",
+    f"{_L}a_presence_test_does_not_hide_a_value_read__presence_then_value_store__0.c",
+    f"{_L}starred_builtin_arguments_expand_as_triton_expands_them__starred_getattr_store__0.c",
+    *(
+        f"{_L}a_cached_binary_is_used_only_for_the_ir_it_was_built_from_{first}___imported_getattr_store__{n}.c"
+        for first in (0, 1)
+        for n in range(2)
+    ),
 )
 
 #: renders whose parent test now draws other annotations (Step 4's `_SPECS`)

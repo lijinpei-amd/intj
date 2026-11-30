@@ -524,6 +524,12 @@ def _check_kernel(
             "pass them as arguments instead, or promise they never change with "
             "assume_constant_globals=True"
         )
+    views = getattr(jit_func, "intj_views", None)
+    if views is not None and not assume_constant_globals:
+        from .kernel_view import _dynamic_message, dynamic_constexpr_reads  # pyright: ignore[reportPrivateUsage]  # one refusal text
+
+        for name, reads in dynamic_constexpr_reads(views):
+            raise UnsupportedKernel(_dynamic_message(name, reads))
     for key in FORBIDDEN_OPTIONS:
         if key in options:
             raise UnsupportedKernel(f"intj: option {key!r} is not allowed")

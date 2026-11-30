@@ -53,6 +53,11 @@ SELECT = (
     " or test_a_selector_codegen_reads or test_each_module_owner_meets"
     " or test_a_constexpr_callee_s_noinline or test_a_default_reads_globals_as_triton"
     " or test_each_value_a_getattr_default_binds or test_the_layout_flag_reaches"
+    " or test_a_constexpr_callee_s_noinline_is_keyed or test_a_jit_function_getattr_selects"
+    " or test_a_constexpr_function_s_dynamic_read or test_one_launcher_tells_same_source"
+    " or test_dot_builtin_and_default_reads_agree or test_a_supported_tuple_read"
+    " or test_a_presence_test_does_not_hide or test_starred_builtin_arguments"
+    " or test_a_cached_binary_is_used_only"
 )
 
 
@@ -1177,6 +1182,293 @@ def test_each_value_a_getattr_default_binds_gets_its_binary(tmp_path, monkeypatc
         for m in modules * 2
     ]
     _r15_launches(tmp_path, monkeypatch, calls)
+
+
+
+# Task 7 render oracle (Round 16) -----------------------------------------------
+_R16_CONSTEXPR_VALUES = """
+import types
+import triton
+import triton.language as tl
+
+def make(noinline):
+    @triton.jit(noinline=noinline)
+    def helper(v):
+        return v * 5
+    return helper
+
+inlined, outlined = make(False), make(True)
+cfg = types.ModuleType("cfg")
+
+@triton.jit
+def noinline_value_store(out, FN: tl.constexpr):
+    tl.store(out, 19 if FN.noinline else 7)
+
+@triton.jit
+def walked_and_passed_store(out, FN: tl.constexpr):
+    if False:
+        outlined(3)  # dead, but the walk visits the outlined helper
+    tl.store(out, FN(3))
+
+@triton.jit
+def selector_is_store(out, FN: tl.constexpr):
+    tl.store(out, 19 if getattr(cfg, "F") is FN else 7)
+"""
+
+_R16_CONSTEXPR_FUNCTION_READ = """
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = 0
+
+@triton.constexpr_function
+def read():
+    return getattr(cfg, "G")
+
+@triton.jit
+def constexpr_read_store(out):
+    tl.store(out, read())
+"""
+
+_R16_DEFAULTED_HELPER = """
+import os
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = int(os.environ.get("INTJ_TEST_G", "0"))
+
+@triton.jit
+def helper(v, n: tl.constexpr = cfg.G):
+    return v + n
+"""
+
+_R16_PASSING_ROOT = """
+import triton
+import triton.language as tl
+
+first = None
+
+@triton.jit
+def passed_default_store(out, FN: tl.constexpr):
+    tl.store(out, FN(3))
+
+@triton.jit
+def identity_store(out, FN: tl.constexpr):
+    tl.store(out, 19 if FN is first else 7)
+"""
+
+_R16_READ_POLICY = """
+import types
+import triton
+import triton.language as tl
+
+class K:
+    V = 5
+
+cfg = types.ModuleType("cfg")
+cfg.N = None
+cfg.K = K
+cfg.T = (19, (7, 4))
+cfg.FLAG = True
+setattr(cfg, "?FLAG", [1, 2])
+
+@triton.jit
+def none_getattr_store(out):
+    tl.store(out, 1 if getattr(cfg, "N") is None else 2)
+
+@triton.jit
+def none_dot_store(out):
+    tl.store(out, 1 if cfg.N is None else 2)
+
+@triton.jit
+def none_default(v, n: tl.constexpr = cfg.N):
+    return v + (1 if n is None else 2)
+
+@triton.jit
+def none_default_store(out):
+    tl.store(out, none_default(0))
+
+@triton.jit
+def class_getattr_store(out):
+    tl.store(out, getattr(cfg, "K").V)
+
+@triton.jit
+def class_dot_store(out):
+    tl.store(out, cfg.K.V)
+
+@triton.jit
+def class_default(v, k: tl.constexpr = cfg.K):
+    return v + k.V
+
+@triton.jit
+def class_default_store(out):
+    tl.store(out, class_default(0))
+
+@triton.jit
+def nested_tuple_store(out):
+    tl.store(out, getattr(cfg, "T")[1][0])
+
+@triton.jit
+def presence_then_value_store(out):
+    tl.store(out, (1 if hasattr(cfg, "FLAG") else 0) + len(getattr(cfg, "?FLAG")))
+
+@triton.jit
+def starred_getattr_store(out):
+    tl.store(out, getattr(*"ab", 4))
+"""
+
+
+def _r16_launch_all(tmp_path, monkeypatch, calls):
+    """Each call once, in its own cache directory: one module resolution each."""
+    for i, call in enumerate(calls):
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / f"r16cache{i}"))
+        _first_call(call)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize(
+    "store,expected",
+    [("noinline_value_store", [7, 19]), ("walked_and_passed_store", [15, 15])],
+    ids=["read-not-called", "walked-and-passed"],
+)
+def test_a_constexpr_callee_s_noinline_is_keyed_however_codegen_uses_it(
+    tmp_path, monkeypatch, store, expected, first
+):
+    """The Task 7 test's four launches, on Task 6."""
+    module = _oracle_module(tmp_path / "same_source.py", _R16_CONSTEXPR_VALUES)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    calls = [
+        lambda fn=fn: make_launcher(getattr(module, store), return_compiled=True)(
+            *_gpu_controls(), out, fn
+        )
+        for fn in (module.inlined, module.outlined) * 2
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_jit_function_getattr_selects_is_in_the_identity(tmp_path, monkeypatch, first):
+    """The Task 7 test's four launches, on Task 6."""
+    modules = [_oracle_module(tmp_path / "same_source.py", _R16_CONSTEXPR_VALUES) for _ in range(2)]
+    modules[0].cfg.F, modules[1].cfg.F = modules[0].inlined, modules[1].outlined
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    calls = [
+        lambda m=m: make_launcher(m.selector_is_store, return_compiled=True)(
+            *_gpu_controls(), out, m.inlined
+        )
+        for m in modules * 2
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_constexpr_function_s_dynamic_read_meets_the_policy(
+    tmp_path, monkeypatch, first
+):
+    """The Task 7 test's four promise launches, on Task 6 (its check builds nothing)."""
+    modules = [_oracle_module(tmp_path / "same_source.py", _R16_CONSTEXPR_FUNCTION_READ) for _ in range(2)]
+    for module, value in zip(modules, (7, 19)):
+        module.cfg.G = value
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    calls = [
+        lambda m=m: make_launcher(
+            m.constexpr_read_store, assume_constant_globals=True, return_compiled=True
+        )(*_gpu_controls(), out)
+        for m in modules * 2
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
+
+
+def test_one_launcher_tells_same_source_helpers_apart(tmp_path, monkeypatch):
+    """The Task 7 test's two launchers, each given both helpers, on Task 6."""
+    helpers = []
+    for value in (4, 9):
+        monkeypatch.setenv("INTJ_TEST_G", str(value))
+        helpers.append(_oracle_module(tmp_path / "same_source.py", _R16_DEFAULTED_HELPER).helper)
+    (tmp_path / "root").mkdir()
+    root = _oracle_module(tmp_path / "root" / "root.py", _R16_PASSING_ROOT)
+    root.first = helpers[0]
+    for store in ("passed_default_store", "identity_store"):
+        launch = make_launcher(getattr(root, store))
+        for helper in helpers:
+            out = torch.zeros(1, dtype=torch.int32, device="cuda")
+            _first_call(lambda: launch(*_gpu_controls(), out, helper))
+
+
+@pytest.mark.parametrize(
+    "store,outcome",
+    [
+        ("none_getattr_store", "refused"),
+        ("none_dot_store", "refused at check"),
+        ("none_default_store", 1),
+        ("class_getattr_store", 5),
+        ("class_dot_store", 5),
+        ("class_default_store", 5),
+    ],
+)
+def test_dot_builtin_and_default_reads_agree(tmp_path, store, outcome):
+    """The Task 7 test's one launch (none at a refusing check), on Task 6; Task 6's
+    walk refuses a class global, so its launch makes the promise."""
+    if outcome == "refused at check":
+        return
+    module = _oracle_module(tmp_path / "same_source.py", _R16_READ_POLICY)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    promise = store == "class_dot_store"
+    _first_call(
+        lambda: make_launcher(getattr(module, store), assume_constant_globals=promise)(
+            *_gpu_controls(), out
+        )
+    )
+
+
+def test_a_supported_tuple_read_through_getattr_is_admitted(tmp_path):
+    """The Task 7 test's one launch, on Task 6."""
+    module = _oracle_module(tmp_path / "same_source.py", _R16_READ_POLICY)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _first_call(
+        lambda: make_launcher(module.nested_tuple_store, assume_constant_globals=True)(
+            *_gpu_controls(), out
+        )
+    )
+
+
+def test_a_presence_test_does_not_hide_a_value_read(tmp_path):
+    """The Task 7 test's one launch, on Task 6."""
+    module = _oracle_module(tmp_path / "same_source.py", _R16_READ_POLICY)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _first_call(
+        lambda: make_launcher(module.presence_then_value_store, assume_constant_globals=True)(
+            *_gpu_controls(), out
+        )
+    )
+
+
+def test_starred_builtin_arguments_expand_as_triton_expands_them(tmp_path, monkeypatch):
+    """The Task 7 test's one launch, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _oracle_module(tmp_path / "same_source.py", _R16_READ_POLICY)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _first_call(lambda: make_launcher(module.starred_getattr_store)(*_gpu_controls(), out))
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_cached_binary_is_used_only_for_the_ir_it_was_built_from(
+    tmp_path, monkeypatch, first
+):
+    """The Task 7 test's two promise launches, on Task 6."""
+    modules = _r15_imports(tmp_path, monkeypatch, _R15_IMPORTED_GETATTR, (4, 5))
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    calls = [
+        lambda m=m: make_launcher(
+            m.imported_getattr_store, assume_constant_globals=True, return_compiled=True
+        )(*_gpu_controls(), out)
+        for m in modules
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
 
 
 def test_a_late_callee_meets_triton_s_own_check(tmp_path, monkeypatch):

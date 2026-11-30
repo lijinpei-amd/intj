@@ -223,6 +223,9 @@ class CompilerInput:
     bare: tuple[tuple[int, ...], ...] = dataclasses.field(
         default=(), compare=False, hash=False
     )
+    #: each JIT constant's object identity, kept alive by `values`: two
+    #: same-source functions can still compile differently
+    objects: tuple[tuple[tuple[int, ...], int], ...] = ()
 
     def ast_source(self, jit_func: JitFunction) -> Any:
         """Returns the triton `ASTSource` (`GluonASTSource` for Gluon) to compile.
@@ -407,8 +410,18 @@ def compiler_input(
             jit_func.params[param.index], annotation, ty, value
         ):
             bare.append(path)
+    objects = tuple(
+        (path, id(value))
+        for path, value in values
+        if isinstance(value, _imports.JITFunction)
+    )
     return CompilerInput(
-        tuple(signature), tuple(constants), tuple(attrs), tuple(values), tuple(bare)
+        tuple(signature),
+        tuple(constants),
+        tuple(attrs),
+        tuple(values),
+        tuple(bare),
+        objects,
     )
 
 

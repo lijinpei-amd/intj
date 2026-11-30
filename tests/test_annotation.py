@@ -1206,6 +1206,46 @@ def test_an_inline_arg_subclass_is_refused(tmp_path, future, hint):
             intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
 
 
+_METACLASS_ARG = (
+    "import intj\nimport triton\n\n"
+    "class Meta(type):\n"
+    "    def __eq__(cls, other):\n"
+    "        raise RuntimeError('a metaclass __eq__ ran')\n"
+    "    __hash__ = type.__hash__\n\n"
+    "class UserArg(intj.Arg, metaclass=Meta):\n    pass\n\n"
+)
+
+
+def test_an_inline_arg_subclass_check_runs_no_metaclass_code(tmp_path):
+    """The MRO is compared by identity, so a raising `__eq__` never runs."""
+    kernel = kernel_from_source(
+        tmp_path,
+        _METACLASS_ARG
+        + "@triton.jit\ndef kernel(x: 'UserArg(value=\"constexpr\")', y):\n    pass\n",
+    )
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+        _check(kernel)
+    with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+        intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
+
+
+def test_a_constexpr_function_s_dynamic_read_is_refused_at_check(tmp_path):
+    """`getattr(cfg, "G")` in a constexpr function: refused at `check()`; a read
+    of a Triton module (`getattr(tl, "int32")`) is not."""
+    source = (
+        "import types\nimport triton\nimport triton.language as tl\n\n"
+        "cfg = types.ModuleType('cfg')\ncfg.G = 7\n\n"
+        "@triton.constexpr_function\ndef read():\n    return getattr(cfg, 'G')\n\n"
+        "@triton.constexpr_function\ndef dtype():\n    return getattr(tl, 'int32')\n\n"
+        "@triton.jit\ndef kernel(x, o):\n    tl.store(o, read() + x)\n\n"
+        "@triton.jit\ndef typed(x, o):\n    tl.store(o, x.to(dtype()))\n"
+    )
+    kernel = kernel_from_source(tmp_path, source)
+    with pytest.raises(UnsupportedKernel, match=r"read.*getattr\(cfg"):
+        _check(kernel)
+    _check(kernel.fn.__globals__["typed"])
+
+
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
     """The hint is ignored on every parameter kind; the kind is then refused."""
     kernel = kernel_from_source(
