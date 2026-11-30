@@ -39,9 +39,9 @@ Per-round medians (ns):
 **Not all unwaived intj rows are in band:** readme decode static_compile.
 
 **Persistence.** Develop's third `--readme` round put decode at 146.81 ns, 10 ns
-below its other two, which lowered develop's median. The rendered launcher
-modules are byte-identical to those of `d0a57dc`, whose clean run gave +1.50 ns:
-the Round 18 render capture equals Round 17's for every earlier render. A second
+below its other two, which lowered develop's median. The `--readme` launcher
+module that decode times is byte-identical to that of `d0a57dc`, whose clean run
+gave +1.50 ns; the `--last-key` modules differ as whole files. A second
 run of this product under the same conditions, index 1
 ([`2026-11-30_simplified-ab_1_1db08c0.md`](2026-11-30_simplified-ab_1_1db08c0.md)),
 puts decode at +2.23 ns against a 3.17 ns band, with every unwaived row in band.
