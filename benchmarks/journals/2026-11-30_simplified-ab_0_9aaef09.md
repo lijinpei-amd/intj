@@ -56,6 +56,30 @@ per side): develop round 1: 2.80 s; develop round 2: 0.01 s; develop round 3: 0.
   the busy GPU, and the Triton control row moved by +877 ns too, with one candidate
   round at 12.0 µs. A clean rerun waits for an idle GPU (`r14_wait_then_ab.sh`).
 
+## Ruling (project owner, 2026-11-30)
+
+Recorded in the run's goal tracker, verbatim:
+
+> The project owner accepts these two rows' deviation from `develop`, slower or faster,
+> as code-layout variance. [...] keep `9aaef09` (`-freorder-blocks-algorithm=simple` in
+> `digest_flags`); it removes the placement sensitivity rather than tuning around it,
+> and is accepted. Make no further code-generation or build-flag changes to land either
+> row. Record their measured deltas, `9aaef09`, and this ruling in the Task 8 journal.
+> Every other row stays held to the band.
+
+The two rows it covers, `--last-key` 32 repeat and 32 alternate, `9aaef09` − develop
+(ns):
+
+| measurement | 32 repeat | 32 alternate |
+|---|---:|---:|
+| this A/B (3 rounds, default build) | −2.11 (band 2.65) | −8.41 (band 2.88) |
+| codegen journal, default build (3 rounds) | −0.54 (band 2.63) | −4.99 (band 2.82) |
+| codegen journal, median over 16 placements | −2.79 (band 2.69) | −7.97 (band 2.89) |
+| before `9aaef09` (`f1e460a` A/B / bisect) | +3.26 / +2.89 | +1.37 / +1.78 |
+
+Every other row stays held to the band. In this run the four other `--last-key` rows,
+decode and `grid=(0,)` intj are in band. `grid=(1,)` intj still needs the clean rerun.
+
 ## Environment
 
 - Baseline: `develop` `376e6ca` (`git archive develop`); candidate: `simplified`
