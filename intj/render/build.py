@@ -363,6 +363,13 @@ def digest_flags(key: RenderKey) -> dict[str, Any]:
             # this wins.  torch >= 2.14 needs c++20 to compile warning-clean.
             "-std=c++20",
             "-fvisibility=hidden",
+            # Blocks in source order, not GCC's default trace layout. That gave
+            # the 32-argument decode a 4.3 KB run with no taken branch, which the
+            # front end decoded the slow way after any uop-cache miss: a launch
+            # cost that moved ~12 ns with placement alone. Source order keeps the
+            # 32-argument rows within 2.4 ns across 16 placements
+            # (benchmarks/journals/2026-11-30_simplified-codegen_0_*.md).
+            "-freorder-blocks-algorithm=simple",
             _headers_flag(key),
             f"-D_GLIBCXX_USE_CXX11_ABI={key.cxx_abi}",
             *(f"-Wl,-rpath,{d}" for d in libs),

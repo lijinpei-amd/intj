@@ -3612,6 +3612,8 @@ def test_render_key_tracks_the_cxx_compiler(scalar_kernel, monkeypatch):
     assert keys[0].compiler == compiler_identity("c++")
     assert keys[0].intj_sources == render_module.intj_sources()
     assert "-fvisibility=hidden" in keys[0].build_flags
+    # the block layout the launch path's measurements rely on is keyed too
+    assert "-freorder-blocks-algorithm=simple" in keys[0].build_flags
 
 
 _GRID_CPP = (
