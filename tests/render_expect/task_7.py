@@ -317,6 +317,36 @@ ADDED = (
         for first in (0, 1)
         for n in range(2)
     ),
+    # Round 17: real builtins, every getattr invocation, MLIR-compared IR, a
+    # path-only match, competing writers, the retry's prepared IR
+    *(
+        f"{_L}a_kernel_sees_the_real_builtins_{store}-{first}___{store}__0.c"
+        for store in ("module_name_store", "identity_store")
+        for first in ("intj", "native")
+    ),
+    *(
+        f"{_L}every_invocation_of_getattr_meets_the_policy_{store}___{store}__{n}.c"
+        for store in ("held_store", "qualified_store", "string_key_store")
+        for n in range(9)
+    ),
+    *(
+        f"{_L}ir_that_differs_only_inside_a_string_is_other_ir_{first}-{kind}___say_store__{n}.c"
+        for first in (0, 1)
+        for kind, count in (("classified", 4), ("forced-native", 2))
+        for n in range(count)
+    ),
+    *(
+        f"{_L}the_same_kernel_from_another_path_reuses_triton_s_binary__passed_store__{n}.c"
+        for n in range(2)
+    ),
+    *(
+        f"{_L}competing_writers_never_mix_one_group__identity_store__{n}.c"
+        for n in range(3)
+    ),
+    *(
+        f"{_L}a_retry_lowers_the_ir_its_identity_fingerprints__read_store__{n}.c"
+        for n in range(2)
+    ),
 )
 
 #: renders whose parent test now draws other annotations (Step 4's `_SPECS`)

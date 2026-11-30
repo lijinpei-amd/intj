@@ -58,6 +58,9 @@ SELECT = (
     " or test_dot_builtin_and_default_reads_agree or test_a_supported_tuple_read"
     " or test_a_presence_test_does_not_hide or test_starred_builtin_arguments"
     " or test_a_cached_binary_is_used_only"
+    " or test_a_kernel_sees_the_real_builtins or test_every_invocation_of_getattr"
+    " or test_ir_that_differs_only_inside_a_string or test_the_same_kernel_from_another_path"
+    " or test_competing_writers_never_mix or test_a_retry_lowers_the_ir"
 )
 
 
@@ -1479,6 +1482,174 @@ def test_a_late_callee_meets_triton_s_own_check(tmp_path, monkeypatch):
     launch = make_launcher(module.late_optional_store)
     for _ in range(2):
         _first_call(lambda: launch(*_gpu_controls(), out))
+
+
+# Task 7 render oracle (Round 17) -----------------------------------------------
+_R17_NATIVE_BUILTINS = """
+import builtins
+import os
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = int(os.environ.get("INTJ_TEST_G", "19"))
+cfg.GET = builtins.getattr
+
+class Key(str):
+    def __new__(cls):
+        return str.__new__(cls, "G")
+
+cfg.Key = Key
+
+@triton.jit
+def module_name_store(out):
+    tl.store(out, 19 if getattr.__module__ == "builtins" else 7)
+
+@triton.jit
+def identity_store(out):
+    tl.store(out, 19 if getattr is getattr(builtins, "getattr") else 7)
+
+@triton.jit
+def held_store(out):
+    tl.store(out, getattr(cfg, "GET")(cfg, "G"))
+
+@triton.jit
+def qualified_store(out):
+    tl.store(out, getattr(builtins, "getattr")(cfg, "G"))
+
+@triton.jit
+def string_key_store(out):
+    tl.store(out, getattr(cfg, cfg.Key()))
+"""
+
+_R17_ASSEMBLY = """
+import triton
+import triton.language as tl
+
+def make():
+    @triton.jit
+    def helper(v):
+        return v + 1
+    return helper
+
+first, other = make(), make()
+
+@triton.jit
+def say_store(out, FN: tl.constexpr):
+    if FN is first:
+        val = tl.inline_asm_elementwise(
+            '.set " loc(first)", 7\\\\n.set " loc(other)", 19\\\\nv_mov_b32 $0, " loc(first)"',
+            constraints="=v", args=(), dtype=tl.int32, is_pure=True, pack=1)
+    else:
+        val = tl.inline_asm_elementwise(
+            '.set " loc(first)", 7\\\\n.set " loc(other)", 19\\\\nv_mov_b32 $0, " loc(other)"',
+            constraints="=v", args=(), dtype=tl.int32, is_pure=True, pack=1)
+    tl.store(out, val)
+
+@triton.jit
+def identity_store(out, FN: tl.constexpr):
+    tl.store(out, 19 if FN is first else 7)
+"""
+
+_R17_RETRIED = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def read_store(out):
+    tl.store(out, getattr(cfg, "G"))
+"""
+
+
+@pytest.mark.parametrize("first", ["intj", "native"])
+@pytest.mark.parametrize("store", ["module_name_store", "identity_store"])
+def test_a_kernel_sees_the_real_builtins(tmp_path, monkeypatch, store, first):
+    """The Task 7 test's one intj launch, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _oracle_module(tmp_path / "same_source.py", _R17_NATIVE_BUILTINS)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _first_call(
+        lambda: make_launcher(getattr(module, store), return_compiled=True)(
+            *_gpu_controls(), out
+        )
+    )
+
+
+@pytest.mark.parametrize("store", ["held_store", "qualified_store", "string_key_store"])
+def test_every_invocation_of_getattr_meets_the_policy(tmp_path, monkeypatch, store):
+    """The Task 7 test's refused launch, then its eight promise launches in the
+    order `_one_cache_then_cold` makes them for first=0 and first=1, on Task 6."""
+    modules = _r15_imports(tmp_path, monkeypatch, _R17_NATIVE_BUILTINS, (4, 5))
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    _first_call(lambda: make_launcher(getattr(modules[0], store))(*_gpu_controls(), out))
+    calls = [
+        lambda m=modules[i]: make_launcher(
+            getattr(m, store), assume_constant_globals=True, return_compiled=True
+        )(*_gpu_controls(), out)
+        for i in (0, 1, 0, 1, 1, 0, 0, 1)
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["classified", "forced-native"])
+@pytest.mark.parametrize("first", [0, 1])
+def test_ir_that_differs_only_inside_a_string_is_other_ir(
+    tmp_path, monkeypatch, first, native
+):
+    """The Task 7 test's launches, two warm then (classified) two cold, on Task 6."""
+    if not torch.version.hip:
+        pytest.skip("the inline assembly is AMDGPU's")
+    module = _oracle_module(tmp_path / "same_source.py", _R17_ASSEMBLY)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    fns = (module.first, module.other)
+    order = (first, 1 - first) + (() if native else (0, 1))
+    calls = [
+        lambda fn=fns[i]: make_launcher(module.say_store, return_compiled=True)(
+            *_gpu_controls(), out, fn
+        )
+        for i in order
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
+
+
+def test_the_same_kernel_from_another_path_reuses_triton_s_binary(tmp_path, monkeypatch):
+    """The Task 7 test's two launches, one per path, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for directory in ("a", "b"):
+        (tmp_path / directory).mkdir()
+        module = _oracle_module(tmp_path / directory / "k.py", _R15_CONSTEXPR_CALLEE)
+        _first_call(
+            lambda: make_launcher(module.passed_store, return_compiled=True)(
+                *_gpu_controls(), out, module.inlined
+            )
+        )
+
+
+def test_competing_writers_never_mix_one_group(tmp_path, monkeypatch):
+    """The Task 7 test's three launches (writer A, writer B inside A's compile, a
+    third), in the order their modules resolve, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _oracle_module(tmp_path / "same_source.py", _R17_ASSEMBLY)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for fn in (module.first, module.other, module.other):
+        _first_call(lambda: make_launcher(module.identity_store)(*_gpu_controls(), out, fn))
+
+
+def test_a_retry_lowers_the_ir_its_identity_fingerprints(tmp_path, monkeypatch):
+    """The Task 7 test's two promise launches, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for value in (10, 19):
+        module = _oracle_module(tmp_path / "same_source.py", _R17_RETRIED)
+        module.cfg = types.ModuleType("cfg")
+        module.cfg.G = value
+        _first_call(
+            lambda: make_launcher(module.read_store, assume_constant_globals=True)(
+                *_gpu_controls(), out
+            )
+        )
 ''',
     )
 

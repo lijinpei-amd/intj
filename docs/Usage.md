@@ -372,11 +372,12 @@ in its disk cache:
   under the promise.
 
 The same compile-time check covers module data the walk cannot see. That
-includes `getattr(cfg, "G")` and `hasattr(cfg, "G")` however `getattr` is bound
-(`from builtins import getattr` included), and `local: tl.constexpr = cfg` then
-`local.G`. Each module object, attribute and operation is checked on its own,
-even if two modules share a name. One classification holds for a dot, a builtin
-and a default alike:
+includes each invocation of `getattr` or `hasattr` on a module, however the
+function was reached (`from builtins import getattr`, `cfg.GET = getattr`, the
+result of another `getattr`), and `local: tl.constexpr = cfg` then `local.G`.
+The kernel itself sees the real builtins, as in Triton. Each module object,
+attribute and operation is checked on its own, even if two modules share a
+name. One classification holds for a dot, a builtin and a default alike:
 - A datum (a number, string, tuple, dtype, `None`, ...) is refused by default:
   a direct `cfg.G` at `check()`, any other read when it compiles. Under
   [`assume_constant_globals`](#assume_constant_globals) it is keyed.
@@ -384,9 +385,13 @@ and a default alike:
   `cfg.K = SomeClass`) is keyed, not refused.
 - A default may read anything, as Triton allows: `n=cfg.G` and
   `n=getattr(cfg, "G")` both work.
-- A `triton.constexpr_function` runs as plain Python. A dynamic read in it
-  (`getattr(cfg, "G")`, `vars(...)`, `x.__dict__`, unless its target is a
-  Triton module) is refused at `check()` by default and keyed under the promise.
+- A `triton.constexpr_function` runs as plain Python. A dynamic read in it is
+  refused at `check()` by default and keyed under the promise. Names resolve as
+  Python resolves them, so `lookup = getattr; lookup(cfg, "G")` is one, as are
+  `getattr(tl, "G")` where `tl` is a local or a parameter, `vars(...)`,
+  `x.__dict__`, and a call through a callee it cannot resolve (a parameter, a
+  subscript). `getattr`/`hasattr` on Triton's own module, however aliased, is
+  not.
 
 A compile keeps Triton's identity, and shares Triton's binary, only when its
 frontend read nothing Triton's key leaves out. Otherwise it gets an identity of
@@ -395,17 +400,19 @@ intj's own that hashes the IR the frontend built, so each call binding,
 Triton's key leaves out:
 - a stripped hint;
 - a function reached as above, or any `tl.constexpr` JIT function with
-  `noinline`;
+  `noinline`, or one used other than by calling it (compared, read, passed on);
 - any global under the promise;
 - a module attribute; a global name holding a function, class or datum; a
   `getattr` or `hasattr` on a module; a call to a Python function; a dynamic
   read in a constexpr function;
 - a callee default written as an expression that does not name Triton.
 
-Whatever the identity, intj uses a binary from Triton's disk cache only if the
-frontend IR Triton recorded with it (`<name>.source`) equals the IR intj's
-frontend built. Otherwise it compiles under its own identity. So an input this
-list misses still never runs a binary built from other IR.
+So every intj compile that writes under Triton's identity lowers the same IR.
+On a hit under that identity, intj uses the binary only if MLIR's parser reads
+the frontend IR Triton recorded with it (`<name>.source`) as the IR intj's
+frontend built, printed without locations. A missing or unreadable record counts
+as different. Otherwise intj compiles the IR it built, once, under its own
+identity.
 
 A `@triton.jit` function passed as a `tl.constexpr` keys the launcher by its
 object: two functions with one source (different bound defaults, or one a

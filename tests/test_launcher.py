@@ -5012,6 +5012,247 @@ def test_a_cached_binary_is_used_only_for_the_ir_it_was_built_from(
     assert [stored[0][0], stored[1][0]] == [4, 5]
 
 
+_NATIVE_BUILTINS = """
+import builtins
+import os
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = int(os.environ.get("INTJ_TEST_G", "19"))
+cfg.GET = builtins.getattr
+
+class Key(str):
+    def __new__(cls):
+        return str.__new__(cls, "G")
+
+cfg.Key = Key
+
+@triton.jit
+def module_name_store(out):
+    tl.store(out, 19 if getattr.__module__ == "builtins" else 7)
+
+@triton.jit
+def identity_store(out):
+    tl.store(out, 19 if getattr is getattr(builtins, "getattr") else 7)
+
+@triton.jit
+def held_store(out):
+    tl.store(out, getattr(cfg, "GET")(cfg, "G"))
+
+@triton.jit
+def qualified_store(out):
+    tl.store(out, getattr(builtins, "getattr")(cfg, "G"))
+
+@triton.jit
+def string_key_store(out):
+    tl.store(out, getattr(cfg, cfg.Key()))
+"""
+
+
+@pytest.mark.parametrize("first", ["intj", "native"])
+@pytest.mark.parametrize("store", ["module_name_store", "identity_store"])
+def test_a_kernel_sees_the_real_builtins(tmp_path, monkeypatch, store, first):
+    """`getattr.__module__` and `getattr is getattr(builtins, "getattr")` store 19,
+    as in native Triton, under Triton's hash, either compiler first on one cache."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    (module,) = _same_file_modules(tmp_path, _NATIVE_BUILTINS, count=1)
+    kernel = getattr(module, store)
+
+    def intj():
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        compiled = make_launcher(kernel, return_compiled=True)(*_gpu_controls(), out)
+        torch.cuda.synchronize()
+        return out.item(), compiled.hash
+
+    def native():
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        compiled = kernel[(1,)](out)
+        torch.cuda.synchronize()
+        return out.item(), compiled.hash
+
+    runs = (intj, native) if first == "intj" else (native, intj)
+    results = [run() for run in runs]
+    assert results[0] == results[1]
+    assert results[0][0] == 19
+
+
+@pytest.mark.parametrize("store", ["held_store", "qualified_store", "string_key_store"])
+def test_every_invocation_of_getattr_meets_the_policy(tmp_path, monkeypatch, store):
+    """`getattr` held by a module or returned by `getattr`, and a `str` subclass
+    name: each lookup is a read, refused by default; under the promise each
+    value gets its own binary, in either order."""
+    modules = _two_imports(tmp_path, monkeypatch, _NATIVE_BUILTINS, (4, 5))
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(UnsupportedKernel, match=r"cfg\.G"):
+        make_launcher(getattr(modules[0], store))(*_gpu_controls(), out)
+    launches = [
+        lambda *a, m=m: make_launcher(
+            getattr(m, store), assume_constant_globals=True, return_compiled=True
+        )(*a)
+        for m in modules
+    ]
+    for first in (0, 1):
+        _one_cache_then_cold(
+            tmp_path / str(first), monkeypatch, launches, [4, 5], first
+        )
+
+
+_ASSEMBLY = """
+import triton
+import triton.language as tl
+
+def make():
+    @triton.jit
+    def helper(v):
+        return v + 1
+    return helper
+
+first, other = make(), make()
+
+@triton.jit
+def say_store(out, FN: tl.constexpr):
+    if FN is first:
+        val = tl.inline_asm_elementwise(
+            '.set " loc(first)", 7\\n.set " loc(other)", 19\\nv_mov_b32 $0, " loc(first)"',
+            constraints="=v", args=(), dtype=tl.int32, is_pure=True, pack=1)
+    else:
+        val = tl.inline_asm_elementwise(
+            '.set " loc(first)", 7\\n.set " loc(other)", 19\\nv_mov_b32 $0, " loc(other)"',
+            constraints="=v", args=(), dtype=tl.int32, is_pure=True, pack=1)
+    tl.store(out, val)
+
+@triton.jit
+def identity_store(out, FN: tl.constexpr):
+    tl.store(out, 19 if FN is first else 7)
+"""
+
+
+def _hip_only():
+    if not torch.version.hip:
+        pytest.skip("the inline assembly is AMDGPU's")
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["classified", "forced-native"])
+@pytest.mark.parametrize("first", [0, 1])
+def test_ir_that_differs_only_inside_a_string_is_other_ir(
+    tmp_path, monkeypatch, first, native
+):
+    """Two same-source helpers told apart by identity select assembly whose symbols
+    read `" loc(first)"` and `" loc(other)"`. A JIT value compared by identity
+    leaves Triton's identity; even forced onto it, MLIR reads the cached IR's
+    strings, so neither binary stands in for the other."""
+    _hip_only()
+    from intj import kernel_view
+
+    if native:
+        monkeypatch.setattr(
+            kernel_view, "_classify", lambda src, codegen: (False, [], [])
+        )
+    (module,) = _same_file_modules(tmp_path, _ASSEMBLY, count=1)
+    launches = [
+        lambda *a, fn=fn: make_launcher(module.say_store, return_compiled=True)(*a, fn)
+        for fn in (module.first, module.other)
+    ]
+    order = (first, 1 - first)
+    stored = {i: _stored(launches[i], tmp_path / "shared", monkeypatch) for i in order}
+    assert [stored[0][0], stored[1][0]] == [7, 19]
+    if not native:
+        for i in (0, 1):
+            assert _stored(launches[i], tmp_path / f"cold{i}", monkeypatch) == stored[i]
+
+
+def test_the_same_kernel_from_another_path_reuses_triton_s_binary(
+    tmp_path, monkeypatch
+):
+    """IR that differs only in its locations is the same IR: the second path's
+    launch reuses the first's binary under Triton's hash."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    hashes = []
+    for directory in ("a", "b"):
+        (tmp_path / directory).mkdir()
+        module = _module_from_source(tmp_path / directory / "k.py", _CONSTEXPR_CALLEE)
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        launch = make_launcher(module.passed_store, return_compiled=True)
+        hashes.append(launch(*_gpu_controls(), out, module.inlined).hash)
+        torch.cuda.synchronize()
+        assert out.item() == 15
+    native = module.passed_store[(1,)](out, module.inlined)
+    assert hashes == [native.hash, native.hash]
+
+
+def test_competing_writers_never_mix_one_group(tmp_path, monkeypatch):
+    """Writer A stores its frontend IR; writer B then compiles the other helper in
+    full; A then stores its binary. A third compile of B's input stores B's value."""
+    from triton.runtime.cache import FileCacheManager
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    (module,) = _same_file_modules(tmp_path, _ASSEMBLY, count=1)
+
+    def run(fn):
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        make_launcher(module.identity_store)(*_gpu_controls(), out, fn)
+        torch.cuda.synchronize()
+        return out.item()
+
+    real_put = FileCacheManager.put
+    armed = [True]
+
+    def put(self, data, filename, binary=True):
+        path = real_put(self, data, filename, binary=binary)
+        if armed[0] and filename.endswith(".source"):
+            armed[0] = False
+            assert run(module.other) == 7  # writer B, between A's two stores
+        return path
+
+    monkeypatch.setattr(FileCacheManager, "put", put)
+    assert run(module.first) == 19  # writer A
+    assert not armed[0]
+    assert run(module.other) == 7  # a third compile, B's input
+
+
+_RETRIED = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def read_store(out):
+    tl.store(out, getattr(cfg, "G"))
+"""
+
+
+def test_a_retry_lowers_the_ir_its_identity_fingerprints(tmp_path, monkeypatch):
+    """Forced onto Triton's identity, a module accessor yields 19 once and 23 on
+    any second run. The second compile hits the first's binary, whose IR differs,
+    and retries: it lowers the prepared IR, from the one frontend run."""
+    from intj import kernel_view
+
+    monkeypatch.setattr(kernel_view, "_classify", lambda src, codegen: (False, [], []))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    results = []
+    for values in ([10], [19, 23]):
+        (module,) = _same_file_modules(tmp_path, _RETRIED, count=1)
+        cfg = types.ModuleType("cfg")
+        setattr(module, "cfg", cfg)
+        calls = []
+
+        def accessor(name, values=values, calls=calls):
+            if name != "G":
+                raise AttributeError(name)
+            calls.append(name)
+            return values[min(len(calls), len(values)) - 1]
+
+        setattr(cfg, "__getattr__", accessor)
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        make_launcher(module.read_store, assume_constant_globals=True)(
+            *_gpu_controls(), out
+        )
+        torch.cuda.synchronize()
+        results.append((out.item(), len(calls)))
+    assert results == [(10, 1), (19, 1)]
+
+
 _LATE_OPTIONAL = """
 import types
 import typing

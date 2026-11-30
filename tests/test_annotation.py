@@ -1246,6 +1246,129 @@ def test_a_constexpr_function_s_dynamic_read_is_refused_at_check(tmp_path):
     _check(kernel.fn.__globals__["typed"])
 
 
+_CONSTEXPR_BINDINGS = """
+import builtins
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = 7
+
+def plain():
+    return getattr(cfg, "G")
+
+def make():
+    get = getattr
+
+    @triton.constexpr_function
+    def closed():
+        return get(cfg, "G")
+
+    return closed
+
+closed = make()
+
+@triton.constexpr_function
+def aliased():
+    lookup = getattr
+    return lookup(cfg, "G")
+
+@triton.constexpr_function
+def shadowed():
+    tl = cfg
+    return getattr(tl, "G")
+
+@triton.constexpr_function
+def parameter(tl):
+    return getattr(tl, "G")
+
+@triton.constexpr_function
+def unresolved(get):
+    return get(cfg, "G")
+
+@triton.constexpr_function
+def qualified():
+    return builtins.vars(cfg)["G"]
+
+@triton.constexpr_function
+def helper():
+    return plain()
+
+@triton.constexpr_function
+def triton_alias():
+    module = tl
+    return getattr(module, "int32")
+
+@triton.jit
+def k_closed(x, o):
+    tl.store(o, closed() + x)
+
+@triton.jit
+def k_aliased(x, o):
+    tl.store(o, aliased() + x)
+
+@triton.jit
+def k_shadowed(x, o):
+    tl.store(o, shadowed() + x)
+
+@triton.jit
+def k_parameter(x, o):
+    tl.store(o, parameter(cfg) + x)
+
+@triton.jit
+def k_unresolved(x, o):
+    tl.store(o, unresolved(getattr) + x)
+
+@triton.jit
+def k_qualified(x, o):
+    tl.store(o, qualified() + x)
+
+@triton.jit
+def k_helper(x, o):
+    tl.store(o, helper() + x)
+
+@triton.jit
+def k_triton_alias(x, o):
+    tl.store(o, x.to(triton_alias()))
+
+kernel = k_triton_alias
+"""
+
+
+@pytest.mark.parametrize(
+    "name,refusal",
+    [
+        ("aliased", "intj"),
+        ("shadowed", "intj"),
+        ("parameter", "intj"),
+        ("unresolved", "intj"),
+        ("closed", "triton"),
+        ("qualified", "triton"),
+        ("helper", "triton"),
+        ("triton_alias", None),
+    ],
+)
+def test_a_constexpr_function_s_reads_resolve_as_python_resolves_them(
+    tmp_path, name, refusal
+):
+    """A local alias of an accessor, a target named `tl` that is a local or a
+    parameter, and a callee it cannot resolve each read module state: refused
+    at `check()`. Triton's walk refuses an accessor or helper a closure, a module
+    attribute or a global holds. A local alias of Triton's own module
+    (`module = tl`) reads what Triton's version fixes."""
+    kernel = kernel_from_source(tmp_path, _CONSTEXPR_BINDINGS)
+    target = kernel.fn.__globals__[f"k_{name}"]
+    if refusal is None:
+        _check(target)
+    elif refusal == "intj":
+        with pytest.raises(UnsupportedKernel, match=rf"constexpr function \S*{name}"):
+            _check(target)
+    else:
+        with pytest.raises(RuntimeError, match="Unsupported function referenced"):
+            _check(target)
+
+
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
     """The hint is ignored on every parameter kind; the kind is then refused."""
     kernel = kernel_from_source(
