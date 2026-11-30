@@ -20,8 +20,8 @@ Step 3 statistic: per row, the median of three rounds' per-process medians (from
 | lastkey | 4 alternate | 53.69 | 53.47 | -0.23 | -0.42 | 2.00 | in band |
 | lastkey | 16 repeat | 84.87 | 84.40 | -0.46 | -0.55 | 2.00 | in band |
 | lastkey | 16 alternate | 87.90 | 87.30 | -0.60 | -0.69 | 2.00 | in band |
-| lastkey | 32 repeat | 133.32 | 130.59 | -2.73 | -2.05 | 2.67 | OUT OF BAND |
-| lastkey | 32 alternate | 148.01 | 135.56 | -12.45 | -8.41 | 2.96 | OUT OF BAND |
+| lastkey | 32 repeat | 133.32 | 130.59 | -2.73 | -2.05 | 2.67 | outside band (owner ruling) |
+| lastkey | 32 alternate | 148.01 | 135.56 | -12.45 | -8.41 | 2.96 | outside band (owner ruling) |
 
 Per-round medians (ns):
 - readme decode static_compile: develop 161.12, 154.95, 157.24; simplified 159.47, 158.74, 155.53
@@ -36,7 +36,8 @@ Per-round medians (ns):
 - lastkey 32 repeat: develop 133.56, 132.48, 133.32; simplified 130.59, 130.49, 130.62
 - lastkey 32 alternate: develop 148.01, 145.72, 148.17; simplified 135.56, 135.48, 136.61
 
-SOME INTJ ROW OUT OF BAND
+All seven intj rows held to the band are in band. The two outside it, the
+32-argument `--last-key` rows, are accepted under the owner's ruling below.
 
 **Reading.** All seven intj rows held to the band are in band: decode
 (+1.50 ns, band 3.14), `grid=(1,)` (−0.54 ns, band 62.08), `grid=(0,)` (+1.62 ns,
