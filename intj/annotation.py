@@ -263,7 +263,9 @@ def canonical_value(value: object) -> tuple[object, ...]:
         return ("str", value)
     if isinstance(value, _imports.JITFunction):
         jit: Any = value
-        return ("jit", jit.module, jit.fn.__qualname__, jit.cache_key)
+        # `noinline` changes the binary, and Triton's `cache_key` leaves it out
+        noinline = bool(getattr(jit, "noinline", False))
+        return ("jit", jit.module, jit.fn.__qualname__, jit.cache_key, noinline)
     if value is None:
         return ("none",)
     if type(value) is bool:
@@ -582,7 +584,7 @@ def _inline(
     would. Returns True or False, or `_UNRESOLVED` for a chain of names that
     cycles or runs past `_HINT_DEPTH`.
     """
-    if raw is None or type(raw) is Arg:
+    if raw is None or issubclass(type(raw), Arg):
         return True
     if type(raw) is typing.ForwardRef:
         raw = cast(Any, raw).__forward_arg__
@@ -601,11 +603,18 @@ def _inline(
         if found is _MISSING:  # not resolvable here: go by the spelling
             parts = _dotted(node.func)
             return parts is not None and parts[-1] == "Arg"
-        return found is Arg
+        return _is_arg_class(found)
     found = resolve_dotted(node, namespace)
     if type(found) is str or type(found) is typing.ForwardRef:
         return _inline(found, namespace, (*seen, text))
-    return found is None or type(found) is Arg
+    return found is None or issubclass(type(found), Arg)
+
+
+def _is_arg_class(value: object) -> bool:
+    # `Arg` or a subclass, read from the class's own MRO slot: no metaclass runs
+    if not issubclass(type(value), type):
+        return False
+    return Arg in type.__dict__["__mro__"].__get__(value, type)
 
 
 def resolve_annotations(

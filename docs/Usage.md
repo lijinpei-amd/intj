@@ -221,8 +221,10 @@ launches never warn.
 Silence it with
 `warnings.filterwarnings("ignore", category=intj.ClassGlobalWarning)` or
 `-W ignore::intj.ClassGlobalWarning`. A plain global is not in Triton's own compile-cache key,
-so Triton hands two kernels that differ only in one the same binary; intj
-keeps them in separate modules but compiles through that cache like Triton.
+so Triton hands two kernels that differ only in one the same binary. intj keeps
+them in separate modules, and gives each compile an identity of its own that
+holds the values (see [Where they go](#where-they-go)), so each value gets its
+own binary.
 
 #### `ndebug`
 
@@ -369,18 +371,30 @@ in its disk cache:
   [`assume_constant_globals`](#assume_constant_globals): refused by default, keyed
   under the promise.
 
-The same compile-time check covers a module attribute the walk cannot see:
-`getattr(cfg, "G")`, or `local: tl.constexpr = cfg` then `local.G`. A direct
-`cfg.G` is refused at `check()`. A default that names a global (`n=cfg.G`) is
-allowed, as Triton allows it.
+The same compile-time check covers module data the walk cannot see. That
+includes `getattr(cfg, "G")` and `hasattr(cfg, "G")` however `getattr` is bound
+(`from builtins import getattr` included), and `local: tl.constexpr = cfg` then
+`local.G`. Each module object is checked on its own, even if two share a name.
+- A direct `cfg.G` is refused at `check()`.
+- A default may read any global, as Triton allows: `n=cfg.G` and
+  `n=getattr(cfg, "G")` both work.
+- A function or class that a module attribute selects (`cfg.OP = tl.exp`) is not
+  refused either.
 
-A compile reads more than its key needs to be correct in every case. That
-covers a function reached as above, a module attribute, a callee default written
-as an expression, a global under the promise, and a stripped hint. Such a
-compile gets an identity of intj's own. It hashes the IR the frontend built, so
-each call binding, `noinline` setting and baked value gets its own binary in
-Triton's disk cache. Any other compile keeps Triton's identity, and shares
-Triton's binary.
+A compile keeps Triton's identity, and shares Triton's binary, only when its
+frontend read nothing Triton's key leaves out. Otherwise it gets an identity of
+intj's own that hashes the IR the frontend built, so each call binding,
+`noinline` setting and baked value gets its own binary in Triton's disk cache.
+Triton's key leaves out:
+- a stripped hint;
+- a function reached as above, or passed as a `tl.constexpr` with `noinline`;
+- any global under the promise;
+- a module attribute; a global name holding a function, class or datum; a
+  `getattr` or `hasattr` on a module; a call to a Python function;
+- a callee default written as an expression that does not name Triton.
+
+A `@triton.jit` function passed as a `tl.constexpr` keys the launcher by its
+source and its `noinline` setting.
 
 ### `Arg`
 

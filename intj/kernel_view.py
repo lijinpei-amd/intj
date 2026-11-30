@@ -327,11 +327,13 @@ class _Frontend:
         self.views = views
         # id -> (callee, the walk's view or None, a fresh probe view or None)
         self.selected: dict[int, tuple[Any, Any, Any]] = {}
-        # (module, attribute) -> value: module attributes codegen read
-        self.attributes: dict[tuple[str, str], object] = {}
-        # what defaults read: a callee default written as an expression, which
-        # Triton's key reads as text, or a module attribute a default names
-        self.defaults: set[str] = set()
+        # (id(owner), name) -> (owner, "module.name", value): data a module
+        # outside Triton held when codegen read it (attribute, getattr, hasattr)
+        self.attributes: dict[tuple[int, str], tuple[object, str, object]] = {}
+        # what else codegen read that Triton's key leaves out: a function or
+        # class a module attribute or a global name selects, a call to a Python
+        # callable, and what defaults read
+        self.reads: set[str] = set()
 
     @staticmethod
     def run(src: Any, make_ir: Any, *args: Any) -> tuple[Any, _Frontend]:
@@ -364,25 +366,56 @@ class _Frontend:
         return view
 
     def read_attribute(
-        self, owner: object, name: str, value: object, in_default: bool = False
+        self,
+        owner: object,
+        name: str,
+        value: object,
+        in_default: bool = False,
+        presence: bool = False,
     ) -> None:
-        """Records `owner.name`, if `owner` is a module outside Triton and the value a variable.
+        """Records what codegen read from a module outside Triton, per owner object.
 
-        A read inside a default (`n=cfg.G`), where Triton lets any global in, is
-        keyed with the defaults, not refused.
+        Data (a variable, or `hasattr`'s answer) meets the global policy. A
+        selector (a function or class) or a read inside a default (`n=cfg.G`),
+        where Triton lets any global in, is keyed, not refused. A namespace or
+        a JIT function is the callee check's.
         """
-        if not issubclass(type(owner), types.ModuleType):
+        if not issubclass(type(owner), types.ModuleType) or _triton_name(owner):
             return
-        module = str(getattr(owner, "__name__", ""))
-        if module == "triton" or module.startswith("triton.") or not _variable(value):
+        if not presence and not _counted(value):
             return
+        where = f"{getattr(owner, '__name__', '')}.{name}"
         if in_default:
-            self.defaults.add(f"{module}.{name}")
+            self.reads.add(f"default {where}")
+        elif presence or _variable(value):
+            key = (id(owner), f"?{name}" if presence else name)
+            self.attributes.setdefault(key, (owner, where, value))
         else:
-            self.attributes.setdefault((module, name), value)
+            self.reads.add(f"selector {where}")
+
+    def read_global(self, name: str, value: object, in_default: bool) -> None:
+        # Triton hashes the JIT functions the walk reaches, but not which
+        # function, class or datum another global or closure name holds
+        # (`OP = tl.exp`)
+        if _counted(value) and value is not getattr(builtins, name, _ABSENT):
+            self.reads.add(f"{'default ' if in_default else ''}global {name}")
+
+    def read_call(self, fn: object) -> None:
+        # a Python callable outside Triton: its result is codegen's input
+        if (
+            getattr(fn, "__triton_builtin__", False)
+            or _triton_name(fn)
+            or fn is getattr(builtins, str(getattr(fn, "__name__", "")), _ABSENT)
+        ):
+            return
+        module = getattr(fn, "__module__", None)
+        qualname = getattr(fn, "__qualname__", type(fn).__qualname__)
+        self.reads.add(f"call {module}.{qualname}")
 
     def read_defaults(self, fn: Any, args: Any, kwargs: Any) -> None:
         """Records each default of `fn` a call leaves to Python that its source does not spell."""
+        if _triton_name(fn):  # Triton's own defaults: fixed by its version
+            return
         signature: inspect.Signature = fn.signature
         passed = len(args)
         applied = [
@@ -419,31 +452,43 @@ class _Frontend:
                 MemoryError,
                 RecursionError,
             ):
-                self.defaults.add(f"{fn.__module__}.{fn.__qualname__}({name})")
+                self.reads.add(f"default {fn.__module__}.{fn.__qualname__}({name})")
+
+
+_ABSENT = object()
+
+
+def _triton_name(value: object) -> bool:
+    # a Triton module, or an object Triton defines (`tl.static_range`, a method
+    # of a Triton value): fixed by Triton's version, which its key holds
+    module = getattr(
+        value,
+        "__name__" if issubclass(type(value), types.ModuleType) else "__module__",
+        None,
+    )
+    return type(module) is str and (module == "triton" or module.startswith("triton."))
 
 
 def _names_triton(node: ast.expr | None, fn: Any) -> bool:
-    """Whether an expression is `name.attr...` with `name` a Triton module in `fn`'s globals."""
+    # `name.attr...` with `name` a Triton module in `fn`'s globals
     while isinstance(node, ast.Attribute):
         node = node.value
     if not isinstance(node, ast.Name):
         return False
     root = getattr(fn, "__globals__", {}).get(node.id)
-    if not issubclass(type(root), types.ModuleType):
-        return False
-    module = str(getattr(root, "__name__", ""))
-    return module == "triton" or module.startswith("triton.")
+    return issubclass(type(root), types.ModuleType) and _triton_name(root)
+
+
+def _counted(value: object) -> bool:
+    # a namespace is no input, and a JIT function is the callee check's
+    return not issubclass(type(value), (types.ModuleType, _imports.JITCallable))
 
 
 def _variable(value: object) -> bool:
-    """Whether a value is one Triton's dependency walk would record as a global variable."""
-    if value is None or issubclass(type(value), types.ModuleType):
+    # what Triton's dependency walk records as a global variable
+    if value is None or getattr(value, "__triton_builtin__", False):
         return False
-    if getattr(value, "__triton_builtin__", False) or getattr(
-        value, "__triton_aggregate__", False
-    ):
-        return False
-    if issubclass(type(value), _imports.JITCallable):
+    if getattr(value, "__triton_aggregate__", False):
         return False
     return not (
         callable(value)
@@ -495,16 +540,18 @@ def _identity(src: Any, native: str, make_ir: Any) -> str:
             parts.append(f"walked {name} {view.cache_key} {sorted(view.intj_ignored)}")
             continue
         late = _late_globals(name, probe, src.fn)
-        # a constexpr argument's key is already Triton's identity
-        if late or not any(fn is value for value in constants):
+        # a constexpr argument's `cache_key` is in Triton's identity; its
+        # `noinline` is not
+        passed = any(fn is value for value in constants)
+        if late or not passed or getattr(fn, "noinline", False):
             adapted = True
             parts.append(f"selected {name} {probe.cache_key} {late}")
     if codegen.attributes:
         adapted = True
         values += _read_attributes(codegen.attributes, src.fn)
-    if codegen.defaults:
+    if codegen.reads:
         adapted = True
-        parts += [f"default {where}" for where in codegen.defaults]
+        parts += sorted(codegen.reads)
     if not adapted:
         return native
     ir_text = str(module)
@@ -521,31 +568,32 @@ def _identity(src: Any, native: str, make_ir: Any) -> str:
 
 
 def _read_attributes(
-    attributes: Mapping[tuple[str, str], object], root: Any
+    attributes: Mapping[tuple[int, str], tuple[object, str, object]], root: Any
 ) -> list[object]:
-    """Applies the launcher's global policy to the module attributes codegen read.
+    """Applies the launcher's global policy to the module data codegen read.
 
-    The walk refuses a direct `cfg.G` already; `getattr(cfg, "G")` or an alias of
-    `cfg` hides the read until codegen makes it. Returns the canonical values,
-    which `assume_constant_globals` lets into the identity.
+    The walk refuses a direct `cfg.G` already; `getattr(cfg, "G")`, `hasattr` or
+    an alias of `cfg` hides the read until codegen makes it. Each owner is
+    checked on its own, two modules with one name included. Returns the
+    canonical values, which `assume_constant_globals` lets into the identity.
     """
-    names = sorted(f"{module}.{name}" for module, name in attributes)
+    names = sorted({where for _, where, _ in attributes.values()})
     if not getattr(root, "intj_assume_constant_globals", False):
         raise UnsupportedKernel(
-            f"intj: codegen reads module attribute(s) {names} (through getattr or "
-            "an alias, where check()'s walk cannot see it), which intj cannot "
-            "revalidate; pass them as arguments instead, or promise they never "
-            "change with assume_constant_globals=True"
+            f"intj: codegen reads module attribute(s) {names} (through getattr, "
+            "hasattr or an alias, where check()'s walk cannot see it), which intj "
+            "cannot revalidate; pass them as arguments instead, or promise they "
+            "never change with assume_constant_globals=True"
         )
     from . import plan
 
     canonical: list[object] = []
-    for (module, name), value in sorted(attributes.items(), key=lambda item: item[0]):
+    for (_, name), (_, where, value) in attributes.items():
         try:
-            canonical.append((module, name, plan._canonical_global(value)))  # pyright: ignore[reportPrivateUsage]  # the launcher's canonical form
+            canonical.append((where, name, plan._canonical_global(value)))  # pyright: ignore[reportPrivateUsage]  # the launcher's canonical form
         except ValueError:
             raise UnsupportedKernel(
-                f"intj: module attribute {module}.{name} holds a "
+                f"intj: module attribute {where} holds a "
                 f"{type(value).__qualname__} ({value!r}), which intj cannot "
                 "canonicalize into a compile identity (supported: tl.constexpr, int, "
                 "float, bool, str, None, tl.dtype, enum members, classes, and tuples "
@@ -603,13 +651,56 @@ def _importing(func: Any, module: types.ModuleType, **names: object) -> Any:
     return _with_globals(func, scope)
 
 
-def _recording_getattr(obj: Any, name: str, *default: Any) -> Any:
-    """Python's `getattr`, recording a module attribute for this thread's compile."""
-    value = getattr(obj, name, *default)
-    frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
-    if frontend is not None:
-        frontend.read_attribute(obj, name, value)
-    return value
+def _reading(builtin: Any) -> Any:
+    """Returns a static implementation of `getattr` or `hasattr` that records the read.
+
+    Codegen calls it for the builtin however the kernel spelled it (`from
+    builtins import getattr`), evaluates the arguments as Triton's `visit_Call`
+    does, and leaves the call itself to Triton's `call_Function`.
+    """
+    unwrap = _imports.tl.core._unwrap_if_constexpr
+
+    def implementation(generator: Any, node: ast.Call) -> Any:
+        keywords = dict(generator.visit(keyword) for keyword in node.keywords)
+        args: list[Any] = []
+        for arg in node.args:
+            if isinstance(arg, ast.Starred):
+                args.extend(unwrap(generator.visit(arg.value)))
+            else:
+                args.append(generator.visit(arg))
+        result = generator.call_Function(node, builtin, args, keywords)
+        frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
+        if frontend is not None and len(args) >= 2:
+            frontend.read_attribute(
+                unwrap(args[0]),
+                str(unwrap(args[1])),
+                unwrap(result),
+                bool(getattr(generator, "visiting_arg_default_value", False)),
+                presence=builtin is builtins.hasattr,
+            )
+        return result
+
+    return implementation
+
+
+class _Scope(dict):  # pyright: ignore[reportMissingTypeArgument]  # Triton's capture scope
+    # a generator's copy of its capture scope, recording each name it reads
+    def __init__(self, scope: Mapping[str, object], generator: Any) -> None:
+        super().__init__(scope)
+        self._generator = generator
+
+    def get(self, name: str, default: Any = None) -> Any:
+        value = super().get(name, _ABSENT)
+        if value is _ABSENT:
+            return default
+        frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
+        # Triton's own functions read what Triton's version fixes
+        if frontend is not None and not _triton_name(self._generator.jit_fn):
+            in_default = bool(
+                getattr(self._generator, "visiting_arg_default_value", False)
+            )
+            frontend.read_global(name, value, in_default)
+        return value
 
 
 @functools.cache
@@ -618,29 +709,44 @@ def _ast_to_ttir() -> Any:
     code_generator = _imports.code_generator()
     base: Any = code_generator.CodeGenerator
 
+    reading_getattr, reading_hasattr = (
+        _reading(builtins.getattr),
+        _reading(builtins.hasattr),
+    )
+
     class _Builtins(dict):  # pyright: ignore[reportMissingTypeArgument]  # Triton's table
-        # A JIT function is never a key. Looking one up hashes it, which is
-        # Triton's check of a called JIT function; the compile's `_Frontend`
-        # makes that check on a copy, so the user's object keeps its state.
+        # Codegen looks every called object up here. A JIT function is never a
+        # key: looking one up hashes it, which is Triton's check of a called JIT
+        # function; the compile's `_Frontend` makes that check on a copy, so the
+        # user's object keeps its state. `getattr` and `hasattr` read through
+        # `_reading`, and any other callable is recorded.
         def get(self, key: object, default: Any = None) -> Any:
+            frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
             if issubclass(type(key), _imports.JITCallable):
-                frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
                 if frontend is not None:
                     frontend.check(key)
                 return default
+            if frontend is not None:
+                if key is builtins.getattr:
+                    return reading_getattr
+                if key is builtins.hasattr:
+                    return reading_hasattr
+                frontend.read_call(key)
             return super().get(key, default)
 
     class _Generator(base):
         statically_implemented_functions = _Builtins(
             base.statically_implemented_functions
         )
-        # `getattr(cfg, "G")` reads a module attribute the walk cannot see
-        builtin_namespace = {**base.builtin_namespace, "getattr": _recording_getattr}
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.gscope = _Scope(self.gscope, self)
 
         def get_Attribute(self, lhs: Any, attr: str) -> Any:
             value = base.get_Attribute(self, lhs, attr)
             frontend: _Frontend | None = getattr(_CODEGEN, "frontend", None)
-            if frontend is not None:
+            if frontend is not None and not _triton_name(self.jit_fn):
                 # as Triton reads it: a constexpr wraps a local alias of a module
                 if isinstance(lhs, _imports.tl.constexpr) and attr not in (
                     "value",

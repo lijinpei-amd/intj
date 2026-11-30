@@ -1175,6 +1175,37 @@ def test_a_tensor_hint_through_a_closure_keys_as_unhinted(tmp_path):
         )
 
 
+_ARG_SUBCLASS = (
+    "import intj\nimport triton\n\n"
+    "class UserArg(intj.Arg):\n    pass\n\n"
+    "Alias = UserArg\n"
+    "instance = UserArg(value='constexpr')\n\n"
+)
+
+
+@pytest.mark.parametrize(
+    "future",
+    ["", "from __future__ import annotations\n"],
+    ids=["evaluated", "postponed"],
+)
+@pytest.mark.parametrize(
+    "hint",
+    ["instance", "'UserArg(value=\"constexpr\")'", "'Alias(value=\"constexpr\")'"],
+    ids=["instance", "quoted-call", "aliased-call"],
+)
+def test_an_inline_arg_subclass_is_refused(tmp_path, future, hint):
+    """A subclass of `Arg` is an `Arg`: refused in the signature, as `annotations=` takes it."""
+    kernel = kernel_from_source(
+        tmp_path,
+        future + _ARG_SUBCLASS + f"@triton.jit\ndef kernel(x: {hint}, y):\n    pass\n",
+    )
+    for _ in range(2):
+        with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+            _check(kernel)
+        with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
+
+
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
     """The hint is ignored on every parameter kind; the kind is then refused."""
     kernel = kernel_from_source(

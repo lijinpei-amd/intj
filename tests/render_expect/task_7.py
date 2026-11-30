@@ -234,6 +234,39 @@ ADDED = (
         f"tests_test_annotation.py_test_a_tensor_hint_through_a_closure_keys_as_unhinted__{kernel}__0.c"
         for kernel in ("kernel", "plain")
     ),
+    # Round 15: reads at dispatch, a constexpr callee's noinline, getattr defaults
+    *(
+        f"{_L}an_imported_getattr_is_a_read_like_the_builtin__imported_getattr_store__{n}.c"
+        for n in range(9)
+    ),
+    *(
+        f"{_L}hasattr_on_a_module_is_a_read_{first}___hasattr_store__{n}.c"
+        for first in (0, 1)
+        for n in range(5)
+    ),
+    *(
+        f"{_L}a_selector_codegen_reads_is_in_the_identity_{store}-{first}___{store}__{n}.c"
+        for store in ("selected_callable_store", "builtin_selector_store")
+        for first in (0, 1)
+        for n in range(4)
+    ),
+    f"{_L}each_module_owner_meets_the_policy_on_its_own__two_owners_store__0.c",
+    f"{_L}a_constexpr_callee_s_noinline_is_in_the_launcher_key__passed_store__0.c",
+    *(
+        f"{_L}a_constexpr_callee_s_noinline_is_in_the_identity_{first}___passed_store__{n}.c"
+        for first in (0, 1)
+        for n in range(4)
+    ),
+    *(
+        f"{_L}a_default_reads_globals_as_triton_lets_it_{form}-{case}___{form}_store__0.c"
+        for form in ("literal", "dot", "builtin")
+        for case in ("default", "override")
+    ),
+    *(
+        f"{_L}each_value_a_getattr_default_binds_gets_its_binary_{first}___builtin_store__{n}.c"
+        for first in (0, 1)
+        for n in range(4)
+    ),
 )
 
 #: renders whose parent test now draws other annotations (Step 4's `_SPECS`)

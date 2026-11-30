@@ -4429,6 +4429,269 @@ def test_only_a_default_triton_s_key_misses_gets_intj_s_identity(tmp_path):
         assert (compiled.hash == native.hash) == shared, store
 
 
+_READ_FORMS = """
+import os
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = int(os.environ.get("INTJ_TEST_G", "0"))
+twin = types.ModuleType("cfg")  # another module with the same __name__
+twin.G = 0
+
+@triton.jit
+def hasattr_store(out):
+    tl.store(out, 1 if hasattr(cfg, "FLAG") else 2)
+
+@triton.jit
+def selected_callable_store(out):
+    tl.store(out, getattr(cfg, "FN")(3))
+
+@triton.jit
+def builtin_selector_store(out):
+    tl.store(out, cfg.OP(tl.full((), 2.0, tl.float32)))
+
+@triton.jit
+def two_owners_store(out):
+    tl.store(out, getattr(cfg, "G") + len(getattr(twin, "G")))
+"""
+
+_IMPORTED_GETATTR = """
+import os
+import types
+from builtins import getattr
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = int(os.environ.get("INTJ_TEST_G", "0"))
+
+@triton.jit
+def imported_getattr_store(out):
+    tl.store(out, getattr(cfg, "G"))
+"""
+
+
+def _two_imports(tmp_path, monkeypatch, source, values):
+    """Imports `source` once per value of `INTJ_TEST_G`, from one file."""
+    modules = []
+    for value in values:
+        monkeypatch.setenv("INTJ_TEST_G", str(value))
+        modules += _same_file_modules(tmp_path, source, count=1)
+    return modules
+
+
+def test_an_imported_getattr_is_a_read_like_the_builtin(tmp_path, monkeypatch):
+    """`from builtins import getattr` binds the builtin in the kernel's globals.
+
+    Codegen calls the same function, so the read meets the same policy: refused
+    by default, and under the promise each value gets its own binary.
+    """
+    modules = _two_imports(tmp_path, monkeypatch, _IMPORTED_GETATTR, (4, 5))
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(UnsupportedKernel, match=r"cfg\.G"):
+        make_launcher(modules[0].imported_getattr_store)(*_gpu_controls(), out)
+    for first in (0, 1):
+        launches = [
+            lambda *a, m=m: make_launcher(
+                m.imported_getattr_store,
+                assume_constant_globals=True,
+                return_compiled=True,
+            )(*a)
+            for m in modules
+        ]
+        _one_cache_then_cold(
+            tmp_path / str(first), monkeypatch, launches, [4, 5], first
+        )
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_hasattr_on_a_module_is_a_read(tmp_path, monkeypatch, first):
+    """`hasattr(cfg, "FLAG")` reads the module: refused by default, keyed under the promise."""
+    modules = _same_file_modules(tmp_path, _READ_FORMS)
+    modules[0].cfg.FLAG = True
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(UnsupportedKernel, match=r"cfg\.FLAG"):
+        make_launcher(modules[0].hasattr_store)(*_gpu_controls(), out)
+    launches = [
+        lambda *a, m=m: make_launcher(
+            m.hasattr_store, assume_constant_globals=True, return_compiled=True
+        )(*a)
+        for m in modules
+    ]
+    _one_cache_then_cold(tmp_path, monkeypatch, launches, [1, 2], first)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("store", ["selected_callable_store", "builtin_selector_store"])
+def test_a_selector_codegen_reads_is_in_the_identity(
+    tmp_path, monkeypatch, store, first
+):
+    """A module attribute selecting a function: a Python callable `getattr` returns
+    and codegen calls, or `cfg.OP` bound to `tl.exp` or `tl.log`.
+
+    Triton lets functions through as no global, so neither is refused; codegen
+    bakes each choice into the IR, so each gets its own binary.
+    """
+    modules = _same_file_modules(tmp_path, _READ_FORMS)
+    if store == "selected_callable_store":
+        modules[0].cfg.FN, modules[1].cfg.FN = (lambda v: v + 1), (lambda v: v * 5)
+        expected = [4, 15]
+        dtype = torch.int32
+    else:
+        modules[0].cfg.OP, modules[1].cfg.OP = tl.exp, tl.log
+        expected = [7.38905609893065, 0.6931471805599453]
+        dtype = torch.float32
+    order = (first, 1 - first)
+    warm = {}
+    for i in order:
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "shared"))
+        out = torch.zeros(1, dtype=dtype, device="cuda")
+        compiled = make_launcher(getattr(modules[i], store), return_compiled=True)(
+            *_gpu_controls(), out
+        )
+        torch.cuda.synchronize()
+        warm[i] = (out.item(), compiled.hash)
+    for i in (0, 1):
+        assert warm[i][0] == pytest.approx(expected[i], rel=1e-5), (i, warm)
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / f"cold{i}"))
+        compiled = make_launcher(getattr(modules[i], store), return_compiled=True)(
+            *_gpu_controls(), torch.zeros(1, dtype=dtype, device="cuda")
+        )
+        assert compiled.hash == warm[i][1]
+    assert warm[0][1] != warm[1][1]
+
+
+def test_each_module_owner_meets_the_policy_on_its_own(tmp_path):
+    """Two modules named `cfg`: one's scalar does not stand in for the other's list."""
+    (module,) = _same_file_modules(tmp_path, _READ_FORMS, count=1)
+    module.cfg.G, module.twin.G = 1, [1, 2]
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(UnsupportedKernel, match=r"cfg\.G holds a list"):
+        make_launcher(module.two_owners_store, assume_constant_globals=True)(
+            *_gpu_controls(), out
+        )
+
+
+_CONSTEXPR_CALLEE = """
+import triton
+import triton.language as tl
+
+def make(noinline):
+    @triton.jit(noinline=noinline)
+    def helper(v):
+        return v * 5
+    return helper
+
+inlined, outlined = make(False), make(True)
+
+@triton.jit
+def passed_store(out, FN: tl.constexpr):
+    tl.store(out, FN(3))
+"""
+
+
+def test_a_constexpr_callee_s_noinline_is_in_the_launcher_key(tmp_path):
+    """One launcher, the same helper source inlined then `noinline`: two specializations.
+
+    The inlined one keeps Triton's identity, and so its binary.
+    """
+    (module,) = _same_file_modules(tmp_path, _CONSTEXPR_CALLEE, count=1)
+    launch = make_launcher(module.passed_store, return_compiled=True)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    inlined = launch(*_gpu_controls(), out, module.inlined)
+    outlined = launch(*_gpu_controls(), out, module.outlined)
+    keys = {
+        launch.__self__.spec_key(torch.cuda.current_device(), out, fn)[0]
+        for fn in (module.inlined, module.outlined)
+    }
+    native = module.passed_store[(1,)](out, module.inlined)
+    torch.cuda.synchronize()
+    assert out.item() == 15
+    assert len(keys) == 2
+    assert inlined.hash != outlined.hash
+    assert inlined.hash == native.hash
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_constexpr_callee_s_noinline_is_in_the_identity(tmp_path, monkeypatch, first):
+    """The two helpers through separate launchers in one cache, in either order."""
+    (module,) = _same_file_modules(tmp_path, _CONSTEXPR_CALLEE, count=1)
+    launches = [
+        lambda *a, fn=fn: make_launcher(module.passed_store, return_compiled=True)(
+            *a, fn
+        )
+        for fn in (module.inlined, module.outlined)
+    ]
+    _one_cache_then_cold(tmp_path, monkeypatch, launches, [15, 15], first)
+
+
+_GETATTR_DEFAULTS = """
+import os
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = int(os.environ.get("INTJ_TEST_G", "7"))
+
+@triton.jit
+def literal_default(v, n: tl.constexpr = 7):
+    return v + n
+
+@triton.jit
+def dot_default(v, n: tl.constexpr = cfg.G):
+    return v + n
+
+@triton.jit
+def builtin_default(v, n: tl.constexpr = getattr(cfg, "G")):
+    return v + n
+
+@triton.jit
+def literal_store(out, OVERRIDE: tl.constexpr):
+    tl.store(out, literal_default(3, 13) if OVERRIDE else literal_default(3))
+
+@triton.jit
+def dot_store(out, OVERRIDE: tl.constexpr):
+    tl.store(out, dot_default(3, 13) if OVERRIDE else dot_default(3))
+
+@triton.jit
+def builtin_store(out, OVERRIDE: tl.constexpr):
+    tl.store(out, builtin_default(3, 13) if OVERRIDE else builtin_default(3))
+"""
+
+
+@pytest.mark.parametrize("override", [False, True], ids=["default", "override"])
+@pytest.mark.parametrize("form", ["literal", "dot", "builtin"])
+def test_a_default_reads_globals_as_triton_lets_it(
+    tmp_path, monkeypatch, form, override
+):
+    """`n=7`, `n=cfg.G` and `n=getattr(cfg, "G")`: Triton compiles each, and so does intj.
+
+    A default is bound when its `def` runs; Triton lets any global into it.
+    """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    (module,) = _two_imports(tmp_path, monkeypatch, _GETATTR_DEFAULTS, (7,))
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    make_launcher(getattr(module, f"{form}_store"))(*_gpu_controls(), out, override)
+    torch.cuda.synchronize()
+    assert out.item() == (16 if override else 10)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_each_value_a_getattr_default_binds_gets_its_binary(
+    tmp_path, monkeypatch, first
+):
+    """`n=getattr(cfg, "G")` bound to 7 and to 4 when the `def` ran: one binary each."""
+    modules = _two_imports(tmp_path, monkeypatch, _GETATTR_DEFAULTS, (7, 4))
+    launches = [
+        lambda *a, m=m: make_launcher(m.builtin_store, return_compiled=True)(*a, False)
+        for m in modules
+    ]
+    _one_cache_then_cold(tmp_path, monkeypatch, launches, [10, 7], first)
+
+
 _LATE_OPTIONAL = """
 import types
 import typing
