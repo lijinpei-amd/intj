@@ -363,18 +363,36 @@ def digest_flags(key: RenderKey) -> dict[str, Any]:
             # this wins.  torch >= 2.14 needs c++20 to compile warning-clean.
             "-std=c++20",
             "-fvisibility=hidden",
-            # Blocks in source order, not GCC's default trace layout. That gave
-            # the 32-argument decode a 4.3 KB run with no taken branch, which the
-            # front end decoded the slow way after any uop-cache miss: a launch
-            # cost that moved ~12 ns with placement alone. Source order keeps the
-            # 32-argument rows within 2.4 ns across 16 placements
-            # (benchmarks/journals/2026-11-30_simplified-codegen_0_*.md).
-            "-freorder-blocks-algorithm=simple",
+            *_layout_flags(compiler_path("c++")),
             _headers_flag(key),
             f"-D_GLIBCXX_USE_CXX11_ABI={key.cxx_abi}",
             *(f"-Wl,-rpath,{d}" for d in libs),
         ],
     }
+
+
+#: Blocks in source order, not GCC's default trace layout. That gave the
+#: 32-argument decode a 4.3 KB run with no taken branch, which the front end
+#: decoded the slow way after any uop-cache miss: a launch cost that moved ~12 ns
+#: with placement alone. Source order keeps the 32-argument rows within 2.4 ns
+#: across 16 placements (benchmarks/journals/2026-11-30_simplified-codegen_0_*.md).
+#: GCC's flag: passed only to a compiler that takes it (Clang refuses it).
+_LAYOUT_FLAG = "-freorder-blocks-algorithm=simple"
+
+
+@functools.lru_cache(maxsize=4)
+def _layout_flags(compiler: str) -> tuple[str, ...]:
+    try:
+        probe = subprocess.run(
+            [compiler, _LAYOUT_FLAG, "-x", "c++", "-fsyntax-only", "-"],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    return (_LAYOUT_FLAG,) if probe.returncode == 0 else ()
 
 
 def _install(content: bytes, path: Path) -> None:

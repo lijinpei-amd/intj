@@ -234,7 +234,8 @@ ADDED = (
         f"tests_test_annotation.py_test_a_tensor_hint_through_a_closure_keys_as_unhinted__{kernel}__0.c"
         for kernel in ("kernel", "plain")
     ),
-    # Round 15: reads at dispatch, a constexpr callee's noinline, getattr defaults
+    # Round 15: reads at dispatch, a constexpr callee's noinline, getattr
+    # defaults, and the layout flag under each compiler (a subprocess build)
     *(
         f"{_L}an_imported_getattr_is_a_read_like_the_builtin__imported_getattr_store__{n}.c"
         for n in range(9)
@@ -266,6 +267,10 @@ ADDED = (
         f"{_L}each_value_a_getattr_default_binds_gets_its_binary_{first}___builtin_store__{n}.c"
         for first in (0, 1)
         for n in range(4)
+    ),
+    *(
+        f"tests_test_launcher_object.py_test_the_layout_flag_reaches_only_a_compiler_that_takes_it_{cxx}___k__sub0_0.c"
+        for cxx in ("g", "clang")
     ),
 )
 

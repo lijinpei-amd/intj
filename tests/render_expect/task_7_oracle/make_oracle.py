@@ -19,7 +19,8 @@ Usage, from a Task 7 checkout (`$O` a scratch directory):
     (cd $O && INTJ_RENDER_DUMP=<oracle> \\
       INTJ_ORACLE_DRAWS=<checkout>/tests/render_expect/task_7_oracle/draws.json \\
       PYTHONPATH=$O:$O/tests gpu-lock.sh python -m pytest -p render_dump -p no:cacheprovider \\
-      tests/test_invariant_host.py tests/test_annotation.py tests/test_launcher.py -k "$(
+      tests/test_invariant_host.py tests/test_annotation.py tests/test_launcher.py \\
+      tests/test_launcher_object.py -k "$(
         python <checkout>/tests/render_expect/task_7_oracle/make_oracle.py select)")
     python tests/render_expect/task_7_oracle/make_oracle.py manifest <oracle> \\
       > tests/render_expect/task_7.oracle
@@ -51,7 +52,7 @@ SELECT = (
     " or test_an_imported_getattr_is_a_read or test_hasattr_on_a_module_is_a_read"
     " or test_a_selector_codegen_reads or test_each_module_owner_meets"
     " or test_a_constexpr_callee_s_noinline or test_a_default_reads_globals_as_triton"
-    " or test_each_value_a_getattr_default_binds"
+    " or test_each_value_a_getattr_default_binds or test_the_layout_flag_reaches"
 )
 
 
@@ -78,6 +79,7 @@ def make(tree: Path) -> None:
     _host(tree)
     _annotation(tree)
     _launcher(tree)
+    _launcher_object(tree)
     print("oracle tests written under", tree)
 
 
@@ -347,6 +349,41 @@ def test_a_tensor_hint_through_a_closure_keys_as_unhinted(tmp_path):
     for args in ((torch.empty(4), torch.empty(4)), (7, 16)):
         assert launch(0, 0, 1, *args) is None
         assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(0, *args)
+''',
+    )
+
+
+def _launcher_object(tree):
+    edit(
+        tree,
+        "tests/test_launcher_object.py",
+        append='''
+
+# Task 7 render oracle (Round 15) -----------------------------------------------
+@pytest.mark.parametrize("cxx", ["g++", "clang++"])
+def test_the_layout_flag_reaches_only_a_compiler_that_takes_it(tmp_path, cxx):
+    """The Task 7 test's subprocess host build under each compiler, on Task 6."""
+    import os
+    import shutil
+
+    path = shutil.which(cxx)
+    if path is None:
+        pytest.skip(f"no {cxx}")
+    (tmp_path / "kern.py").write_text(
+        "import triton\\n\\n@triton.jit\\ndef k(x, n):\\n    pass\\n"
+    )
+    probe = f"""
+import sys
+sys.path.insert(0, {str(tmp_path)!r})
+import kern
+from intj import make_launcher
+assert make_launcher(kern.k, no_gpu=True)(0, 0, 1, 7, 8) is None
+"""
+    env = {**os.environ, "CXX": path, "TRITON_HOME": str(tmp_path / "home")}
+    run = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, env=env
+    )
+    assert run.returncode == 0, run.stderr[-3000:]
 ''',
     )
 

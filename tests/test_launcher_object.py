@@ -479,6 +479,43 @@ else:
     assert "needs a C++ compiler" in run.stdout and "intj-review-cxx" in run.stdout
 
 
+@pytest.mark.parametrize("cxx", ["g++", "clang++"])
+def test_the_layout_flag_reaches_only_a_compiler_that_takes_it(tmp_path, cxx):
+    """`-freorder-blocks-algorithm=simple` is GCC's: keyed and passed under g++,
+    left out under clang++, and either builds a host launcher on its first call.
+    """
+    import os
+    import shutil
+
+    path = shutil.which(cxx)
+    if path is None:
+        pytest.skip(f"no {cxx}")
+    (tmp_path / "kern.py").write_text(
+        "import triton\n\n@triton.jit\ndef k(x, n):\n    pass\n"
+    )
+    probe = f"""
+import sys
+sys.path.insert(0, {str(tmp_path)!r})
+import kern
+from intj import make_launcher
+from intj.render import module as render_module
+keys = []
+load = render_module.load
+def capture(key, *rest):
+    keys.append(key)
+    return load(key, *rest)
+render_module.load = capture
+assert make_launcher(kern.k, no_gpu=True)(0, 0, 1, 7, 8) is None
+print("flag" if "-freorder-blocks-algorithm=simple" in keys[0].build_flags else "none")
+"""
+    env = {**os.environ, "CXX": path, "TRITON_HOME": str(tmp_path / "home")}
+    run = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, env=env
+    )
+    assert run.returncode == 0, run.stderr[-3000:]
+    assert run.stdout.split()[-1] == ("flag" if cxx == "g++" else "none")
+
+
 @pytest.fixture
 def partial_torch(tmp_path, monkeypatch):
     """Points torch's C++ toolchain at a tree lacking the runtime's headers.
