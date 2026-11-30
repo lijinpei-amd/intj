@@ -6,7 +6,9 @@ found outside the band. The plan's Task 8 Step 2 commands are rerun on the `git 
 of develop and of each task's last commit. **Only `--last-key` 32 repeat stays outside
 the band** (+2.89 ns against 2.65 ns). It enters at Task 2 and shrinks from Task 5 on.
 [`2026-11-30_simplified-layout_0_f1e460a.md`](2026-11-30_simplified-layout_0_f1e460a.md)
-shows its instruction count is unchanged, so the cause is code layout.
+shows its instruction count is unchanged. [`2026-11-30_simplified-placement_0_f1e460a.md`](2026-11-30_simplified-placement_0_f1e460a.md)
+shows the cause is code placement: across 16 placements spanning one 4 KB page, the
+row's medians differ by −0.28 ns.
 
 ## Environment
 
@@ -140,7 +142,9 @@ Band check on `s` (the Triton rows are controls):
   does the same single cache lookup. The layout journal counts 1927 user-space
   instructions per call on d0, t1, t2, t3, t5 and `s` alike. The extra time is cycles
   spent on the same instructions, and a function-alignment flag alone moves develop's
-  binary by about 20 cycles. No source change is applied.
+  binary by about 20 cycles. The placement journal shows the extra cycles are
+  uops delivered by the legacy decoder inside `intj_call`, and that they average out
+  across placements. No source change is applied.
 
 ## Raw rounds
 

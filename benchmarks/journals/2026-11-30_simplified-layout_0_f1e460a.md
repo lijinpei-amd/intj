@@ -5,7 +5,9 @@ A diagnostic for the two rows that
 [`2026-11-30_simplified-bisect_0_f1e460a.md`](2026-11-30_simplified-bisect_0_f1e460a.md)
 leave open: `--last-key` 32 repeat and `grid=(0,)` intj. Is the extra time extra work?
 
-**No.**
+**No.** (Follow-up: [`2026-11-30_simplified-placement_0_f1e460a.md`](2026-11-30_simplified-placement_0_f1e460a.md)
+shows the alignment-flag argument below is not enough on its own, and settles the
+question by timing 16 placements across a page.)
 - **`--last-key` 32 repeat** runs exactly 1927 user-space instructions per call on
   develop and on every task commit measured (t1, t2, t3, t5, `s`). The cycles differ.
   Rebuilding the same sources with only `-falign-functions=64` (padding between

@@ -13,7 +13,11 @@ In that run, only 32 repeat stays outside (+2.89 ns against a 2.65 ns band).
 [`2026-11-30_simplified-layout_0_f1e460a.md`](2026-11-30_simplified-layout_0_f1e460a.md)
 counts that call's instructions: 1927 per call on develop and on every task's
 commit. A function-alignment flag alone moves develop's own binary by about
-20 cycles per call. So the row is code layout, and no source change is applied.
+20 cycles per call. That alone does not show placement; [`2026-11-30_simplified-placement_0_f1e460a.md`](2026-11-30_simplified-placement_0_f1e460a.md)
+times both sides at 16 code placements across one 4 KB page: the 32 repeat medians
+differ by −0.28 ns (band 2.73 ns), while one placement can move either side by
+10 ns. So the row is where `intj_call` falls in the uop cache, and no source change
+is applied.
 
 ## Environment
 
@@ -277,6 +281,8 @@ Per-round process medians (ns):
   flips it back to simplified about 12 cycles slower. The delta follows code
   placement, not a change in Tasks 1–7, so there is no source change to revert. The
   2026-11-24 review-fixes journal found the same 32-argument layout sensitivity.
+  The placement journal tests this directly: shifts within 128 bytes still leave
+  simplified +3.79 ns slower, while 16 placements across a page give −0.28 ns.
 
 **First build** (`make_launcher` through `module_of`, the one-shot `build s` timer):
 - cold, round 1: 2.80 s on develop (`static_compile`, built after `runtime_shim`'s
