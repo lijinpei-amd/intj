@@ -32,15 +32,16 @@ Triton's key does not cover:
 - module attributes, read directly, through an alias, or by an invocation of
   `getattr`/`hasattr`;
 - callee defaults written as expressions;
-- a constant's JIT function used other than as a call's callee (compared,
-  read, passed).
+- a JIT function used other than as a call's callee (compared, read, passed),
+  wherever it came from;
+- a constant other than a flat `int`, `bool`, finite `float` or `None` (a JIT
+  function a kernel only calls aside), which Triton's key prints as text.
 
 Any of these, a stripped hint or a global the walk recorded gives the compile an
 identity of intj's own, which hashes the IR the frontend built: every call
 binding, `noinline` and baked value is in it. Only a compile that records
-nothing keeps Triton's identity, so every writer of a Triton cache group lowers
-the same IR. Such a compile reuses a cached binary only if MLIR reads the group's
-recorded IR as its own (`verified`).
+nothing keeps Triton's identity, and even then `triton_cache` uses or writes a
+group under Triton's key only for the binary of that IR.
 """
 
 from __future__ import annotations
@@ -49,18 +50,16 @@ import ast
 import builtins
 import functools
 import hashlib
-import importlib
+import math
 import inspect
-import operator
-import os
-import sys
-import tempfile
 import threading
 import types
 from collections.abc import Mapping
 from typing import Any, cast
 
 from . import _imports
+from .constexpr_reads import dynamic_reads
+from .constexpr_reads import triton_name as _triton_name
 from .annotation import ignored_params, resolve_dotted
 from .errors import UnsupportedKernel
 
@@ -316,8 +315,8 @@ def ast_source_type(gluon: bool) -> type:
     Triton refuses is refused, and its globals meet the launcher's global
     policy, as do the module attributes codegen reads. An input Triton's key
     does not cover (`_identity`) gets an identity of its own, which hashes the
-    IR the frontend built. Any other input keeps Triton's identity. A miss
-    lowers that IR.
+    IR the frontend built. Any other input keeps Triton's identity, for
+    `triton_cache` to check. Whichever compiles lowers that IR, once.
     """
     base = _imports.ASTSource
     if gluon:
@@ -355,11 +354,8 @@ def ast_source_type(gluon: bool) -> type:
 class _Frontend:
     """What one compile's codegen selects and reads, each callee checked as selected."""
 
-    def __init__(self, views: _Views | None, constants: list[Any]) -> None:
+    def __init__(self, views: _Views | None) -> None:
         self.views = views
-        # the ids of the JIT functions the compile's constants are or hold,
-        # which `src.constants` keeps alive
-        self.constants = frozenset(map(id, constants))
         # id -> (callee, the walk's view or None, a fresh probe view or None)
         self.selected: dict[int, tuple[Any, Any, Any]] = {}
         # (id(owner), name, operation) -> (owner, "module.name", value): data a
@@ -374,10 +370,7 @@ class _Frontend:
     @staticmethod
     def run(src: Any, make_ir: Any, *args: Any) -> tuple[Any, _Frontend]:
         """Runs `make_ir` with this thread's codegen checking what it selects."""
-        constants = [
-            fn for value in src.constants.values() for fn in _jit_values(value)
-        ]
-        frontend = _Frontend(getattr(src.fn, "intj_views", None), constants)
+        frontend = _Frontend(getattr(src.fn, "intj_views", None))
         outer = getattr(_CODEGEN, "frontend", None)
         _CODEGEN.frontend = frontend
         try:
@@ -446,10 +439,11 @@ class _Frontend:
             self.reads.add(f"{'default ' if in_default else ''}global {name}")
 
     def read_value(self, fn: Any) -> None:
-        # a constant's JIT function codegen uses other than by calling it
-        # (`FN is first`, `FN.noinline`, `helper(FN)`): Triton keys a constant
-        # by its source, which two such functions can share
-        if id(fn) in self.constants:
+        # a JIT function codegen uses other than by calling it (`FN is first`,
+        # `FN.noinline`, `helper(FN)`), wherever it came from (a constant, a
+        # global, a closure, a module attribute): Triton keys one by its
+        # source, which two such functions can share
+        if not _triton_name(fn):
             self.reads.add(f"jit value {fn.__module__}.{fn.__qualname__}")
 
     def read_call(self, fn: object) -> None:
@@ -510,17 +504,6 @@ class _Frontend:
 _ABSENT = object()
 
 
-def _triton_name(value: object) -> bool:
-    # a Triton module, or an object Triton defines (`tl.static_range`, a method
-    # of a Triton value): fixed by Triton's version, which its key holds
-    module = getattr(
-        value,
-        "__name__" if issubclass(type(value), types.ModuleType) else "__module__",
-        None,
-    )
-    return type(module) is str and (module == "triton" or module.startswith("triton."))
-
-
 def _names_triton(node: ast.expr | None, fn: Any) -> bool:
     # `name.attr...` with `name` a Triton module in `fn`'s globals
     while isinstance(node, ast.Attribute):
@@ -544,179 +527,6 @@ def _kind(value: object) -> str:
     ):
         return "selector"
     return "data"
-
-
-#: what Python code can read module state through, by identity
-_ACCESSORS: tuple[object, ...] = (
-    builtins.getattr,
-    builtins.hasattr,
-    builtins.vars,
-    builtins.globals,
-    builtins.locals,
-    builtins.dir,
-    builtins.eval,
-    builtins.exec,
-    builtins.compile,
-    builtins.__import__,
-    builtins.setattr,
-    builtins.delattr,
-    operator.attrgetter,
-    operator.methodcaller,
-    importlib.import_module,
-    inspect.getattr_static,
-    inspect.getmembers,
-    sys._getframe,  # pyright: ignore[reportPrivateUsage]  # an accessor to refuse
-    object.__getattribute__,
-    type.__getattribute__,
-    types.ModuleType.__getattribute__,
-)
-
-_ACCESSOR_IDS = frozenset(map(id, _ACCESSORS))
-
-#: attributes that reach a namespace, on any object
-_STATE_ATTRIBUTES = frozenset(
-    {
-        "__dict__",
-        "__globals__",
-        "__closure__",
-        "__builtins__",
-        "__getattribute__",
-        "__getattr__",
-        "f_globals",
-        "f_locals",
-    }
-)
-
-_UNKNOWN = object()
-
-
-class _Bindings:
-    """What each name in a function's source can hold, as Python resolves it.
-
-    A name bound anywhere in the source (nested scopes included) is local, and
-    holds what its plain assignments hold (`lookup = getattr`); any other
-    binding (a parameter, a loop or `with` target, an import) is unknown. Any
-    other name is the closure's, the module's or a builtin.
-    """
-
-    def __init__(self, func: Any, node: ast.AST) -> None:
-        self._func = func
-        self._local: dict[str, list[ast.expr | None]] = {}
-
-        def bind(name: str | None, expr: ast.expr | None = None) -> None:
-            if name is not None:
-                self._local.setdefault(name, []).append(expr)
-
-        assigned: set[int] = set()  # targets bound with their value
-        for sub in ast.walk(node):  # an assignment before its target
-            if isinstance(sub, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-                targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
-                target = targets[0]
-                if len(targets) == 1 and isinstance(target, ast.Name) and sub.value:
-                    bind(target.id, sub.value)
-                    assigned.add(id(target))
-            elif isinstance(sub, ast.Name) and not isinstance(sub.ctx, ast.Load):
-                if id(sub) not in assigned:
-                    bind(sub.id)
-            elif isinstance(sub, ast.arg):
-                bind(sub.arg)
-            elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if sub is not node:
-                    bind(sub.name)
-            elif isinstance(sub, ast.alias):
-                bind((sub.asname or sub.name).split(".")[0])
-            elif isinstance(sub, (ast.Global, ast.Nonlocal)):
-                for name in sub.names:
-                    bind(name)
-            elif isinstance(sub, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
-                bind(sub.name)
-            elif isinstance(sub, ast.MatchMapping):
-                bind(sub.rest)
-
-    def values(
-        self, node: ast.expr, seen: frozenset[str] = frozenset()
-    ) -> list[object]:
-        """Returns each object `node` can evaluate to, `_UNKNOWN` for any it cannot tell."""
-        if isinstance(node, ast.Name):
-            if node.id not in self._local:
-                return [self._outer(node.id)]
-            if node.id in seen:
-                return [_UNKNOWN]
-            found: list[object] = []
-            for expr in self._local[node.id]:
-                found += (
-                    [_UNKNOWN] if expr is None else self.values(expr, seen | {node.id})
-                )
-            return found
-        if isinstance(node, ast.Attribute):
-            return [
-                vars(owner).get(node.attr, _UNKNOWN) if _is_module(owner) else _UNKNOWN
-                for owner in self.values(node.value, seen)
-            ]
-        return [_UNKNOWN]
-
-    def _outer(self, name: str) -> object:
-        code = self._func.__code__
-        if name in code.co_freevars:
-            try:
-                return self._func.__closure__[
-                    code.co_freevars.index(name)
-                ].cell_contents
-            except ValueError:  # an empty cell
-                return _UNKNOWN
-        scope = self._func.__globals__
-        return scope[name] if name in scope else vars(builtins).get(name, _UNKNOWN)
-
-
-def _is_module(value: object) -> bool:
-    return issubclass(type(value), types.ModuleType)
-
-
-def dynamic_reads(fn: Any) -> list[str]:
-    """Returns how a constexpr function reads state its walk cannot see.
-
-    A constexpr function runs as plain Python, outside codegen: an accessor in
-    it (`getattr(cfg, "G")`, `vars`, `__dict__`, ...) reads a module nothing
-    records. Names resolve as Python resolves them (`_Bindings`), so an alias of
-    an accessor is one, and a local or parameter named `tl` is not Triton.
-    `getattr`/`hasattr` on a target proven to be a Triton module reads what
-    Triton's version fixes. A call through a callee that cannot be resolved (a
-    parameter, a subscript, a call's result) may be an accessor. (Triton's walk
-    refuses a plain function a global, a closure or a module attribute holds.)
-    A JIT function compiles through codegen, which records its reads, so it has
-    none here.
-    """
-    if issubclass(type(fn), _imports.JITFunction) or _triton_name(fn):
-        return []
-    node = fn.parse().body[0]
-    bindings = _Bindings(fn.fn, node)
-    found: list[str] = []
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Attribute) and (
-            sub.attr in _STATE_ATTRIBUTES
-            or any(value is sys.modules for value in bindings.values(sub))
-        ):
-            found.append(ast.unparse(sub))
-        if not isinstance(sub, ast.Call):
-            continue
-        callees = bindings.values(sub.func)
-        accessor = next((c for c in callees if id(c) in _ACCESSOR_IDS), None)
-        if accessor is not None:
-            targets = bindings.values(sub.args[0]) if sub.args else []
-            proven = bool(targets) and all(
-                _is_module(t) and _triton_name(t) for t in targets
-            )
-            if not (proven and accessor in (builtins.getattr, builtins.hasattr)):
-                found.append(ast.unparse(sub))
-            continue
-        if not any(callee is _UNKNOWN for callee in callees):
-            continue
-        if isinstance(sub.func, ast.Attribute) and not any(
-            _is_module(owner) for owner in bindings.values(sub.func.value)
-        ):
-            continue  # a method of a value: an argument, or a global the walk checks
-        found.append(f"{ast.unparse(sub.func)}(...), a callee it cannot resolve")
-    return found
 
 
 def dynamic_constexpr_reads(views: _Views) -> list[tuple[str, list[str]]]:
@@ -769,7 +579,9 @@ def _identity(src: Any, native: str, make_ir: Any) -> str:
         ]
     )
     src.intj_adapted = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    src.intj_native = not adapted
+    # Triton's own identity, and its disk cache (`triton_cache`), are this
+    # compile's only if Triton's key covers every input
+    src.intj_eligible = not adapted
     return src.intj_adapted if adapted else native
 
 
@@ -790,13 +602,19 @@ def _classify(src: Any, codegen: _Frontend) -> tuple[bool, list[str], list[objec
     adapted = bool(src.fn.intj_ignored) or bool(src.fn.used_global_vals)
     parts = [f"root {sorted(src.fn.intj_ignored)}"]
     values: list[object] = list(plan._global_values(src.fn))  # pyright: ignore[reportPrivateUsage]  # the launcher's canonical form
-    constants = list(src.constants.values())
+    constants = [_unwrapped(value) for value in src.constants.values()]
     for value in constants:
-        if issubclass(type(value), _imports.JITFunction) and getattr(
-            value, "noinline", False
-        ):
+        if issubclass(type(value), _imports.JITFunction):
+            if getattr(value, "noinline", False):
+                adapted = True
+                parts.append(
+                    f"constexpr noinline {value.__module__}.{value.__qualname__}"
+                )
+        elif not _keyed_exactly(value):
             adapted = True
-            parts.append(f"constexpr noinline {value.__module__}.{value.__qualname__}")
+            parts.append(
+                f"constant {type(value).__module__}.{type(value).__qualname__}"
+            )
     for fn, view, probe in codegen.selected.values():
         name = f"{fn.__module__}.{fn.__qualname__}"
         reads = dynamic_reads(view if view is not None else probe)
@@ -823,6 +641,19 @@ def _classify(src: Any, codegen: _Frontend) -> tuple[bool, list[str], list[objec
     return adapted, parts, values
 
 
+def _unwrapped(value: Any) -> object:
+    return value.value if isinstance(value, _imports.tl.constexpr) else value
+
+
+def _keyed_exactly(value: object) -> bool:
+    # a constant Triton's key tells apart from every other by its text: a flat
+    # exact int, bool or finite float, or None (`7` and `"7"`, or two NaN
+    # payloads, print alike)
+    if value is None or type(value) in (int, bool):
+        return True
+    return type(value) is float and math.isfinite(value)
+
+
 def _dynamic_message(name: str, reads: list[str]) -> str:
     return (
         f"intj: constexpr function {name} reads module state through {reads}, "
@@ -830,58 +661,6 @@ def _dynamic_message(name: str, reads: list[str]) -> str:
         "revalidate; pass the values as arguments instead, or promise they never "
         "change with assume_constant_globals=True"
     )
-
-
-def verified(src: Any, kernel: Any, recompile: Any) -> Any:
-    """Returns `kernel`, unless it is a cached binary built from other IR than intj's.
-
-    Under Triton's own identity, a cache hit means some compile, intj's or
-    Triton's, stored a binary under the same key. Only a compile that recorded
-    no input outside Triton's key has that identity, so every intj writer of the
-    group lowered the same IR. Triton records the frontend IR each group was
-    lowered from (`<name>.source`). If it is missing, does not parse, or is not
-    the IR intj's frontend built (`_same_ir`), the binary is not this
-    compile's: `recompile` then compiles under intj's IR-keyed identity, which
-    lowers the module the identity fingerprints, once. A miss lowered intj's
-    own IR, and an IR-keyed hit carries the IR's fingerprint, so neither needs
-    the check.
-    """
-    prepared = src.__dict__.get("intj_module")
-    if prepared is None:  # a miss lowered it, or no frontend ran
-        return kernel
-    try:
-        if not src.__dict__.get("intj_native") or _same_ir(
-            src, prepared, kernel.asm.get("source")
-        ):
-            return kernel
-        src.intj_identity = src.intj_adapted
-        src.intj_native = False
-        return recompile()  # a miss lowers `prepared`, which `make_ir` still holds
-    finally:
-        src.__dict__.pop("intj_module", None)  # a hit never lowers it
-
-
-def _same_ir(src: Any, prepared: Any, recorded: object) -> bool:
-    """Whether `recorded`, a cache group's `.source`, is `prepared`'s IR, locations aside.
-
-    MLIR's parser reads the text in the prepared module's own dialect-loaded
-    context, and its printer prints both without debug information: locations,
-    which name the source path as Triton's key does not, go; strings and
-    attributes stay as they are.
-    """
-    if not isinstance(recorded, str):
-        return False
-    if recorded == src.intj_ir:  # the same printer's text: the same module
-        return True
-    with tempfile.TemporaryDirectory(prefix="intj-source-") as directory:
-        path = os.path.join(directory, "source.mlir")
-        with open(path, "w", encoding="utf-8") as file:
-            file.write(recorded)
-        try:
-            cached = _imports.ir.parse_mlir_module(path, src.intj_context)
-        except RuntimeError:  # MLIR has printed its diagnostic
-            return False
-    return cast(bool, cached.str_nodebug() == prepared.str_nodebug())
 
 
 def _read_attributes(
@@ -1071,7 +850,6 @@ def _ast_to_ttir() -> Any:
             frontend: _Frontend | None = self.intj_frontend
             if (
                 frontend is not None
-                and frontend.constants
                 and isinstance(node, ast.expr)
                 and id(node) not in self.intj_callees
             ):

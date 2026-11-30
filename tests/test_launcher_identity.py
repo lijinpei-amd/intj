@@ -94,10 +94,11 @@ def identity_store(o):
 def test_a_constexpr_function_sees_the_jit_function_itself(
     tmp_path, monkeypatch, first
 ):
-    """A JIT function passed as a value is the user's object, as in Triton.
+    """A JIT function passed as a value is the user's object, as in Triton: each
+    stores 1, in either order on one cache.
 
-    Both compile to one Triton hash, so in a cold cache whichever compiles first
-    decides the binary for both: each must store 1, in either order.
+    A JIT function used as data leaves Triton's identity, whose key holds its
+    source, not which object it is: intj compiles under its own.
     """
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     module = _module_from_source(tmp_path / "identity_store.py", _IDENTITY_STORE)
@@ -117,7 +118,7 @@ def test_a_constexpr_function_sees_the_jit_function_itself(
         run()
     torch.cuda.synchronize()
     assert (theirs.item(), ours.item()) == (1, 1)
-    assert compiled["intj"].hash == compiled["triton"].hash
+    assert compiled["intj"].hash != compiled["triton"].hash
 
 
 _QUALIFIED_STORE = """
@@ -623,12 +624,13 @@ def user_default_store(out):
 """
 
 
-def test_only_a_default_triton_s_key_misses_gets_intj_s_identity(tmp_path):
+def test_only_a_default_triton_s_key_misses_gets_intj_s_identity(tmp_path, monkeypatch):
     """`dt=tl.int32` is keyed by Triton's version: Triton's identity and binary.
 
     `dt=cfg.DT` was bound from another module when the `def` ran, which
     Triton's key, reading the text, misses: intj's own identity.
     """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     (module,) = _same_file_modules(tmp_path, _DEFAULTS, count=1)
     for store, shared in (
         ("triton_default_store", True),
@@ -808,11 +810,12 @@ def passed_store(out, FN: tl.constexpr):
 """
 
 
-def test_a_constexpr_callee_s_noinline_is_in_the_launcher_key(tmp_path):
+def test_a_constexpr_callee_s_noinline_is_in_the_launcher_key(tmp_path, monkeypatch):
     """One launcher, the same helper source inlined then `noinline`: two specializations.
 
     The inlined one keeps Triton's identity, and so its binary.
     """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     (module,) = _same_file_modules(tmp_path, _CONSTEXPR_CALLEE, count=1)
     launch = make_launcher(module.passed_store, return_compiled=True)
     out = torch.zeros(1, dtype=torch.int32, device="cuda")

@@ -287,13 +287,14 @@ def test_ast_source_hashes_as_triton_launch(kernel):
 
 
 @pytest.mark.parametrize("kernel", PARITY_KERNELS)
-def test_compiled_kernel_hash_matches_triton_launch(kernel):
+def test_compiled_kernel_hash_matches_triton_launch(kernel, tmp_path, monkeypatch):
     """A launcher compiles the kernel Triton's launch does, under its cache key.
 
     So a process using both compiles each kernel once. A Triton-typed `s` of
     1 and of 3 share an intj key (only an empty attrs entry tells them
     apart), so the call that misses decides which of Triton's hashes it gets.
     """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))  # its own groups
     jit = PARITY_KERNELS[kernel]
     plain = make_launcher(jit, return_compiled=True)
     first = {}
@@ -366,8 +367,9 @@ def test_baked_int_specializes_like_triton(kernel):
 
 
 @pytest.mark.parametrize("kernel", ["untyped", "typed", "dns", "dnsa"])
-def test_baked_int_launches_like_triton(kernel):
+def test_baked_int_launches_like_triton(kernel, tmp_path, monkeypatch):
     """A baked RUNTIME `s` launches Triton's binary for its value, hash and result."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))  # its own groups
     jit = PARITY_KERNELS[kernel]
     x = torch.ones(64, device="cuda")
     for value in (0, 1, 3):
@@ -385,13 +387,14 @@ def test_baked_int_launches_like_triton(kernel):
 
 
 @needs_pointer_range
-def test_exactly_compiles_only_its_facts():
+def test_exactly_compiles_only_its_facts(tmp_path, monkeypatch):
     """Every fact fixed states what a hand-written ASTSource attrs entry does.
 
     `{RANGE32: ASSUME}` alone still measures divisibility and finds it on an
     aligned tensor; `{DIV16: NEVER, RANGE32: ASSUME}` compiles pointer_range
     alone, for any tensor, under the hand-written source's hash.
     """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))  # its own groups
     from triton.compiler import ASTSource
 
     x = torch.zeros(4, dtype=torch.int32, device="cuda")

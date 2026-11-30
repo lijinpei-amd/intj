@@ -560,3 +560,87 @@ def test_a_constexpr_function_s_reads_resolve_as_python_resolves_them(
     else:
         with pytest.raises(RuntimeError, match="Unsupported function referenced"):
             _check(target)
+
+
+_CONSTEXPR_SCOPES = """
+import builtins
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = 7
+fake = types.ModuleType("triton.language")
+fake.G = 7
+
+@triton.constexpr_function
+def method():
+    owners = (builtins, cfg)
+    return owners[0].getattr(owners[1], "G")
+
+@triton.constexpr_function
+def mixed(flag):
+    get = getattr
+    if flag:
+        get = flag
+    return get(tl, "int32")
+
+@triton.constexpr_function
+def impostor():
+    return getattr(fake, "G")
+
+@triton.constexpr_function
+def declared():
+    global tl
+    return getattr(tl, "int32")
+
+@triton.constexpr_function
+def comprehension():
+    names = [tl for tl in ("int32",)]
+    return getattr(tl, names[0])
+
+@triton.jit
+def k_method(x, o):
+    tl.store(o, method() + x)
+
+@triton.jit
+def k_mixed(x, o):
+    tl.store(o, x.to(mixed(0)))
+
+@triton.jit
+def k_impostor(x, o):
+    tl.store(o, impostor() + x)
+
+@triton.jit
+def k_declared(x, o):
+    tl.store(o, x.to(declared()))
+
+@triton.jit
+def k_comprehension(x, o):
+    tl.store(o, x.to(comprehension()))
+
+kernel = k_declared
+"""
+
+
+@pytest.mark.parametrize(
+    "name,refused",
+    [
+        ("method", True),
+        ("mixed", True),
+        ("impostor", True),
+        ("declared", False),
+        ("comprehension", False),
+    ],
+)
+def test_a_constexpr_function_s_reads_follow_python_s_scopes(tmp_path, name, refused):
+    """A method call it cannot resolve, a callee one of whose bindings is unknown,
+    and a module merely named `triton.language` read module state: refused. A
+    `global tl` and a comprehension's own `tl` leave Triton's module in place."""
+    kernel = kernel_from_source(tmp_path, _CONSTEXPR_SCOPES)
+    target = kernel.fn.__globals__[f"k_{name}"]
+    if refused:
+        with pytest.raises(UnsupportedKernel, match=rf"constexpr function \S*{name}"):
+            _check(target)
+    else:
+        _check(target)

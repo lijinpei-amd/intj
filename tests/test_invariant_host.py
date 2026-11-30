@@ -11,7 +11,7 @@ Most cases check the key against intj's own compiler input, which cannot see
 a wrong model of Triton; the `*_as_tritons_binder_*` tests check both the key
 and the compiler input against Triton's binder itself.
 
-`test_launcher.py::test_spec_key_is_never_coarser_than_triton` still runs on a
+`test_launcher_parity.py::test_spec_key_is_never_coarser_than_triton` runs on a
 GPU, against Triton's own per-device binder; dynamic options need a GPU too
 (`no_gpu=True` refuses them).
 """

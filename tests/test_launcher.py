@@ -418,6 +418,7 @@ def test_triton_specialization_preserves_explicit_debug(
 )
 def test_annotated_effective_compile_options_and_identity(
     scalar_kernel,
+    tmp_path,
     monkeypatch,
     jit_debug,
     runtime_debug,
@@ -429,6 +430,8 @@ def test_annotated_effective_compile_options_and_identity(
     import triton.compiler
     from triton import knobs
 
+    # a cold cache: the compile miss below reaches Triton's compile
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(scalar_kernel, "debug", False)
     monkeypatch.setattr(knobs.runtime, "debug", False)
     monkeypatch.setattr(knobs.compilation, "instrumentation_mode", "")

@@ -61,6 +61,10 @@ SELECT = (
     " or test_a_kernel_sees_the_real_builtins or test_every_invocation_of_getattr"
     " or test_ir_that_differs_only_inside_a_string or test_the_same_kernel_from_another_path"
     " or test_competing_writers_never_mix or test_a_retry_lowers_the_ir"
+    " or test_jit_data_from_any_origin or test_two_intj_writers_never_mix"
+    " or test_an_integer_and_its_text or test_intj_writers_of_an_integer"
+    " or test_a_group_two_native_writers or test_intj_publishes_one_generation"
+    " or test_a_proof_that_disagrees or test_an_interrupted_publication"
 )
 
 
@@ -1650,6 +1654,154 @@ def test_a_retry_lowers_the_ir_its_identity_fingerprints(tmp_path, monkeypatch):
                 *_gpu_controls(), out
             )
         )
+
+
+# Task 7 render oracle (Round 18) -----------------------------------------------
+_R18_CAPTURED = """
+import types
+import triton
+import triton.language as tl
+
+def make_helper():
+    @triton.jit
+    def helper(v):
+        return v + 1
+    return helper
+
+first = make_helper()
+other = first
+
+def make_root(a, b):
+    @triton.jit
+    def closure_store(out):
+        tl.store(out, 7 if a is b else 19)
+    return closure_store
+
+closure_same = make_root(first, first)
+closure_distinct = make_root(first, make_helper())
+
+cfg = types.ModuleType("cfg")
+cfg.A = cfg.B = first
+
+@triton.jit
+def global_store(out):
+    tl.store(out, 7 if first is other else 19)
+
+@triton.jit
+def attribute_store(out):
+    tl.store(out, 7 if cfg.A is cfg.B else 19)
+"""
+
+_R18_SCALAR = """
+import triton
+import triton.language as tl
+
+@triton.jit
+def scalar_store(out, V: tl.constexpr):
+    tl.store(out, 7 if V == 7 else 19)
+"""
+
+
+def _r18_captured(tmp_path, origin):
+    modules = [_oracle_module(tmp_path / "same_source.py", _R18_CAPTURED) for _ in range(2)]
+    if origin == "closure":
+        return [modules[0].closure_same, modules[0].closure_distinct]
+    if origin == "global":
+        modules[1].other = modules[1].make_helper()
+        return [modules[0].global_store, modules[1].global_store]
+    modules[1].cfg.B = modules[1].make_helper()
+    return [modules[0].attribute_store, modules[1].attribute_store]
+
+
+#: the launch order `_one_cache_then_cold` makes for first=0, then first=1
+_R18_TWICE = (0, 1, 0, 1, 1, 0, 0, 1)
+
+
+@pytest.mark.parametrize("origin", ["closure", "global", "attribute"])
+def test_jit_data_from_any_origin_leaves_triton_s_identity(tmp_path, monkeypatch, origin):
+    """The Task 7 test's eight launches, on Task 6."""
+    kernels = _r18_captured(tmp_path, origin)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    calls = [
+        lambda k=kernels[i]: make_launcher(k, return_compiled=True)(*_gpu_controls(), out)
+        for i in _R18_TWICE
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
+
+
+@pytest.mark.parametrize("reader", [0, 1])
+@pytest.mark.parametrize("origin", ["closure", "global", "attribute"])
+def test_two_intj_writers_never_mix_one_group(tmp_path, monkeypatch, origin, reader):
+    """The Task 7 test's writer A, writer B and reader, in the order their modules
+    resolve, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    kernels = _r18_captured(tmp_path, origin)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for i in (1 - reader, reader, reader):
+        _first_call(lambda k=kernels[i]: make_launcher(k)(*_gpu_controls(), out))
+
+
+def test_an_integer_and_its_text_are_two_inputs(tmp_path, monkeypatch):
+    """The Task 7 test's eight launches, on Task 6."""
+    module = _oracle_module(tmp_path / "same_source.py", _R18_SCALAR)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    calls = [
+        lambda v=(7, "7")[i]: make_launcher(module.scalar_store, return_compiled=True)(
+            *_gpu_controls(), out, v
+        )
+        for i in _R18_TWICE
+    ]
+    _r16_launch_all(tmp_path, monkeypatch, calls)
+
+
+@pytest.mark.parametrize("reader", [0, 1])
+def test_intj_writers_of_an_integer_and_its_text_never_mix(tmp_path, monkeypatch, reader):
+    """The Task 7 test's writer A, writer B and reader, on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _oracle_module(tmp_path / "same_source.py", _R18_SCALAR)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for i in (1 - reader, reader, reader):
+        _first_call(
+            lambda v=(7, "7")[i]: make_launcher(module.scalar_store)(*_gpu_controls(), out, v)
+        )
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["classified", "forced-native"])
+def test_a_group_two_native_writers_mixed_is_not_used(tmp_path, monkeypatch, native):
+    """The Task 7 test's two intj launches (the native ones render nothing), on Task 6."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _oracle_module(tmp_path / "same_source.py", _R18_SCALAR)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for v in ("7", 7):
+        _first_call(lambda v=v: make_launcher(module.scalar_store)(*_gpu_controls(), out, v))
+
+
+def _r18_passed(tmp_path, monkeypatch, count):
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _oracle_module(tmp_path / "same_source.py", _R15_CONSTEXPR_CALLEE)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for _ in range(count):
+        _first_call(
+            lambda: make_launcher(module.passed_store, return_compiled=True)(
+                *_gpu_controls(), out, module.inlined
+            )
+        )
+
+
+def test_intj_publishes_one_generation_with_its_proof(tmp_path, monkeypatch):
+    """The Task 7 test's one intj launch, on Task 6."""
+    _r18_passed(tmp_path, monkeypatch, 1)
+
+
+@pytest.mark.parametrize("tampered", ["proof", "binary"])
+def test_a_proof_that_disagrees_with_its_files_is_not_used(tmp_path, monkeypatch, tampered):
+    """The Task 7 test's two intj launches, on Task 6."""
+    _r18_passed(tmp_path, monkeypatch, 2)
+
+
+def test_an_interrupted_publication_leaves_native_triton_its_own(tmp_path, monkeypatch):
+    """The Task 7 test's two intj launches, on Task 6."""
+    _r18_passed(tmp_path, monkeypatch, 2)
 ''',
     )
 

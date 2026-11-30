@@ -917,6 +917,7 @@ def test_triton_annotations_and_decorator_modes(tmp_path):
     assert (z.types, *_modes(z)) == (None, RUNTIME, NEVER, RUNTIME)
 
 
+@pytest.mark.gpu
 def test_do_not_specialize_pointer_keeps_large_offset():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():

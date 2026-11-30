@@ -347,6 +347,43 @@ ADDED = (
         f"{_L}a_retry_lowers_the_ir_its_identity_fingerprints__read_store__{n}.c"
         for n in range(2)
     ),
+    # Round 18: JIT data of any origin, an integer and its text, mixed native
+    # groups, and intj's own published generations
+    *(
+        f"{_L}jit_data_from_any_origin_leaves_triton_s_identity_{origin}___{origin}_store__{n}.c"
+        for origin in ("closure", "global", "attribute")
+        for n in range(8)
+    ),
+    *(
+        f"{_L}two_intj_writers_never_mix_one_group_{origin}-{reader}___{origin}_store__{n}.c"
+        for origin in ("closure", "global", "attribute")
+        for reader in (0, 1)
+        for n in range(3)
+    ),
+    *(
+        f"{_L}an_integer_and_its_text_are_two_inputs__scalar_store__{n}.c"
+        for n in range(8)
+    ),
+    *(
+        f"{_L}intj_writers_of_an_integer_and_its_text_never_mix_{reader}___scalar_store__{n}.c"
+        for reader in (0, 1)
+        for n in range(3)
+    ),
+    *(
+        f"{_L}a_group_two_native_writers_mixed_is_not_used_{kind}___scalar_store__{n}.c"
+        for kind in ("classified", "forced-native")
+        for n in range(2)
+    ),
+    f"{_L}intj_publishes_one_generation_with_its_proof__passed_store__0.c",
+    *(
+        f"{_L}a_proof_that_disagrees_with_its_files_is_not_used_{tampered}___passed_store__{n}.c"
+        for tampered in ("proof", "binary")
+        for n in range(2)
+    ),
+    *(
+        f"{_L}an_interrupted_publication_leaves_native_triton_its_own__passed_store__{n}.c"
+        for n in range(2)
+    ),
 )
 
 #: renders whose parent test now draws other annotations (Step 4's `_SPECS`)
