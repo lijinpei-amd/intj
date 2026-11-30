@@ -1107,6 +1107,74 @@ def test_an_annotation_reference_is_resolved_or_refused(tmp_path, future, hint, 
         intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
 
 
+_CLOSURE_HOLDER = """
+import types
+import torch
+import intj
+import triton
+import triton.language as tl
+
+
+def make(value):
+    holder = types.ModuleType("holder")
+    holder.constexpr_value = value
+
+    @triton.jit
+    def kernel(x: 'holder.constexpr_value', y):
+        holder  # a free variable: codegen's capture scope holds it
+
+    return kernel
+
+
+arg_kernel = make(intj.Arg(value="constexpr"))
+none_kernel = make(None)
+tensor_kernel = make(torch.Tensor)
+
+
+@triton.jit
+def plain(x, y):
+    pass
+"""
+
+
+def _closure_holder(tmp_path):
+    path = tmp_path / "closure_holder.py"
+    path.write_text(_CLOSURE_HOLDER)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("name", ["arg_kernel", "none_kernel"])
+def test_an_inline_annotation_through_a_closure_is_refused(tmp_path, name):
+    """`'holder.constexpr_value'` names a closure's module: read there, not as text.
+
+    Triton would take the text, which holds "constexpr", for `tl.constexpr`.
+    """
+    kernel = getattr(_closure_holder(tmp_path), name)
+    for _ in range(2):
+        with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+            _check(kernel)
+        with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
+            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
+
+
+def test_a_tensor_hint_through_a_closure_keys_as_unhinted(tmp_path):
+    """The same closure lookup finds `torch.Tensor`: an ignored hint, the unhinted ABI."""
+    import torch
+
+    module = _closure_holder(tmp_path)
+    launch = intj.make_launcher(module.tensor_kernel, no_gpu=True)
+    unhinted = intj.make_launcher(module.plain, no_gpu=True)
+    for args in ((torch.empty(4), torch.empty(4)), (7, 16)):
+        assert launch(0, 0, 1, *args) is None
+        assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(
+            0, *args
+        )
+
+
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
     """The hint is ignored on every parameter kind; the kind is then refused."""
     kernel = kernel_from_source(

@@ -44,6 +44,10 @@ SELECT = (
     " or test_a_callee_the_check_never_walked or test_a_callee_selected_by_codegen"
     " or test_a_module_attribute_a_walked or test_callees_selected_by_codegen"
     " or test_a_gluon_kernel_compiles_a_hinted_helper"
+    " or test_a_tensor_hint_through_a_closure or test_each_callee_codegen_binds"
+    " or test_a_late_callee_s_noinline or test_each_global_value_codegen_reads"
+    " or test_a_module_read_the_check_cannot_see or test_a_late_callee_meets"
+    " or test_only_a_default_triton_s_key_misses"
 )
 
 
@@ -293,6 +297,49 @@ def test_a_hinted_helper_launches_as_the_unhinted_one(tmp_path, future):
     intj.make_launcher(hinted, no_gpu=True).__self__.check()
     launch = intj.make_launcher(hinted, no_gpu=True)
     unhinted = intj.make_launcher(plain, no_gpu=True)
+    for args in ((torch.empty(4), torch.empty(4)), (7, 16)):
+        assert launch(0, 0, 1, *args) is None
+        assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(0, *args)
+
+
+# Task 7 render oracle (Round 14) -----------------------------------------------
+_CLOSURE_HOLDER = """
+import types
+import triton
+import triton.language as tl
+
+
+def make():
+    holder = types.ModuleType("holder")
+
+    @triton.jit
+    def kernel(x, y):
+        holder
+
+    return kernel
+
+
+tensor_kernel = make()
+
+
+@triton.jit
+def plain(x, y):
+    pass
+"""
+
+
+def test_a_tensor_hint_through_a_closure_keys_as_unhinted(tmp_path):
+    """The closure-hinted kernel unhinted, in the hinted test's order."""
+    import torch
+
+    path = tmp_path / "closure_holder.py"
+    path.write_text(_CLOSURE_HOLDER)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    launch = intj.make_launcher(module.tensor_kernel, no_gpu=True)
+    unhinted = intj.make_launcher(module.plain, no_gpu=True)
     for args in ((torch.empty(4), torch.empty(4)), (7, 16)):
         assert launch(0, 0, 1, *args) is None
         assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(0, *args)
@@ -644,6 +691,238 @@ def test_a_gluon_kernel_compiles_a_hinted_helper_from_its_view(tmp_path):
     )
     torch.cuda.synchronize()
     torch.testing.assert_close(o, x * 2.0)
+
+
+# Task 7 render oracle (Round 14): each test's launches, helpers unhinted ------
+_R14_BINDINGS = """
+import types
+import triton
+import triton.language as tl
+
+@triton.jit
+def add1(v):
+    return v + 1
+
+@triton.jit
+def mul5(v):
+    return v * 5
+
+def make(noinline):
+    @triton.jit(noinline=noinline)
+    def helper(v):
+        return v * 5
+    return helper
+
+cfg = types.ModuleType("cfg")
+
+@triton.jit
+def bound_store(out):
+    tl.store(out, getattr(cfg, "FIRST")(getattr(cfg, "SECOND")(3)))
+
+@triton.jit
+def late_store(out):
+    tl.store(out, getattr(cfg, "helper")(3))
+"""
+
+_R14_GLOBAL_READS = """
+import os
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.G = int(os.environ.get("INTJ_TEST_G", "0"))
+
+@triton.jit
+def hinted_helper(v):
+    return v + cfg.G
+
+@triton.jit
+def walked_store(out):
+    tl.store(out, hinted_helper(3))
+
+@triton.jit
+def getattr_store(out):
+    tl.store(out, 3 + getattr(cfg, "G"))
+
+@triton.jit
+def alias_store(out):
+    local_cfg: tl.constexpr = cfg
+    tl.store(out, 3 + local_cfg.G)
+
+@triton.jit
+def defaulted(v, n: tl.constexpr = cfg.G):
+    return v + n
+
+@triton.jit
+def default_store(out):
+    tl.store(out, defaulted(3))
+"""
+
+_R14_TUPLE_READ = """
+import triton
+import triton.language as tl
+
+TABLE = (0,)
+
+@triton.constexpr_function
+def pick(i):
+    return TABLE[i]
+
+@triton.jit
+def tuple_helper(v):
+    return v + pick(0)
+
+@triton.jit
+def tuple_store(out):
+    tl.store(out, tuple_helper(3))
+"""
+
+_R14_LATE_OPTIONAL = """
+import types
+import triton
+import triton.language as tl
+
+@triton.jit
+def helper(v):
+    return v + 7
+
+cfg = types.ModuleType("cfg")
+cfg.helper = helper
+
+@triton.jit
+def late_optional_store(out):
+    tl.store(out, getattr(cfg, "helper")(3))
+"""
+
+
+def _r14_four(tmp_path, monkeypatch, source, kernel, bind, **keywords):
+    """Two imports of one file, each launched in a shared cache, then a cold one."""
+    modules = [_oracle_module(tmp_path / "same_source.py", source) for _ in range(2)]
+    bind(modules)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for cache, module in zip(("shared", "shared", "cold0", "cold1"), modules * 2):
+        monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / cache))
+        _first_call(
+            lambda: make_launcher(
+                getattr(module, kernel), return_compiled=True, **keywords
+            )(*_gpu_controls(), out)
+        )
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_each_callee_codegen_binds_is_in_the_identity(tmp_path, monkeypatch, first):
+    """The Task 7 test's four launches, on Task 6."""
+
+    def bind(modules):
+        for module, (one, two) in zip(modules, (("add1", "mul5"), ("mul5", "add1"))):
+            module.cfg.FIRST = getattr(module, one)
+            module.cfg.SECOND = getattr(module, two)
+
+    _r14_four(tmp_path, monkeypatch, _R14_BINDINGS, "bound_store", bind)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_a_late_callee_s_noinline_is_in_the_identity(tmp_path, monkeypatch, first):
+    """The Task 7 test's four launches, on Task 6."""
+
+    def bind(modules):
+        for module, noinline in zip(modules, (False, True)):
+            module.cfg.helper = module.make(noinline)
+
+    _r14_four(tmp_path, monkeypatch, _R14_BINDINGS, "late_store", bind)
+
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize(
+    "store,promise",
+    [
+        ("walked_store", True),
+        ("getattr_store", True),
+        ("alias_store", True),
+        ("default_store", False),
+        ("tuple_store", True),
+    ],
+)
+def test_each_global_value_codegen_reads_is_in_the_identity(
+    tmp_path, monkeypatch, store, promise, first
+):
+    """The Task 7 test's four launches, on Task 6 (helpers unhinted)."""
+    tuple_read = store == "tuple_store"
+
+    def bind(modules):
+        for module, value in zip(modules, (1, 3) if tuple_read else (7, 29)):
+            if tuple_read:
+                module.TABLE = (value,)
+            else:
+                module.cfg.G = value
+
+    source = _R14_TUPLE_READ if tuple_read else _R14_GLOBAL_READS
+    _r14_four(
+        tmp_path, monkeypatch, source, store, bind, assume_constant_globals=promise
+    )
+
+
+@pytest.mark.parametrize("store", ["getattr_store", "alias_store"])
+def test_a_module_read_the_check_cannot_see_is_refused_when_codegen_makes_it(
+    tmp_path, store
+):
+    """The Task 7 test's one launcher, checked, then called twice, on Task 6."""
+    module = _oracle_module(tmp_path / "same_source.py", _R14_GLOBAL_READS)
+    module.cfg.G = 7
+    launch = make_launcher(getattr(module, store))
+    launch.__self__.check()
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    for _ in range(2):
+        _first_call(lambda: launch(*_gpu_controls(), out))
+
+
+_R14_DEFAULTS = """
+import types
+import triton
+import triton.language as tl
+
+cfg = types.ModuleType("cfg")
+cfg.DT = tl.int32
+
+@triton.jit
+def cast_triton(v, dt: tl.constexpr = tl.int32):
+    return v.to(dt)
+
+@triton.jit
+def cast_user(v, dt: tl.constexpr = cfg.DT):
+    return v.to(dt)
+
+@triton.jit
+def triton_default_store(out):
+    tl.store(out, cast_triton(tl.full((), 3, tl.float32)))
+
+@triton.jit
+def user_default_store(out):
+    tl.store(out, cast_user(tl.full((), 3, tl.float32)))
+"""
+
+
+def test_only_a_default_triton_s_key_misses_gets_intj_s_identity(tmp_path):
+    """The Task 7 test's two launchers, on Task 6."""
+    module = _oracle_module(tmp_path / "same_source.py", _R14_DEFAULTS)
+    for store in ("triton_default_store", "user_default_store"):
+        out = torch.zeros(1, dtype=torch.int32, device="cuda")
+        _first_call(
+            lambda: make_launcher(getattr(module, store), return_compiled=True)(
+                *_gpu_controls(), out
+            )
+        )
+
+
+def test_a_late_callee_meets_triton_s_own_check(tmp_path, monkeypatch):
+    """The Task 7 test's one launcher, called twice, on Task 6 (helper unhinted)."""
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    module = _oracle_module(tmp_path / "same_source.py", _R14_LATE_OPTIONAL)
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    launch = make_launcher(module.late_optional_store)
+    for _ in range(2):
+        _first_call(lambda: launch(*_gpu_controls(), out))
 ''',
     )
 

@@ -206,7 +206,11 @@ cache miss compiles with the new value under the old identity. Triton raises
 instead, on every launch. Values must be `tl.constexpr` wrappers, `int`,
 `float`, `bool`, `str`, `None`, `tl.dtype`, enum members (Gluon's
 `PropagateNan.ALL`), classes, or tuples of these; anything else raises
-`UnsupportedKernel` naming the global and its type.
+`UnsupportedKernel` naming the global and its type. Globals that only the
+compile can see are checked when it runs, before Triton's disk lookup, under
+the same rules and in the compile's identity. That covers the globals of a
+function reached through `getattr`, a local alias or an argument, and a module
+attribute read through `getattr` or an alias.
 
 A class global (a `NamedTuple` the kernel constructs, a Gluon layout class such as
 `AMDWMMALayout`) is keyed by `module.qualname`, like a called `@triton.jit`
@@ -357,8 +361,26 @@ A hint is ignored on the kernel and on each `@triton.jit` function it calls by
 name, module attribute or closure: `check()` walks those, refuses their globals as
 above, and compiles them without the hint. A function reached any other way
 (`getattr(...)`, a local alias, a JIT function passed as an argument) is compiled as
-Triton compiles it: its globals are not checked, and an `Optional[...]` or
-`Union[...]` hint on it fails to compile, as in Triton.
+Triton compiles it. Its check happens at the first compile, before Triton looks
+in its disk cache:
+- Triton's own walk runs on an unstripped copy, so an `Optional[...]` or
+  `Union[...]` hint on it fails, as in Triton.
+- Its globals meet the policy of
+  [`assume_constant_globals`](#assume_constant_globals): refused by default, keyed
+  under the promise.
+
+The same compile-time check covers a module attribute the walk cannot see:
+`getattr(cfg, "G")`, or `local: tl.constexpr = cfg` then `local.G`. A direct
+`cfg.G` is refused at `check()`. A default that names a global (`n=cfg.G`) is
+allowed, as Triton allows it.
+
+A compile reads more than its key needs to be correct in every case. That
+covers a function reached as above, a module attribute, a callee default written
+as an expression, a global under the promise, and a stripped hint. Such a
+compile gets an identity of intj's own. It hashes the IR the frontend built, so
+each call binding, `noinline` setting and baked value gets its own binary in
+Triton's disk cache. Any other compile keeps Triton's identity, and shares
+Triton's binary.
 
 ### `Arg`
 

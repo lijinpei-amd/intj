@@ -287,9 +287,12 @@ def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
 
 # A module dlopens its driver by absolute path: the launcher base's digest
 # directory, or a pytest tmp dir. Neither says anything about the render.
-#: the generated driver load around a plain path or soname: no quote,
-#: backslash or control character, so the C string is the text between quotes
-_DLOPEN = re.compile(r'^  void \*gpu = intj_dlopen\("[^"\\\x00-\x1f\x7f]+"\);$')
+#: the generated driver load around a plain path or soname: ASCII letters,
+#: digits and `_./+=,:@%~-` only, so the C string is exactly the text between
+#: the quotes (no escape, quote, space, control or other Unicode character)
+_DLOPEN = re.compile(
+    r'^  void \*gpu = intj_dlopen\("[A-Za-z0-9_./+=,:@%~-]+"\);$', re.ASCII
+)
 _DLOPEN_LINE = '  void *gpu = intj_dlopen("<path>");'
 #: what C reads as whitespace inside a line
 _C_SPACE = " \t\v\f\r"

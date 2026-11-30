@@ -294,12 +294,37 @@ def test_a_blank_line_ending_a_continued_directive_counts(tmp_path):
 
 @pytest.mark.parametrize(
     "literal",
-    ['"/mnt\\000/b.so"', '"/a/b.so" "x"', '""', '"/a/\\"b.so"', '"/a/b.so"  '],
-    ids=["nul-escape", "concatenated", "empty", "escaped-quote", "trailing-space"],
+    [
+        '"/mnt\\000/b.so"',
+        '"/a/b.so" "x"',
+        '""',
+        '"/a/\\"b.so"',
+        '"/a/b.so"  ',
+        '"/mnt\u0085/b.so"',
+        '"/mnt\u2028/b.so"',
+        '"/mnt\u00a0/b.so"',
+        '"/mnt\x7f/b.so"',
+        '"/mnt\t/b.so"',
+        '"/mnt /b.so"',
+    ],
+    ids=[
+        "nul-escape",
+        "concatenated",
+        "empty",
+        "escaped-quote",
+        "trailing-space",
+        "c1-next-line",
+        "line-separator",
+        "no-break-space",
+        "delete",
+        "tab",
+        "space",
+    ],
 )
 def test_only_a_plain_driver_path_is_normalized(tmp_path, literal):
     """The generated `intj_dlopen` statement is normalized only around a plain path:
-    `"/mnt\\000/b.so"` is a C string that ends at `/mnt`."""
+    `"/mnt\\000/b.so"` is a C string that ends at `/mnt`, and GCC keeps a raw
+    U+0085 in the string, so `dlopen` looks for another file."""
     edited = _C.replace('intj_dlopen("/a/b.so");', f"intj_dlopen({literal});")
     assert edited != _C
     assert _verdict(tmp_path, edited) == "changed"

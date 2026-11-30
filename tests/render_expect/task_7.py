@@ -198,6 +198,42 @@ ADDED = (
         f"{_L}optional_and_union_hints_compile_and_launch_{future}___hinted_store__0.c"
         for future in ("evaluated", "postponed")
     ),
+    # Round 14: bindings, noinline and global values (each launched in one shared
+    # cache, then a cold one), compile-time refusals, defaults, a closure hint
+    *(
+        f"{_L}{test}_{first}___{kernel}__{n}.c"
+        for test, kernel in (
+            ("each_callee_codegen_binds_is_in_the_identity", "bound_store"),
+            ("a_late_callee_s_noinline_is_in_the_identity", "late_store"),
+        )
+        for first in (0, 1)
+        for n in range(4)
+    ),
+    *(
+        f"{_L}each_global_value_codegen_reads_is_in_the_identity_{store}-{promise}-{first}___{store}__{n}.c"
+        for store, promise in (
+            ("walked_store", True),
+            ("getattr_store", True),
+            ("alias_store", True),
+            ("default_store", False),
+            ("tuple_store", True),
+        )
+        for first in (0, 1)
+        for n in range(4)
+    ),
+    *(
+        f"{_L}a_module_read_the_check_cannot_see_is_refused_when_codegen_makes_it_{store}___{store}__0.c"
+        for store in ("getattr_store", "alias_store")
+    ),
+    f"{_L}a_late_callee_meets_triton_s_own_check__late_optional_store__0.c",
+    *(
+        f"{_L}only_a_default_triton_s_key_misses_gets_intj_s_identity__{store}__0.c"
+        for store in ("triton_default_store", "user_default_store")
+    ),
+    *(
+        f"tests_test_annotation.py_test_a_tensor_hint_through_a_closure_keys_as_unhinted__{kernel}__0.c"
+        for kernel in ("kernel", "plain")
+    ),
 )
 
 #: renders whose parent test now draws other annotations (Step 4's `_SPECS`)

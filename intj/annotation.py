@@ -9,6 +9,7 @@ kernel signature and Triton's `do_not_specialize*` into one
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import enum
 import inspect
@@ -457,8 +458,23 @@ def _is_tensor_hint_node(
 
 
 def _namespace(jit_func: Any) -> Mapping[str, object]:
+    """Returns the names a kernel's annotations read: its closure's, then its globals.
+
+    The order codegen's capture scope looks them up in. A cell is read as it
+    stands; nothing is evaluated.
+    """
     fn = getattr(jit_func, "fn", None)
-    return cast("Mapping[str, object]", getattr(fn, "__globals__", {}))
+    scope = cast("Mapping[str, object]", getattr(fn, "__globals__", {}))
+    closure = getattr(fn, "__closure__", None)
+    if fn is None or not closure:
+        return scope
+    cells: dict[str, object] = {}
+    for name, cell in zip(fn.__code__.co_freevars, closure):
+        try:
+            cells[name] = cell.cell_contents
+        except ValueError:  # an empty cell: not yet assigned
+            continue
+    return collections.ChainMap(cells, cast("dict[str, object]", scope))
 
 
 def ignored_params(jit_func: Any) -> frozenset[str]:
