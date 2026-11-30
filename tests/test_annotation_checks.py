@@ -590,6 +590,14 @@ def impostor():
     return getattr(fake, "G")
 
 @triton.constexpr_function
+def width(n):
+    return n.bit_length()
+
+@triton.constexpr_function
+def literal():
+    return (123).bit_length()
+
+@triton.constexpr_function
 def declared():
     global tl
     return getattr(tl, "int32")
@@ -612,6 +620,14 @@ def k_impostor(x, o):
     tl.store(o, impostor() + x)
 
 @triton.jit
+def k_width(x, o):
+    tl.store(o, width(33) + x)
+
+@triton.jit
+def k_literal(x, o):
+    tl.store(o, literal() + x)
+
+@triton.jit
 def k_declared(x, o):
     tl.store(o, x.to(declared()))
 
@@ -626,7 +642,9 @@ kernel = k_declared
 @pytest.mark.parametrize(
     "name,refused",
     [
-        ("method", True),
+        ("method", False),
+        ("width", False),
+        ("literal", False),
         ("mixed", True),
         ("impostor", True),
         ("declared", False),
@@ -634,9 +652,12 @@ kernel = k_declared
     ],
 )
 def test_a_constexpr_function_s_reads_follow_python_s_scopes(tmp_path, name, refused):
-    """A method call it cannot resolve, a callee one of whose bindings is unknown,
-    and a module merely named `triton.language` read module state: refused. A
-    `global tl` and a comprehension's own `tl` leave Triton's module in place."""
+    """A callee one of whose bindings is unknown, and a module merely named
+    `triton.language`, read module state: refused. A `global tl` and a
+    comprehension's own `tl` leave Triton's module in place. A method of a
+    value it cannot resolve is the value's own: `n.bit_length()` and
+    `(123).bit_length()` pass, and so, as a documented limitation, does a
+    method through a container (`owners[0].getattr(...)`)."""
     kernel = kernel_from_source(tmp_path, _CONSTEXPR_SCOPES)
     target = kernel.fn.__globals__[f"k_{name}"]
     if refused:

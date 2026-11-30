@@ -4,9 +4,14 @@ A constexpr function runs as plain Python, outside codegen, so an accessor in it
 (`getattr(cfg, "G")`, `vars`, `__dict__`, ...) reads a module that neither
 `check()`'s walk nor codegen sees. `dynamic_reads` finds such reads statically:
 names resolve as Python resolves them (`Bindings`), and a call whose callee it
-cannot resolve, a method of an unknown value included, may be an accessor.
-`getattr`/`hasattr` on a target proven to be one of Triton's own modules reads
-what Triton's version fixes.
+cannot resolve may be an accessor. A method of a value it cannot resolve
+(`n.bit_length()`) is the value's own and passes. `getattr`/`hasattr` on a
+target proven to be one of Triton's own modules reads what Triton's version
+fixes.
+
+What it cannot see stays a documented limitation (docs/Usage.md): a read
+through a method of a container (`owners[0].getattr(...)`), an accessor reached
+dynamically, introspection.
 """
 
 from __future__ import annotations
@@ -298,6 +303,15 @@ def dynamic_reads(fn: Any) -> list[str]:
             continue
         callees = bindings.values(sub.func)
         if any(callee is UNKNOWN for callee in callees):
+            accessor = any(id(callee) in _ACCESSOR_IDS for callee in callees)
+            if (
+                isinstance(sub.func, ast.Attribute)
+                and not accessor
+                and not any(
+                    is_module(owner) for owner in bindings.values(sub.func.value)
+                )
+            ):
+                continue  # a method of a value: an argument, or a global the walk checks
             found.append(f"{ast.unparse(sub.func)}(...), a callee it cannot resolve")
             continue
         if not any(id(callee) in _ACCESSOR_IDS for callee in callees):

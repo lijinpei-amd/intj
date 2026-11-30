@@ -62,9 +62,8 @@ SELECT = (
     " or test_ir_that_differs_only_inside_a_string or test_the_same_kernel_from_another_path"
     " or test_competing_writers_never_mix or test_a_retry_lowers_the_ir"
     " or test_jit_data_from_any_origin or test_two_intj_writers_never_mix"
-    " or test_an_integer_and_its_text or test_intj_writers_of_an_integer"
-    " or test_a_group_two_native_writers or test_intj_publishes_one_generation"
-    " or test_a_proof_that_disagrees or test_an_interrupted_publication"
+    " or test_a_pure_constexpr_method or test_a_plain_string_constexpr"
+    " or test_native_triton_s_group_at_another or test_a_native_key_override"
 )
 
 
@@ -1692,16 +1691,6 @@ def attribute_store(out):
     tl.store(out, 7 if cfg.A is cfg.B else 19)
 """
 
-_R18_SCALAR = """
-import triton
-import triton.language as tl
-
-@triton.jit
-def scalar_store(out, V: tl.constexpr):
-    tl.store(out, 7 if V == 7 else 19)
-"""
-
-
 def _r18_captured(tmp_path, origin):
     modules = [_oracle_module(tmp_path / "same_source.py", _R18_CAPTURED) for _ in range(2)]
     if origin == "closure":
@@ -1741,67 +1730,81 @@ def test_two_intj_writers_never_mix_one_group(tmp_path, monkeypatch, origin, rea
         _first_call(lambda k=kernels[i]: make_launcher(k)(*_gpu_controls(), out))
 
 
-def test_an_integer_and_its_text_are_two_inputs(tmp_path, monkeypatch):
-    """The Task 7 test's eight launches, on Task 6."""
-    module = _oracle_module(tmp_path / "same_source.py", _R18_SCALAR)
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    calls = [
-        lambda v=(7, "7")[i]: make_launcher(module.scalar_store, return_compiled=True)(
-            *_gpu_controls(), out, v
-        )
-        for i in _R18_TWICE
-    ]
-    _r16_launch_all(tmp_path, monkeypatch, calls)
+# Task 7 render oracle (Round 19) -----------------------------------------------
+_R19_ORDINARY = """
+import triton
+import triton.language as tl
+
+@triton.constexpr_function
+def width(n):
+    return n.bit_length()
+
+@triton.constexpr_function
+def literal():
+    return (123).bit_length()
+
+@triton.jit
+def width_store(out, N: tl.constexpr):
+    tl.store(out, width(N))
+
+@triton.jit
+def literal_store(out):
+    tl.store(out, literal())
+
+@triton.jit
+def activation_store(out, ACTIVATION: tl.constexpr):
+    tl.store(out, 3 if ACTIVATION == "relu" else 5)
+
+@triton.jit
+def int_store(out, V: tl.constexpr):
+    tl.store(out, V + 1)
+
+@triton.jit
+def store(out):
+    tl.store(out, 7)
+"""
 
 
-@pytest.mark.parametrize("reader", [0, 1])
-def test_intj_writers_of_an_integer_and_its_text_never_mix(tmp_path, monkeypatch, reader):
-    """The Task 7 test's writer A, writer B and reader, on Task 6."""
+def _r19_ordinary(tmp_path, monkeypatch, where="k.py"):
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
-    module = _oracle_module(tmp_path / "same_source.py", _R18_SCALAR)
+    path = tmp_path / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _oracle_module(path, _R19_ORDINARY)
+
+
+def _r19_launch(kernel, *args):
     out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    for i in (1 - reader, reader, reader):
-        _first_call(
-            lambda v=(7, "7")[i]: make_launcher(module.scalar_store)(*_gpu_controls(), out, v)
-        )
+    _first_call(lambda: make_launcher(kernel, return_compiled=True)(*_gpu_controls(), out, *args))
 
 
-@pytest.mark.parametrize("native", [False, True], ids=["classified", "forced-native"])
-def test_a_group_two_native_writers_mixed_is_not_used(tmp_path, monkeypatch, native):
-    """The Task 7 test's two intj launches (the native ones render nothing), on Task 6."""
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
-    module = _oracle_module(tmp_path / "same_source.py", _R18_SCALAR)
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    for v in ("7", 7):
-        _first_call(lambda v=v: make_launcher(module.scalar_store)(*_gpu_controls(), out, v))
+@pytest.mark.parametrize(
+    "store,args,expected",
+    [("width_store", (33,), 6), ("literal_store", (), 7)],
+    ids=["parameter", "literal"],
+)
+def test_a_pure_constexpr_method_needs_no_promise(tmp_path, monkeypatch, store, args, expected):
+    """The Task 7 test's one intj launch, on Task 6 (its check renders nothing)."""
+    module = _r19_ordinary(tmp_path, monkeypatch)
+    _r19_launch(getattr(module, store), *args)
 
 
-def _r18_passed(tmp_path, monkeypatch, count):
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
-    module = _oracle_module(tmp_path / "same_source.py", _R15_CONSTEXPR_CALLEE)
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    for _ in range(count):
-        _first_call(
-            lambda: make_launcher(module.passed_store, return_compiled=True)(
-                *_gpu_controls(), out, module.inlined
-            )
-        )
-
-
-def test_intj_publishes_one_generation_with_its_proof(tmp_path, monkeypatch):
+@pytest.mark.parametrize("first", ["intj", "native"])
+def test_a_plain_string_constexpr_keeps_triton_s_identity(tmp_path, monkeypatch, first):
     """The Task 7 test's one intj launch, on Task 6."""
-    _r18_passed(tmp_path, monkeypatch, 1)
+    module = _r19_ordinary(tmp_path, monkeypatch)
+    _r19_launch(module.activation_store, "relu")
 
 
-@pytest.mark.parametrize("tampered", ["proof", "binary"])
-def test_a_proof_that_disagrees_with_its_files_is_not_used(tmp_path, monkeypatch, tampered):
-    """The Task 7 test's two intj launches, on Task 6."""
-    _r18_passed(tmp_path, monkeypatch, 2)
+def test_native_triton_s_group_at_another_path_is_reused(tmp_path, monkeypatch):
+    """The Task 7 test's one intj launch, at path B, on Task 6."""
+    module = _r19_ordinary(tmp_path, monkeypatch, where="b/k.py")
+    _r19_launch(module.int_store, 6)
 
 
-def test_an_interrupted_publication_leaves_native_triton_its_own(tmp_path, monkeypatch):
-    """The Task 7 test's two intj launches, on Task 6."""
-    _r18_passed(tmp_path, monkeypatch, 2)
+def test_a_native_key_override_reaches_intj_s_compile(tmp_path, monkeypatch):
+    """The Task 7 test's one intj launch, on Task 6."""
+    module = _r19_ordinary(tmp_path, monkeypatch)
+    _r19_launch(module.store)
 ''',
     )
 

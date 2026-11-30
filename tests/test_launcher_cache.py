@@ -1,7 +1,7 @@
 # pyright: standard
-"""Which Triton disk-cache group a compile may use: native identity only for inputs
-Triton's key covers, groups published as one generation, and native groups used
-only for the binary of the IR intj prepared.
+"""Which Triton disk-cache group a compile may use: JIT data of any origin leaves
+Triton's identity, and ordinary kernels keep native Triton's identity, overrides
+and cache reuse.
 
 Kernels and shared helpers live in `test_launcher.py`.
 """
@@ -9,19 +9,14 @@ Kernels and shared helpers live in `test_launcher.py`.
 from __future__ import annotations
 
 import base64
-import json
-import pathlib
 
 import pytest
 import torch
 
 from intj import make_launcher
 from test_launcher import _gpu_controls
-from test_launcher_identity import (
-    _CONSTEXPR_CALLEE,
-    _one_cache_then_cold,
-    _same_file_modules,
-)
+from test_launcher import _module_from_source
+from test_launcher_identity import _one_cache_then_cold, _same_file_modules
 
 #: tests moved out of test_launcher.py keep their render names (tests/render_dump.py)
 RENDER_DUMP_FILE = "test_launcher.py"
@@ -139,146 +134,126 @@ def test_two_intj_writers_never_mix_one_group(tmp_path, monkeypatch, origin, rea
     assert _value(make_launcher(kernels[reader])) == expected[reader]
 
 
-_SCALAR = """
+_ORDINARY = """
 import triton
 import triton.language as tl
 
+@triton.constexpr_function
+def width(n):
+    return n.bit_length()
+
+@triton.constexpr_function
+def literal():
+    return (123).bit_length()
+
 @triton.jit
-def scalar_store(out, V: tl.constexpr):
-    tl.store(out, 7 if V == 7 else 19)
+def width_store(out, N: tl.constexpr):
+    tl.store(out, width(N))
+
+@triton.jit
+def literal_store(out):
+    tl.store(out, literal())
+
+@triton.jit
+def activation_store(out, ACTIVATION: tl.constexpr):
+    tl.store(out, 3 if ACTIVATION == "relu" else 5)
+
+@triton.jit
+def int_store(out, V: tl.constexpr):
+    tl.store(out, V + 1)
+
+@triton.jit
+def store(out):
+    tl.store(out, 7)
 """
 
 
-def test_an_integer_and_its_text_are_two_inputs(tmp_path, monkeypatch):
-    """`V = 7` and `V = "7"` print alike in Triton's key: two binaries, either order."""
-    (module,) = _same_file_modules(tmp_path, _SCALAR, count=1)
-    launches = [
-        lambda *a, v=v: make_launcher(module.scalar_store, return_compiled=True)(*a, v)
-        for v in (7, "7")
+def _ordinary(tmp_path, monkeypatch, cache="cache", where="k.py"):
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / cache))
+    path = tmp_path / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _module_from_source(path, _ORDINARY)
+
+
+def _native(kernel, *args):
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    compiled = kernel[(1,)](out, *args)
+    torch.cuda.synchronize()
+    return out.item(), compiled
+
+
+def _intj(kernel, *args):
+    out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    compiled = make_launcher(kernel, return_compiled=True)(*_gpu_controls(), out, *args)
+    torch.cuda.synchronize()
+    return out.item(), compiled
+
+
+@pytest.mark.parametrize(
+    "store,args,expected",
+    [("width_store", (33,), 6), ("literal_store", (), 7)],
+    ids=["parameter", "literal"],
+)
+def test_a_pure_constexpr_method_needs_no_promise(
+    tmp_path, monkeypatch, store, args, expected
+):
+    """`n.bit_length()` and `(123).bit_length()` read no module state: `check()`
+    admits them by default, and the compile stores what native Triton stores,
+    under its hash."""
+    module = _ordinary(tmp_path, monkeypatch)
+    kernel = getattr(module, store)
+    make_launcher(kernel).__self__.check()
+    value, compiled = _intj(kernel, *args)
+    native_value, native = _native(kernel, *args)
+    assert value == native_value == expected
+    assert compiled.hash == native.hash
+
+
+@pytest.mark.parametrize("first", ["intj", "native"])
+def test_a_plain_string_constexpr_keeps_triton_s_identity(tmp_path, monkeypatch, first):
+    """`ACTIVATION="relu"`: one source hash and one binary with native Triton, in
+    either order on one cache."""
+    module = _ordinary(tmp_path, monkeypatch)
+    runs = [
+        lambda: _intj(module.activation_store, "relu"),
+        lambda: _native(module.activation_store, "relu"),
     ]
-    for first in (0, 1):
-        _one_cache_then_cold(
-            tmp_path / str(first), monkeypatch, launches, [7, 19], first
-        )
+    if first == "native":
+        runs.reverse()
+    (a, ka), (b, kb) = (run() for run in runs)
+    assert a == b == 3
+    assert ka.hash == kb.hash
+    assert ka.src.hash() == kb.src.hash()
 
 
-@pytest.mark.parametrize("reader", [0, 1])
-def test_intj_writers_of_an_integer_and_its_text_never_mix(
-    tmp_path, monkeypatch, reader
-):
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
-    (module,) = _same_file_modules(tmp_path, _SCALAR, count=1)
-    values, expected = (7, "7"), (7, 19)
-    a, b = (1 - reader, reader)
-    _interleaved(
-        lambda: _value(make_launcher(module.scalar_store), values[a]),
-        lambda: _value(make_launcher(module.scalar_store), values[b]),
+def test_native_triton_s_group_at_another_path_is_reused(tmp_path, monkeypatch):
+    """Native Triton compiles a kernel at path A; intj compiles the same source at
+    path B into the same cache: Triton's key leaves the path out, the recorded IR
+    differs only in its locations, and intj reuses A's binary under its hash."""
+    a = _ordinary(tmp_path, monkeypatch, where="a/k.py")
+    value, native = _native(a.int_store, 6)
+    b = _ordinary(tmp_path, monkeypatch, where="b/k.py")
+    ours, compiled = _intj(b.int_store, 6)
+    assert value == ours == 7
+    assert compiled.hash == native.hash
+    assert compiled.kernel == native.kernel
+
+
+def test_a_native_key_override_reaches_intj_s_compile(tmp_path, monkeypatch):
+    """A `TRITON_KERNEL_OVERRIDE` file under the kernel's own source hash replaces
+    its TTIR in intj's compile as in Triton's: the store writes 19, not 7."""
+    module = _ordinary(tmp_path, monkeypatch, cache="seed")
+    value, native = _native(module.store)
+    assert value == 7
+    name = base64.b32encode(bytes.fromhex(native.src.hash())).decode().rstrip("=")
+    override = tmp_path / "override" / name
+    override.mkdir(parents=True)
+    ttir = native.asm["ttir"]
+    assert "arith.constant 7 : i32" in ttir
+    (override / "store.ttir").write_text(
+        ttir.replace("arith.constant 7 : i32", "arith.constant 19 : i32")
     )
-    assert (
-        _value(make_launcher(module.scalar_store), values[reader]) == expected[reader]
-    )
-
-
-@pytest.mark.parametrize("native", [False, True], ids=["classified", "forced-native"])
-def test_a_group_two_native_writers_mixed_is_not_used(tmp_path, monkeypatch, native):
-    """Native Triton writes `V = 7` and `V = "7"` under one key, interleaved: the
-    group holds the string's frontend IR beside the integer's binary. intj,
-    reading for the string, stores 19, even when forced onto Triton's identity
-    with a matching source record."""
-    from intj import kernel_view
-
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
-    (module,) = _same_file_modules(tmp_path, _SCALAR, count=1)
-    kernel = module.scalar_store
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    _interleaved(lambda: kernel[(1,)](out, 7), lambda: kernel[(1,)](out, "7"))
-    if native:
-        monkeypatch.setattr(
-            kernel_view, "_classify", lambda src, codegen: (False, [], [])
-        )
-    assert _value(make_launcher(kernel), "7") == 19
-    assert _value(make_launcher(kernel), 7) == 7
-
-
-def _group(compiled):
-    """The native group a compile returned, as Triton's file cache stores it."""
-    from triton import knobs
-
-    name = base64.b32encode(bytes.fromhex(compiled.hash)).decode().rstrip("=")
-    record = pathlib.Path(knobs.cache.dir) / name / f"__grp__{compiled.name}.json"
-    return json.loads(record.read_text())["child_paths"]
-
-
-def _passed(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
-    (module,) = _same_file_modules(tmp_path, _CONSTEXPR_CALLEE, count=1)
-    launch = lambda: make_launcher(module.passed_store, return_compiled=True)  # noqa: E731
-    return module, launch
-
-
-def _native_hash(module):
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    compiled = module.passed_store[(1,)](out, module.inlined)
-    torch.cuda.synchronize()
-    assert out.item() == 15
-    return compiled.hash
-
-
-def test_intj_publishes_one_generation_with_its_proof(tmp_path, monkeypatch):
-    """intj's native group: every file in one private directory, with a proof,
-    which native Triton reads as its own."""
-    module, launch = _passed(tmp_path, monkeypatch)
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    compiled = launch()(*_gpu_controls(), out, module.inlined)
-    paths = _group(compiled)
-    assert len({pathlib.Path(p).parent for p in paths.values()}) == 1
-    assert any(name.endswith(".intj") for name in paths)
-    assert _native_hash(module) == compiled.hash
-
-
-@pytest.mark.parametrize("tampered", ["proof", "binary"])
-def test_a_proof_that_disagrees_with_its_files_is_not_used(
-    tmp_path, monkeypatch, tampered
-):
-    """A native group whose proof does not match its own files: intj compiles the
-    IR it prepared under its own identity."""
-    module, launch = _passed(tmp_path, monkeypatch)
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    compiled = launch()(*_gpu_controls(), out, module.inlined)
-    paths = _group(compiled)
-    if tampered == "proof":
-        path = pathlib.Path(next(p for n, p in paths.items() if n.endswith(".intj")))
-        proof = json.loads(path.read_text())
-        proof["binary"] = "0" * 64
-        path.write_text(json.dumps(proof))
-    else:
-        from triton.compiler import make_backend
-
-        from intj.backend import current_target
-
-        binary = f".{getattr(make_backend(current_target()), 'binary_ext')}"
-        path = pathlib.Path(next(p for n, p in paths.items() if n.endswith(binary)))
-        path.write_bytes(path.read_bytes() + b"\0")
-    again = launch()(*_gpu_controls(), out, module.inlined)
-    torch.cuda.synchronize()
-    assert out.item() == 15
-    assert again.hash != compiled.hash
-
-
-def test_an_interrupted_publication_leaves_native_triton_its_own(tmp_path, monkeypatch):
-    """The group record never written: native Triton compiles for itself, and intj
-    then reuses that binary under Triton's hash once its own compile agrees."""
-    from intj import triton_cache
-
-    module, launch = _passed(tmp_path, monkeypatch)
-    out = torch.zeros(1, dtype=torch.int32, device="cuda")
-
-    def interrupted(*args, **kwargs):
-        raise OSError("interrupted")
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(triton_cache, "_put_group", interrupted)
-        first = launch()(*_gpu_controls(), out, module.inlined)
-    native = _native_hash(module)
-    assert first.hash != native
-    assert launch()(*_gpu_controls(), out, module.inlined).hash == native
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cold"))
+    monkeypatch.setenv("TRITON_KERNEL_OVERRIDE", "1")
+    monkeypatch.setenv("TRITON_OVERRIDE_DIR", str(tmp_path / "override"))
+    assert _intj(module.store)[0] == 19

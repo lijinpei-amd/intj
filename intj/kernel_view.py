@@ -33,15 +33,13 @@ Triton's key does not cover:
   `getattr`/`hasattr`;
 - callee defaults written as expressions;
 - a JIT function used other than as a call's callee (compared, read, passed),
-  wherever it came from;
-- a constant other than a flat `int`, `bool`, finite `float` or `None` (a JIT
-  function a kernel only calls aside), which Triton's key prints as text.
+  wherever it came from (a constant, a global, a closure, a module attribute).
 
 Any of these, a stripped hint or a global the walk recorded gives the compile an
 identity of intj's own, which hashes the IR the frontend built: every call
-binding, `noinline` and baked value is in it. Only a compile that records
-nothing keeps Triton's identity, and even then `triton_cache` uses or writes a
-group under Triton's key only for the binary of that IR.
+binding, `noinline` and baked value is in it. Any other compile keeps Triton's
+identity, and reuses a cached binary only if MLIR reads the group's recorded IR
+as its own (`verified`).
 """
 
 from __future__ import annotations
@@ -50,8 +48,9 @@ import ast
 import builtins
 import functools
 import hashlib
-import math
 import inspect
+import os
+import tempfile
 import threading
 import types
 from collections.abc import Mapping
@@ -315,8 +314,8 @@ def ast_source_type(gluon: bool) -> type:
     Triton refuses is refused, and its globals meet the launcher's global
     policy, as do the module attributes codegen reads. An input Triton's key
     does not cover (`_identity`) gets an identity of its own, which hashes the
-    IR the frontend built. Any other input keeps Triton's identity, for
-    `triton_cache` to check. Whichever compiles lowers that IR, once.
+    IR the frontend built. Any other input keeps Triton's identity. A miss
+    lowers that IR.
     """
     base = _imports.ASTSource
     if gluon:
@@ -579,9 +578,7 @@ def _identity(src: Any, native: str, make_ir: Any) -> str:
         ]
     )
     src.intj_adapted = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    # Triton's own identity, and its disk cache (`triton_cache`), are this
-    # compile's only if Triton's key covers every input
-    src.intj_eligible = not adapted
+    src.intj_native = not adapted
     return src.intj_adapted if adapted else native
 
 
@@ -602,19 +599,13 @@ def _classify(src: Any, codegen: _Frontend) -> tuple[bool, list[str], list[objec
     adapted = bool(src.fn.intj_ignored) or bool(src.fn.used_global_vals)
     parts = [f"root {sorted(src.fn.intj_ignored)}"]
     values: list[object] = list(plan._global_values(src.fn))  # pyright: ignore[reportPrivateUsage]  # the launcher's canonical form
-    constants = [_unwrapped(value) for value in src.constants.values()]
+    constants = list(src.constants.values())
     for value in constants:
-        if issubclass(type(value), _imports.JITFunction):
-            if getattr(value, "noinline", False):
-                adapted = True
-                parts.append(
-                    f"constexpr noinline {value.__module__}.{value.__qualname__}"
-                )
-        elif not _keyed_exactly(value):
+        if issubclass(type(value), _imports.JITFunction) and getattr(
+            value, "noinline", False
+        ):
             adapted = True
-            parts.append(
-                f"constant {type(value).__module__}.{type(value).__qualname__}"
-            )
+            parts.append(f"constexpr noinline {value.__module__}.{value.__qualname__}")
     for fn, view, probe in codegen.selected.values():
         name = f"{fn.__module__}.{fn.__qualname__}"
         reads = dynamic_reads(view if view is not None else probe)
@@ -641,19 +632,6 @@ def _classify(src: Any, codegen: _Frontend) -> tuple[bool, list[str], list[objec
     return adapted, parts, values
 
 
-def _unwrapped(value: Any) -> object:
-    return value.value if isinstance(value, _imports.tl.constexpr) else value
-
-
-def _keyed_exactly(value: object) -> bool:
-    # a constant Triton's key tells apart from every other by its text: a flat
-    # exact int, bool or finite float, or None (`7` and `"7"`, or two NaN
-    # payloads, print alike)
-    if value is None or type(value) in (int, bool):
-        return True
-    return type(value) is float and math.isfinite(value)
-
-
 def _dynamic_message(name: str, reads: list[str]) -> str:
     return (
         f"intj: constexpr function {name} reads module state through {reads}, "
@@ -661,6 +639,58 @@ def _dynamic_message(name: str, reads: list[str]) -> str:
         "revalidate; pass the values as arguments instead, or promise they never "
         "change with assume_constant_globals=True"
     )
+
+
+def verified(src: Any, kernel: Any, recompile: Any) -> Any:
+    """Returns `kernel`, unless it is a cached binary built from other IR than intj's.
+
+    Under Triton's own identity, a cache hit means some compile, intj's or
+    Triton's, stored a binary under the same key. Only a compile that recorded
+    no input outside Triton's key has that identity, so every intj writer of the
+    group lowered the same IR. Triton records the frontend IR each group was
+    lowered from (`<name>.source`). If it is missing, does not parse, or is not
+    the IR intj's frontend built (`_same_ir`), the binary is not this
+    compile's: `recompile` then compiles under intj's IR-keyed identity, which
+    lowers the module the identity fingerprints, once. A miss lowered intj's
+    own IR, and an IR-keyed hit carries the IR's fingerprint, so neither needs
+    the check.
+    """
+    prepared = src.__dict__.get("intj_module")
+    if prepared is None:  # a miss lowered it, or no frontend ran
+        return kernel
+    try:
+        if not src.__dict__.get("intj_native") or _same_ir(
+            src, prepared, kernel.asm.get("source")
+        ):
+            return kernel
+        src.intj_identity = src.intj_adapted
+        src.intj_native = False
+        return recompile()  # a miss lowers `prepared`, which `make_ir` still holds
+    finally:
+        src.__dict__.pop("intj_module", None)  # a hit never lowers it
+
+
+def _same_ir(src: Any, prepared: Any, recorded: object) -> bool:
+    """Whether `recorded`, a cache group's `.source`, is `prepared`'s IR, locations aside.
+
+    MLIR's parser reads the text in the prepared module's own dialect-loaded
+    context, and its printer prints both without debug information: locations,
+    which name the source path as Triton's key does not, go; strings and
+    attributes stay as they are.
+    """
+    if not isinstance(recorded, str):
+        return False
+    if recorded == src.intj_ir:  # the same printer's text: the same module
+        return True
+    with tempfile.TemporaryDirectory(prefix="intj-source-") as directory:
+        path = os.path.join(directory, "source.mlir")
+        with open(path, "w", encoding="utf-8") as file:
+            file.write(recorded)
+        try:
+            cached = _imports.ir.parse_mlir_module(path, src.intj_context)
+        except RuntimeError:  # MLIR has printed its diagnostic
+            return False
+    return cast(bool, cached.str_nodebug() == prepared.str_nodebug())
 
 
 def _read_attributes(
