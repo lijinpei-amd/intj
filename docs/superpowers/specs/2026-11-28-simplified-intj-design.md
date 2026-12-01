@@ -146,8 +146,18 @@ Annotation sources:
 - Triton's own signature annotations keep Triton's meaning: `tl.constexpr`,
   and Triton types (`n: int`, `"tl.int64"`, `x: tl.pointer_type(...)`), with
   Triton's launcher conversions.
-- `torch.Tensor`, `tl.tensor` and `Optional[...]` hints are ignored, as Triton
-  ignores them.
+- `torch.Tensor` and `tl.tensor` hints, plain, quoted or written
+  `torch.Tensor | None`, are ignored, as Triton ignores them.
+- `typing.Optional[...]` and `typing.Union[...]` hints raise
+  `UnsupportedKernel` at `check()`, in any spelling (quoted or aliased), on the
+  kernel or on any JIT function it reaches. Triton's dependency walk refuses
+  them (`Unsupported function referenced: typing.Optional`, Triton 3.7 and
+  3.8), so native Triton cannot compile such a kernel either; write
+  `torch.Tensor | None` instead. intj finds them in the signature before
+  Triton's walk runs: a failed walk leaves a recursion placeholder as the
+  function's hash, and a later walk accepts that placeholder with no globals
+  recorded. intj compiles the user's JIT functions as written and never
+  rewrites one to get past Triton's walk.
 
 A Triton-typed parameter (`n: tl.int64`, `n: int`, `x: tl.pointer_type(...)`)
 gets its signature type from the annotation, not from the value. The type
