@@ -206,11 +206,8 @@ cache miss compiles with the new value under the old identity. Triton raises
 instead, on every launch. Values must be `tl.constexpr` wrappers, `int`,
 `float`, `bool`, `str`, `None`, `tl.dtype`, enum members (Gluon's
 `PropagateNan.ALL`), classes, or tuples of these; anything else raises
-`UnsupportedKernel` naming the global and its type. Globals that only the
-compile can see are checked when it runs, before Triton's disk lookup, under
-the same rules and in the compile's identity. That covers the globals of a
-function reached through `getattr`, a local alias or an argument, and a module
-attribute read through `getattr` or an alias.
+`UnsupportedKernel` naming the global and its type. Only the globals `check()`'s
+walk records are covered: see [Globals](#globals).
 
 A class global (a `NamedTuple` the kernel constructs, a Gluon layout class such as
 `AMDWMMALayout`) is keyed by `module.qualname`, like a called `@triton.jit`
@@ -220,11 +217,10 @@ same name is not detected, so each launcher emits an `intj.ClassGlobalWarning`
 launches never warn.
 Silence it with
 `warnings.filterwarnings("ignore", category=intj.ClassGlobalWarning)` or
-`-W ignore::intj.ClassGlobalWarning`. A plain global is not in Triton's own compile-cache key,
-so Triton hands two kernels that differ only in one the same binary. intj keeps
-them in separate modules, and gives each compile an identity of its own that
-holds the values (see [Where they go](#where-they-go)), so each value gets its
-own binary.
+`-W ignore::intj.ClassGlobalWarning`. A plain (not `tl.constexpr`) global is not
+in Triton's own compile-cache key, so Triton hands two kernels that differ only
+in one the same binary. intj keeps them in separate modules but compiles under
+Triton's key, so the same holds for intj: see [Globals](#globals).
 
 #### `ndebug`
 
@@ -365,90 +361,38 @@ to Triton. A hint written through a global name (`from torch import Tensor`,
 then `x: Tensor`) is a global Triton's code generator cannot read: it is refused
 as above, like any other global. The typing forms are refused on the kernel and
 on each `@triton.jit` function it calls by name, module attribute or closure:
-`check()` walks those and refuses their globals as above. A function reached any
-other way (`getattr(...)`, a local alias, a JIT function passed as an argument)
-is compiled as Triton compiles it. Its check happens at the first compile,
-before Triton looks in its disk cache:
-- Triton's own walk runs on a copy, so an `Optional[...]` or `Union[...]` hint
-  on it fails, as in Triton.
-- Its globals meet the policy of
-  [`assume_constant_globals`](#assume_constant_globals): refused by default, keyed
-  under the promise.
+`check()` walks those. A function reached any other way (`getattr(...)`, a
+local alias, a JIT function passed as an argument) is compiled as Triton
+compiles it, and an `Optional[...]` or `Union[...]` hint on it fails there, as
+in Triton: the first time, since Triton's failed walk leaves a placeholder hash
+on the function that later compiles accept.
 
-The same compile-time check covers module data the walk cannot see. That
-includes each invocation of `getattr` or `hasattr` on a module, however the
-function was reached (`from builtins import getattr`, `cfg.GET = getattr`, the
-result of another `getattr`), and `local: tl.constexpr = cfg` then `local.G`.
-The kernel itself sees the real builtins, as in Triton. Each module object,
-attribute and operation is checked on its own, even if two modules share a
-name. One classification holds for a dot, a builtin and a default alike:
-- A datum (a number, string, tuple, dtype, `None`, ...) is refused by default:
-  a direct `cfg.G` at `check()`, any other read when it compiles. Under
-  [`assume_constant_globals`](#assume_constant_globals) it is keyed.
-- A function or class a module attribute selects (`cfg.OP = tl.exp`,
-  `cfg.K = SomeClass`) is keyed, not refused.
-- A default may read anything, as Triton allows: `n=cfg.G` and
-  `n=getattr(cfg, "G")` both work.
-- A `triton.constexpr_function` runs as plain Python. A dynamic read in it is
-  refused at `check()` by default and keyed under the promise. Names resolve
-  with Python's own scopes (comprehensions, `global`, `nonlocal` and closure
-  cells included), so `lookup = getattr; lookup(cfg, "G")` is a read, as are
-  `getattr(tl, "G")` where `tl` is a local or a parameter, `vars(...)`,
-  `x.__dict__`, and a call through a callee it cannot resolve (a parameter, a
-  subscript, a name one of whose bindings is unknown). A method of a value
-  (`n.bit_length()`) is the value's own and is not. `getattr`/`hasattr` on
-  Triton's own module object, however aliased, is not a read, even if the
-  alias is rebound to an ordinary builtin (`reader = min`); a module merely
-  named like Triton's is.
+#### Globals
 
-A compile keeps Triton's identity, and shares Triton's binary, only when its
-frontend read nothing Triton's key leaves out. Otherwise it gets an identity of
-intj's own that hashes the IR the frontend built, so each call binding,
-`noinline` setting and baked value gets its own binary in Triton's disk cache.
-Triton's key leaves out:
-- a function reached as above, or any `tl.constexpr` JIT function with
-  `noinline`;
-- a JIT function used other than by calling it (compared, read, passed on),
-  whether a constant, a global, a closure or a module attribute holds it;
-- any global under the promise;
-- a module attribute; a global name holding a function, class or datum; a
-  `getattr` or `hasattr` on a module; a call to a Python function; a dynamic
-  read in a constexpr function;
-- a callee default written as an expression that does not name Triton.
+`check()`'s walk decides which globals a kernel reads: the kernel and each
+`@triton.jit` function it calls by name, module attribute or closure. The walk
+is Triton's own, with a closure's names shadowing the module's, a direct
+`cfg.G` read counted as a global of `cfg`, and, on Triton 3.7, each callee
+walked before its globals merge. Those globals meet the policy of
+[`assume_constant_globals`](#assume_constant_globals). A default may read
+anything, as Triton allows: `n=cfg.G` and `n=getattr(cfg, "G")` both work.
 
-On a hit under Triton's identity, intj uses the binary only if MLIR's parser
-reads the frontend IR Triton recorded with it (`<name>.source`) as the IR intj's
-frontend built, printed without locations. A missing or unreadable record counts
-as different. Otherwise intj compiles the IR it built, once, under its own
-identity.
+Known limitations, as in native Triton:
+- **Reads the walk does not see** are neither refused nor keyed: the value at
+  the first compile is baked into the binary. They are `getattr` and `hasattr`
+  on a module, a module alias (`local: tl.constexpr = cfg`), a function reached
+  through `getattr`, a local alias or an argument (with its globals), and a
+  dynamic read in a `triton.constexpr_function` (`getattr(cfg, "G")`,
+  `vars(...)`). Keep such state in arguments.
+- **Triton's disk cache key.** intj compiles under Triton's own key, which does
+  not tell some inputs apart: the reads above, a plain global's value, a
+  `tl.constexpr` JIT function's `noinline` or bound defaults, and constexprs
+  such as `7` and `"7"`. A compile can then load the binary another compile
+  stored under the same key. A private `TRITON_CACHE_DIR` per configuration
+  avoids it.
 
-Known limitations:
-- **Triton's disk cache groups.** Triton's key does not tell some inputs apart,
-  such as the constexprs `7` and `"7"`, and Triton writes a cache group file by
-  file. intj compares the frontend IR a group records, not which compile wrote
-  the binary beside it, so it can load another compile's binary:
-  - from concurrent writers under one key (native Triton or intj, in any mix),
-    which can leave one compile's frontend IR beside another's binary;
-  - from a writer interrupted after it recorded its frontend IR, which leaves
-    that IR beside the binary an earlier compile stored.
-
-  Native Triton checks no record: after intj compiled `"7"`, a native compile
-  with `7` loads that binary, as it does after a native compile with `"7"`. An
-  intj reader of a complete group from other IR compiles its own. A private
-  `TRITON_CACHE_DIR` avoids all three cases.
-- **Reads intj cannot resolve statically.** The checks above follow names,
-  module attributes and `getattr`/`hasattr` calls codegen makes, and the names a
-  `triton.constexpr_function` uses. A read they cannot see is neither refused
-  nor keyed: a method called through a container
-  (`owners[0].getattr(cfg, "G")`), an accessor reached through a value or an
-  alias the checks cannot resolve, and introspection (`sys._getframe`,
-  `inspect`) behind such a call. Keep such state in arguments, or promise it
-  never changes with
-  [`assume_constant_globals`](#assume_constant_globals).
-
-A `@triton.jit` function passed as a `tl.constexpr` keys the launcher by its
-object: two functions with one source (different bound defaults, or one a
-kernel compares by identity) are two specializations.
+A `@triton.jit` function passed as a `tl.constexpr` keys the launcher as Triton
+keys its specialization: by its source (`cache_key`).
 
 ### `Arg`
 

@@ -263,9 +263,7 @@ def canonical_value(value: object) -> tuple[object, ...]:
         return ("str", value)
     if isinstance(value, _imports.JITFunction):
         jit: Any = value
-        # `noinline` changes the binary, and Triton's `cache_key` leaves it out
-        noinline = bool(getattr(jit, "noinline", False))
-        return ("jit", jit.module, jit.fn.__qualname__, jit.cache_key, noinline)
+        return ("jit", jit.module, jit.fn.__qualname__, jit.cache_key)
     if value is None:
         return ("none",)
     if type(value) is bool:

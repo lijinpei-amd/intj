@@ -223,23 +223,19 @@ class CompilerInput:
     bare: tuple[tuple[int, ...], ...] = dataclasses.field(
         default=(), compare=False, hash=False
     )
-    #: each JIT constant's object identity, kept alive by `values`: two
-    #: same-source functions can still compile differently
-    objects: tuple[tuple[tuple[int, ...], int], ...] = ()
 
     def ast_source(self, jit_func: JitFunction) -> Any:
         """Returns the triton `ASTSource` (`GluonASTSource` for Gluon) to compile.
 
-        Triton's own, compiling callees through the kernel's view
-        (`kernel_view.ast_source_type`).
-
         Its attrs list parameters in Triton's order, empty entries included.
         """
-        from .kernel_view import ast_source_type
-
         _imports.ensure_triton_imported()
-        # its compile routes each callee through `jit_func`'s view, if it has one
-        source_type = ast_source_type(bool(jit_func.is_gluon()))
+        source_type = _imports.ASTSource
+        if jit_func.is_gluon():
+            # not cached with the rest: importing gluon costs ~35 ms
+            from triton.experimental.gluon._runtime import GluonASTSource
+
+            source_type = GluonASTSource
         entries = [
             *((path, [list(attr) for attr in attrs]) for path, attrs in self.attrs),
             *((path, []) for path in self.bare),
@@ -410,18 +406,8 @@ def compiler_input(
             jit_func.params[param.index], annotation, ty, value
         ):
             bare.append(path)
-    objects = tuple(
-        (path, id(value))
-        for path, value in values
-        if isinstance(value, _imports.JITFunction)
-    )
     return CompilerInput(
-        tuple(signature),
-        tuple(constants),
-        tuple(attrs),
-        tuple(values),
-        tuple(bare),
-        objects,
+        tuple(signature), tuple(constants), tuple(attrs), tuple(values), tuple(bare)
     )
 
 

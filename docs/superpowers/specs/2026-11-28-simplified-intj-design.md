@@ -100,10 +100,10 @@ Known limitations, as in native Triton:
 - A read the walk does not record is neither refused nor keyed: the value it
   has at the first compile is baked into the binary.
 - Triton's disk cache key does not tell some inputs apart: such a read's value,
-  a plain global's value under the promise (on Triton 3.7, a constexpr
-  global's too), and constexprs such as `7` and `"7"`. A compile can then load
-  a binary another compile stored under the same key. A private
-  `TRITON_CACHE_DIR` per configuration avoids it.
+  a plain (not `tl.constexpr`) global's value under the promise, and constexprs
+  such as `7` and `"7"`. A compile can then load a binary another compile
+  stored under the same key. A private `TRITON_CACHE_DIR` per configuration
+  avoids it.
 
 ## Annotation design
 

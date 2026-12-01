@@ -512,9 +512,7 @@ def test_annotated_scalar_values_convert_like_triton(kernel):
 def test_object_constexpr_key_is_never_coarser_than_triton():
     """Interned object constexprs get equal ids only for equal canonical values.
 
-    This is the invariant for interned values, whichever object carries them. A
-    JIT function is interned by object: two with one source can still compile
-    differently (a default bound when each `def` ran), so they never share.
+    This is the invariant for interned values, whichever object carries them.
     """
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
@@ -550,7 +548,7 @@ def test_object_constexpr_key_is_never_coarser_than_triton():
         source = compiler_input(act_store, params, (o, 2.0, value), backend)
         assert seen.setdefault(key, source) == source, value
         keys.add(key)
-    assert len(keys) == len(values) - 2  # "neg" and tl.int32 each twice
+    assert len(keys) == len(values) - 3  # "neg", tl.int32 and _twice each twice
 
 
 def test_str_constexpr_keys_by_value():
@@ -580,10 +578,7 @@ def test_dtype_and_jit_constexprs():
     torch.cuda.synchronize()
     assert o.item() == 6.0
     again = triton.jit(_twice.fn)  # another JITFunction, same cache_key
-    # keyed by object, so another specialization; it still computes the same
-    assert again is not _twice and apply(*_gpu_controls(), o, 3.0, again) is not twice
-    torch.cuda.synchronize()
-    assert o.item() == 6.0
+    assert again is not _twice and apply(*_gpu_controls(), o, 3.0, again) is twice
     apply(*_gpu_controls(), o, 3.0, _thrice)
     torch.cuda.synchronize()
     assert o.item() == 9.0

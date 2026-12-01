@@ -476,7 +476,6 @@ class _Interner:
     def __init__(self) -> None:
         _imports.ensure_triton_imported()
         self._ids: dict[tuple[object, ...], int] = {}
-        self._objects: list[object] = []
         self._lock = threading.Lock()
         self.dtype_type: type = _imports.tl.dtype  # read once by _init
 
@@ -485,12 +484,6 @@ class _Interner:
             canonical = canonical_value(value)
         except ValueError:
             return None  # C raises the TypeError, naming the parameter
-        if isinstance(value, _imports.JITFunction):
-            # two same-source objects can still differ (a default bound when
-            # each `def` ran, an identity a kernel compares): keyed by object,
-            # which this table keeps alive so its id is never reused
-            canonical = (*canonical, id(value))
-            self._objects.append(value)
         found = self._ids.get(canonical)
         if found is None:
             with self._lock:  # two new values must not both take len(_ids)

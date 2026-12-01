@@ -31,7 +31,6 @@ Autotuner: Any = None
 Heuristics: Any = None
 type_canonicalisation_dict: Any = None
 native_specialize_impl: Any = None
-ir: Any = None
 #: `triton.cdiv` as first imported, so a later replacement can be told apart
 cdiv: Any = None
 
@@ -49,7 +48,7 @@ def ensure_triton_imported() -> None:
     global triton, knobs, tl, driver, build, ASTSource, make_backend
     global JITFunction, JITCallable, DependenciesFinder
     global Autotuner, Heuristics, type_canonicalisation_dict
-    global native_specialize_impl, cdiv, ir
+    global native_specialize_impl, cdiv
     if triton is not None:
         return
     found = _find_triton()
@@ -59,7 +58,7 @@ def ensure_triton_imported() -> None:
         raise _triton_required(f" (found {found})")
     import triton.language as tl
     from triton import knobs
-    from triton._C.libtriton import ir, native_specialize_impl
+    from triton._C.libtriton import native_specialize_impl
     from triton._utils import type_canonicalisation_dict
     from triton.compiler import ASTSource, make_backend
     from triton.runtime import build
@@ -69,18 +68,6 @@ def ensure_triton_imported() -> None:
 
     cdiv = found.cdiv
     triton = found  # last: once it is set, so is every name above
-
-
-def code_generator() -> Any:
-    """Returns `triton.compiler.code_generator`, which only a compile reads.
-
-    Imported here, not in `ensure_triton_imported`: triton loads it on its
-    first compile, and a warm first call compiles nothing.
-    """
-    ensure_triton_imported()
-    import triton.compiler.code_generator as code_generator
-
-    return code_generator
 
 
 @functools.lru_cache(maxsize=None)
