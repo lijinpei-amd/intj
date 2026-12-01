@@ -356,17 +356,21 @@ at `check()`. The signature keeps Triton's meaning:
 |---|---|
 | `tl.constexpr` | a constexpr parameter |
 | a type Triton recognizes (`n: int`, `tl.int64`, `"tl.int64"`, `x: tl.pointer_type(...)`, ...) | a Triton-typed parameter: see [Triton-typed parameters](#triton-typed-parameters) |
-| `torch.Tensor`, `tl.tensor`, `Optional[...]`, `... \| None` | nothing: ignored, as Triton ignores them |
+| `torch.Tensor`, `tl.tensor`, `... \| None`, quoted or not | nothing: ignored, as Triton ignores them |
+| `typing.Optional[...]`, `typing.Union[...]`, unquoted, directly or through an alias (`Hint = Optional[torch.Tensor]`) | `UnsupportedKernel` at `check()`: Triton's own walk refuses them; write `torch.Tensor \| None` |
 | anything else | `ValueError` at `check()` |
 
-A hint is ignored on the kernel and on each `@triton.jit` function it calls by
-name, module attribute or closure: `check()` walks those, refuses their globals as
-above, and compiles them without the hint. A function reached any other way
-(`getattr(...)`, a local alias, a JIT function passed as an argument) is compiled as
-Triton compiles it. Its check happens at the first compile, before Triton looks
-in its disk cache:
-- Triton's own walk runs on an unstripped copy, so an `Optional[...]` or
-  `Union[...]` hint on it fails, as in Triton.
+intj compiles each function as written, so a hint means to intj what it means
+to Triton. A hint written through a global name (`from torch import Tensor`,
+then `x: Tensor`) is a global Triton's code generator cannot read: it is refused
+as above, like any other global. The typing forms are refused on the kernel and
+on each `@triton.jit` function it calls by name, module attribute or closure:
+`check()` walks those and refuses their globals as above. A function reached any
+other way (`getattr(...)`, a local alias, a JIT function passed as an argument)
+is compiled as Triton compiles it. Its check happens at the first compile,
+before Triton looks in its disk cache:
+- Triton's own walk runs on a copy, so an `Optional[...]` or `Union[...]` hint
+  on it fails, as in Triton.
 - Its globals meet the policy of
   [`assume_constant_globals`](#assume_constant_globals): refused by default, keyed
   under the promise.
@@ -402,7 +406,6 @@ frontend read nothing Triton's key leaves out. Otherwise it gets an identity of
 intj's own that hashes the IR the frontend built, so each call binding,
 `noinline` setting and baked value gets its own binary in Triton's disk cache.
 Triton's key leaves out:
-- a stripped hint;
 - a function reached as above, or any `tl.constexpr` JIT function with
   `noinline`;
 - a JIT function used other than by calling it (compared, read, passed on),

@@ -1,29 +1,26 @@
 """intj's own view of a JIT function: what the dependency walk, the build and the compiler read.
 
 Triton walks a kernel's dependencies through each callee's own cached
-`cache_key`. That walk resolves every name in the source, annotations included,
-and refuses `Optional` and `Union`. A failed walk leaves its recursion
-placeholder as the callee's hash, and the next walk then reads no globals from
-it. Triton 3.7 also merges a callee's globals before it walks the callee, so a
-cold callee contributes none.
+`cache_key`, and Triton 3.7 merges a callee's globals before it walks the
+callee, so a cold callee contributes none. A failed walk also leaves its
+recursion placeholder as the function's hash, and the next walk then reads no
+globals from it.
 
 So intj never walks or compiles the user's objects. Each check makes a fresh
-view of the kernel, and of each JIT function the kernel reaches:
+view of the kernel, and of each JIT function the kernel reaches: a copy with
+its own hash and globals, whose `cache_key` is Triton's own code. The walk
+looks names up as the compiler does (a closure shadows the module) and walks
+each callee through its view, the callee's key before its globals. A view's
+signature is checked first for the `typing.Optional` and `typing.Union` hints
+Triton's walk refuses (`annotation.typing_union_hints`).
 
-- Its parameters ignore their tensor hints (`annotation.ignored_params`):
-  `KernelParam`s, signature and AST alike.
-- Its `cache_key` is Triton's own code. The walk looks names up as the compiler
-  does (a closure shadows the module) and walks each callee through its view,
-  the callee's key before its globals.
-
-`ast_source_type()` compiles with Triton's own code generator. One invariant
-bounds what changes: a function compiles differently from native Triton only if
-the check walked it, which put its key in the hash and its globals under the
-refusal. A callee the walk made a view of compiles from that view. Any other
+`ast_source_type()` compiles with Triton's own code generator, and nothing
+compiles differently from native Triton: a view's source is the user's, as
+written. A callee the walk made a view of compiles from that view. Any other
 callee (one reached through `getattr`, a local alias or an argument) compiles
-as native Triton compiles it, and first meets Triton's own check on an
-unstripped copy, so a tensor-hinted one fails as it does in Triton. The values
-a kernel reads stay the user's objects: the capture scope is Triton's, so a
+as native Triton compiles it, and first meets Triton's own check on a fresh
+copy, so a typing hint on it fails as it does in Triton. The values a kernel
+reads stay the user's objects: the capture scope is Triton's, so a
 `constexpr_function` that compares a JIT function sees what Triton shows it.
 
 The frontend runs before Triton's disk lookup, and records what it reads that
@@ -35,8 +32,8 @@ Triton's key does not cover:
 - a JIT function used other than as a call's callee (compared, read, passed),
   wherever it came from (a constant, a global, a closure, a module attribute).
 
-Any of these, a stripped hint or a global the walk recorded gives the compile an
-identity of intj's own, which hashes the IR the frontend built: every call
+Any of these, or a global the walk recorded, gives the compile an identity of
+intj's own, which hashes the IR the frontend built: every call
 binding, `noinline` and baked value is in it. Any other compile keeps Triton's
 identity, and reuses a cached binary only if MLIR reads the group's recorded IR
 as its own (`verified`).
@@ -59,7 +56,7 @@ from typing import Any, cast
 from . import _imports
 from .constexpr_reads import dynamic_reads
 from .constexpr_reads import triton_name as _triton_name
-from .annotation import ignored_params, resolve_dotted
+from .annotation import resolve_dotted, typing_union_hints
 from .errors import UnsupportedKernel
 
 
@@ -77,13 +74,14 @@ def kernel_view(jit_func: Any, assume_constant_globals: bool = False) -> Any:
 class _Views:
     """The views of one kernel and of the JIT functions it reaches, made once each.
 
-    `strip=False` makes views that keep every hint: Triton's own walk on a copy.
+    `probe=True` makes views that refuse nothing of their own: Triton's own walk
+    on a copy.
     """
 
-    def __init__(self, strip: bool = True) -> None:
+    def __init__(self, probe: bool = False) -> None:
         # by id; the original is kept alive with its view, so no id is reused
         self._made: dict[int, tuple[Any, Any]] = {}
-        self._strip = strip
+        self._probe = probe
 
     def made(self) -> list[tuple[Any, Any]]:
         # each (original, view) this walk made
@@ -102,6 +100,13 @@ class _Views:
         made = self._made.get(id(func))
         if made is not None:
             return made[1]
+        hints = [] if self._probe else typing_union_hints(func)
+        if hints:
+            raise UnsupportedKernel(
+                f"intj: {func.__module__}.{func.__qualname__} has the annotation(s) "
+                f"{hints}, naming typing.Optional or typing.Union, which Triton's "
+                "dependency walk refuses; write `torch.Tensor | None` instead"
+            )
         view = object.__new__(_view_class(type(func)))
         view.__dict__.update(func.__dict__)
         view.hash = None
@@ -111,36 +116,8 @@ class _Views:
         # walk would hold off the user's object's own Triton use meanwhile
         view._hash_lock = threading.RLock()  # pyright: ignore[reportPrivateUsage]  # Triton's walk lock
         view.intj_views = self
-        view.intj_ignored = ignored_params(func) if self._strip else frozenset()
-        if view.intj_ignored and hasattr(func, "params"):
-            _drop_hints(view)
         self._made[id(func)] = (func, view)
         return view
-
-
-def _drop_hints(view: Any) -> None:
-    """Gives `view` parameters without the ignored annotations, as Triton reads them."""
-    ignored: frozenset[str] = view.intj_ignored
-    empty = inspect.Parameter.empty
-    signature: inspect.Signature = view.signature
-    view.signature = signature.replace(
-        parameters=[
-            p.replace(annotation=empty) if p.name in ignored else p
-            for p in signature.parameters.values()
-        ]
-    )
-    view.params = [
-        _imports.KernelParam(
-            p.num,
-            signature.parameters[p.name].replace(annotation=empty),
-            p.do_not_specialize,
-            p.do_not_specialize_on_alignment,
-        )
-        if p.name in ignored
-        else p
-        for p in view.params
-    ]
-    view.constexprs = [p.num for p in view.params if p.is_constexpr]
 
 
 _VIEW_CLASSES: dict[type, type] = {}
@@ -161,22 +138,6 @@ def _make_view_class(base: type) -> type:
         _imports.JITCallable.cache_key.fget, DependenciesFinder=_view_finder()
     )
 
-    def parse(self: Any) -> Any:
-        tree = base.parse(self)
-        ignored: frozenset[str] = self.intj_ignored
-        if ignored:
-            args = tree.body[0].args
-            for arg in (
-                *args.posonlyargs,
-                *args.args,
-                *args.kwonlyargs,
-                args.vararg,
-                args.kwarg,
-            ):
-                if arg is not None and arg.arg in ignored:
-                    arg.annotation = None
-        return tree
-
     def cache_key(self: Any) -> str:
         outer = getattr(_WALK, "views", None)
         _WALK.views = self.intj_views
@@ -191,7 +152,6 @@ def _make_view_class(base: type) -> type:
         {
             "__module__": base.__module__,
             "__doc__": "An intj view: see `intj.kernel_view`.",
-            "parse": parse,
             "cache_key": property(cache_key),
         },
     )
@@ -310,7 +270,7 @@ def ast_source_type(gluon: bool) -> type:
     options `compiler.triton_load` sets as `intj_frontend`, `hash()` runs the
     frontend first, and checks each JIT callee codegen selects as it selects it
     (`_Frontend`). A callee the check walked compiles from its view. Any other
-    is walked afresh on an unstripped copy, as Triton's lookup walks it: what
+    is walked afresh on a copy, as Triton's lookup walks it: what
     Triton refuses is refused, and its globals meet the launcher's global
     policy, as do the module attributes codegen reads. An input Triton's key
     does not cover (`_identity`) gets an identity of its own, which hashes the
@@ -390,8 +350,8 @@ class _Frontend:
         view = None if self.views is None else self.views.walked(target)
         probe = None
         if view is None:
-            # every hint kept: Triton's lookup walks the function as written
-            probe = _Views(strip=False).of(target)
+            # Triton's lookup walks the function as written
+            probe = _Views(probe=True).of(target)
             probe.cache_key  # raises what Triton's lookup raises
         self.selected[id(target)] = (target, view, probe)
         return view
@@ -570,7 +530,7 @@ def _identity(src: Any, native: str, make_ir: Any) -> str:
     src.intj_ir = str(module)
     text = "\n".join(
         [
-            "intj-adapted-3",
+            "intj-adapted-4",
             native,
             *sorted(parts),
             f"globals {sorted(map(repr, values))}",
@@ -588,16 +548,16 @@ def _classify(src: Any, codegen: _Frontend) -> tuple[bool, list[str], list[objec
 
     Triton's key holds the walked sources with their `noinline`, the
     signature, attrs and each constant's `cache_key` or text. It holds no plain
-    global's value (nor, on Triton 3.7, a constexpr one), no stripped hint, no
-    callee only codegen selects, no constexpr callee's `noinline`, nothing a
+    global's value (nor, on Triton 3.7, a constexpr one), no callee only codegen
+    selects, no constexpr callee's `noinline`, nothing a
     module read or a callee default bound, and nothing a constexpr function
     read dynamically.
     """
     from . import plan
 
     promise = bool(getattr(src.fn, "intj_assume_constant_globals", False))
-    adapted = bool(src.fn.intj_ignored) or bool(src.fn.used_global_vals)
-    parts = [f"root {sorted(src.fn.intj_ignored)}"]
+    adapted = bool(src.fn.used_global_vals)
+    parts: list[str] = []
     values: list[object] = list(plan._global_values(src.fn))  # pyright: ignore[reportPrivateUsage]  # the launcher's canonical form
     constants = list(src.constants.values())
     for value in constants:
@@ -615,8 +575,7 @@ def _classify(src: Any, codegen: _Frontend) -> tuple[bool, list[str], list[objec
             adapted = True
             parts.append(f"dynamic {name} {reads}")
         if view is not None:
-            adapted |= bool(view.intj_ignored)
-            parts.append(f"walked {name} {view.cache_key} {sorted(view.intj_ignored)}")
+            parts.append(f"walked {name} {view.cache_key}")
             continue
         late = _late_globals(name, probe, src.fn)
         # a constexpr argument's `cache_key` is in Triton's identity

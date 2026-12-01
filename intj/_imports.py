@@ -26,7 +26,6 @@ ASTSource: Any = None
 make_backend: Any = None
 JITFunction: Any = None
 JITCallable: Any = None
-KernelParam: Any = None
 DependenciesFinder: Any = None
 Autotuner: Any = None
 Heuristics: Any = None
@@ -48,7 +47,7 @@ def ensure_triton_imported() -> None:
             again.
     """
     global triton, knobs, tl, driver, build, ASTSource, make_backend
-    global JITFunction, JITCallable, KernelParam, DependenciesFinder
+    global JITFunction, JITCallable, DependenciesFinder
     global Autotuner, Heuristics, type_canonicalisation_dict
     global native_specialize_impl, cdiv, ir
     if triton is not None:
@@ -66,12 +65,7 @@ def ensure_triton_imported() -> None:
     from triton.runtime import build
     from triton.runtime.autotuner import Autotuner, Heuristics
     from triton.runtime.driver import driver
-    from triton.runtime.jit import (
-        DependenciesFinder,
-        JITCallable,
-        JITFunction,
-        KernelParam,
-    )
+    from triton.runtime.jit import DependenciesFinder, JITCallable, JITFunction
 
     cdiv = found.cdiv
     triton = found  # last: once it is set, so is every name above

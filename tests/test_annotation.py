@@ -416,16 +416,15 @@ def test_an_untyped_or_mixed_parameter_may_list_any_fact(tmp_path):
     ids=["evaluated", "postponed"],
 )
 def test_tensor_hints_are_ignored(tmp_path, future):
-    """`torch.Tensor`, `tl.tensor` and their `| None` forms mean nothing, as in Triton."""
+    """`torch.Tensor`, `tl.tensor`, their `| None` forms and quoted typing forms
+    mean nothing, as in Triton."""
     forms = (
         "torch.Tensor",
         "tl.tensor",
         "torch.Tensor | None",
         "None | tl.tensor",
-        "Optional[torch.Tensor]",
-        "typing.Optional[tl.tensor]",
-        "typing.Union[torch.Tensor, None]",
-        "Union[None, tl.tensor]",
+        "'Optional[torch.Tensor]'",
+        "'typing.Union[torch.Tensor, None]'",
     )
     params = ", ".join(f"p{i}: {form}" for i, form in enumerate(forms))
     kernel = kernel_from_source(
@@ -448,6 +447,7 @@ _HINT_IMPORTS = (
     "import typing\nfrom typing import Optional, Union\n"
     "from typing import Optional as Opt, Union as U\n"
     "import torch\nimport triton\nimport triton.language as tl\n"
+    "from torch import Tensor\n"
     "from torch import Tensor as constexpr_tensor\n\n"
     "Hint = Optional[torch.Tensor]\nTensorName = 'torch.Tensor'\nNONE = None\n\n"
 )
@@ -461,44 +461,20 @@ _HINT_IMPORTS = (
 @pytest.mark.parametrize(
     "hint",
     [
-        "Optional[torch.Tensor]",
-        "typing.Optional[tl.tensor]",
-        "Union[torch.Tensor, None]",
-        "typing.Union[None, tl.tensor]",
+        "torch.Tensor | None",
+        "None | tl.tensor",
         "'Optional[torch.Tensor]'",
+        "'typing.Union[None, tl.tensor]'",
         '"torch.Tensor"',
-        "Opt[torch.Tensor]",
-        "U[None, torch.Tensor]",
-        "Optional['tl.tensor']",
-        "constexpr_tensor",
-        "Hint",
-        "TensorName",
-        "torch.Tensor | NONE",
     ],
-    ids=[
-        "optional",
-        "typing-optional",
-        "union",
-        "typing-union",
-        "quoted-optional",
-        "quoted-tensor",
-        "aliased-optional",
-        "aliased-union",
-        "inner-quoted",
-        "constexpr-tensor",
-        "whole-alias",
-        "string-alias",
-        "none-alias",
-    ],
+    ids=["bar-none", "none-bar", "quoted-optional", "quoted-union", "quoted-tensor"],
 )
 def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
-    """Triton's own dependency walk refuses Optional and Union; intj ignores the hint.
+    """A hint Triton's walk accepts means nothing to intj either.
 
-    Quoted and aliased spellings are read as the hint they name: names are
-    looked up in the kernel's globals, nothing evaluated.
-
-    A fresh check(), the first host call and every key match the unhinted
-    kernel's, for scalars, None and a tensor.
+    A quoted typing form is text Triton's walk never reads. A fresh check(),
+    the first host call and every key match the unhinted kernel's, for
+    scalars, None and a tensor.
     """
     import torch
 
@@ -522,22 +498,87 @@ def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
         )
 
 
+_TYPING_HINTS = pytest.mark.parametrize(
+    "hint",
+    [
+        "Optional[torch.Tensor]",
+        "typing.Optional[tl.tensor]",
+        "Union[torch.Tensor, None]",
+        "typing.Union[None, tl.tensor]",
+        "Opt[torch.Tensor]",
+        "U[None, torch.Tensor]",
+        "Optional['tl.tensor']",
+        "Hint",
+        "Optional[int]",
+    ],
+    ids=[
+        "optional",
+        "typing-optional",
+        "union",
+        "typing-union",
+        "aliased-optional",
+        "aliased-union",
+        "inner-quoted",
+        "whole-alias",
+        "optional-int",
+    ],
+)
+
+
 @pytest.mark.parametrize(
     "future",
     ["", "from __future__ import annotations\n"],
     ids=["evaluated", "postponed"],
 )
-def test_a_hinted_kernel_reading_a_global_is_refused_every_time(tmp_path, future):
-    """Triton's failed walk leaves a placeholder hash; intj's view never sees it."""
+@_TYPING_HINTS
+def test_a_typing_hint_is_refused_before_any_walk(tmp_path, future, hint):
+    """Triton's own walk refuses `typing.Optional` and `typing.Union`; check()
+    refuses them first, every time, even on a kernel reading a global.
+
+    A failed Triton walk would leave a placeholder hash that a later walk
+    accepts with no globals: no walk runs, on the kernel or a copy.
+    """
     kernel = kernel_from_source(
         tmp_path,
         future + _HINT_IMPORTS + "G = 3\n\n@triton.jit\n"
-        "def kernel(x: Optional[torch.Tensor], n):\n    tl.store(x, n + G)\n",
+        f"def kernel(x: {hint}, n):\n    tl.store(x, n + G)\n",
     )
     for _ in range(2):
-        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
+        with pytest.raises(
+            UnsupportedKernel,
+            match=r"kernel has the annotation\(s\) \[.x: .*naming typing\.Optional",
+        ):
             _check(kernel)
     assert kernel.hash is None  # the original was never walked
+
+
+@pytest.mark.parametrize("where", ["parameter", "return"])
+def test_a_helper_s_typing_hint_is_refused_at_check(tmp_path, where):
+    """A helper the walk reaches is checked before its own walk runs."""
+    signature = (
+        "(v: Optional[tl.tensor])"
+        if where == "parameter"
+        else "(v) -> typing.Optional[tl.tensor]"
+    )
+    kernel = kernel_from_source(
+        tmp_path,
+        _HINT_IMPORTS + f"@triton.jit\ndef helper{signature}:\n    return v + 1\n\n"
+        "@triton.jit\ndef kernel(x, o):\n    tl.store(o, helper(tl.load(x)))\n",
+    )
+    helper = kernel.fn.__globals__["helper"]
+    for _ in range(2):
+        with pytest.raises(UnsupportedKernel, match=r"annotated_kernel\.helper has"):
+            _check(kernel)
+    assert kernel.hash is None and helper.hash is None
+
+
+def test_a_hint_written_through_a_global_name_is_a_global(tmp_path):
+    """Triton's walk records `Tensor`, and its code generator cannot read it."""
+    kernel = kernel_from_source(
+        tmp_path, _HINT_IMPORTS + "@triton.jit\ndef kernel(x: Tensor, n):\n    pass\n"
+    )
+    with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['Tensor'\]"):
+        _check(kernel)
 
 
 _HELPER = (
@@ -552,32 +593,26 @@ _HELPER = (
     ids=["evaluated", "postponed"],
 )
 @pytest.mark.parametrize(
-    "hint", [": Optional[torch.Tensor]", ""], ids=["hinted-helper", "plain-helper"]
+    "hint", [": tl.tensor | None", ""], ids=["hinted-helper", "plain-helper"]
 )
 def test_a_helper_reading_a_global_is_refused_every_time(tmp_path, future, hint):
-    """A callee is walked fresh, through its own hint-free view.
+    """A callee is walked fresh, through its own view.
 
-    Triton's walk of a hinted helper fails and leaves a placeholder hash, and
-    Triton 3.7 merges a callee's globals before it walks the callee: neither
-    may hide `G` from a check or a first call, cold or repeated.
+    Triton 3.7 merges a callee's globals before it walks the callee: that may
+    not hide `G` from a check or a first call, cold or repeated.
     """
-    root = ": Optional[torch.Tensor]"
+    root = ": torch.Tensor | None"
     kernel = kernel_from_source(
         tmp_path,
         future + _HINT_IMPORTS + _HELPER.format(hint=hint, value="G", root=root),
     )
     helper = kernel.fn.__globals__["helper"]
-    if hint:
-        with pytest.raises(RuntimeError, match="typing.Optional"):
-            helper.cache_key  # Triton's own walk, on the user's object
-        assert helper.hash.startswith("recursion:")  # what a failed walk leaves
     for _ in range(2):
         with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
             _check(kernel)
         with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
             intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
-    if not hint:
-        assert kernel.hash is None and helper.hash is None  # intj walked its views
+    assert kernel.hash is None and helper.hash is None  # intj walked its views
 
 
 @pytest.mark.parametrize(
@@ -596,7 +631,7 @@ def test_a_hinted_helper_launches_as_the_unhinted_one(tmp_path, future):
         future
         + _HINT_IMPORTS
         + _HELPER.format(
-            hint=": Optional[torch.Tensor]", value="1", root=": Opt[torch.Tensor]"
+            hint=": tl.tensor | None", value="1", root=": 'Opt[torch.Tensor]'"
         ),
     )
     plain = kernel_from_source(
@@ -717,7 +752,7 @@ def test_a_module_attribute_a_walked_helper_reads_is_a_global(tmp_path):
         tmp_path,
         _HINT_IMPORTS
         + "import types\ncfg = types.ModuleType('cfg')\ncfg.G = tl.constexpr(7)\n\n"
-        "@triton.jit\ndef helper(v: Optional[tl.tensor]):\n    return v + cfg.G\n\n"
+        "@triton.jit\ndef helper(v: tl.tensor | None):\n    return v + cfg.G\n\n"
         "@triton.jit\ndef kernel(x, o):\n    tl.store(o, helper(tl.load(x)))\n",
     )
     for _ in range(2):
@@ -818,18 +853,18 @@ def test_an_inline_annotation_through_a_closure_is_refused(tmp_path, name):
             intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
 
 
-def test_a_tensor_hint_through_a_closure_keys_as_unhinted(tmp_path):
-    """The same closure lookup finds `torch.Tensor`: an ignored hint, the unhinted ABI."""
+def test_a_quoted_hint_holding_constexpr_keeps_triton_s_meaning(tmp_path):
+    """`'holder.constexpr_value'` names `torch.Tensor` through a closure, but
+    Triton reads the text, which holds "constexpr": `x` is a constexpr, as in
+    Triton, since intj compiles the kernel as written."""
     import torch
 
     module = _closure_holder(tmp_path)
+    assert module.tensor_kernel.params[0].is_constexpr  # Triton's own reading
     launch = intj.make_launcher(module.tensor_kernel, no_gpu=True)
-    unhinted = intj.make_launcher(module.plain, no_gpu=True)
-    for args in ((torch.empty(4), torch.empty(4)), (7, 16)):
-        assert launch(0, 0, 1, *args) is None
-        assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(
-            0, *args
-        )
+    assert launch(0, 0, 1, 7, 16) is None
+    with pytest.raises(TypeError, match="unsupported argument 'x' of type Tensor"):
+        launch(0, 0, 1, torch.empty(4), torch.empty(4))
 
 
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
@@ -837,7 +872,7 @@ def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
     kernel = kernel_from_source(
         tmp_path,
         _HINT_IMPORTS
-        + "@triton.jit\ndef kernel(x, *, y: Optional[torch.Tensor] = None):\n    pass\n",
+        + "@triton.jit\ndef kernel(x, *, y: torch.Tensor | None = None):\n    pass\n",
     )
     with pytest.raises(
         UnsupportedKernel, match="only positional parameters are supported"

@@ -147,17 +147,24 @@ Annotation sources:
   and Triton types (`n: int`, `"tl.int64"`, `x: tl.pointer_type(...)`), with
   Triton's launcher conversions.
 - `torch.Tensor` and `tl.tensor` hints, plain, quoted or written
-  `torch.Tensor | None`, are ignored, as Triton ignores them.
-- `typing.Optional[...]` and `typing.Union[...]` hints raise
-  `UnsupportedKernel` at `check()`, in any spelling (quoted or aliased), on the
-  kernel or on any JIT function it reaches. Triton's dependency walk refuses
-  them (`Unsupported function referenced: typing.Optional`, Triton 3.7 and
-  3.8), so native Triton cannot compile such a kernel either; write
-  `torch.Tensor | None` instead. intj finds them in the signature before
-  Triton's walk runs: a failed walk leaves a recursion placeholder as the
-  function's hash, and a later walk accepts that placeholder with no globals
-  recorded. intj compiles the user's JIT functions as written and never
-  rewrites one to get past Triton's walk.
+  `torch.Tensor | None`, are ignored, as Triton ignores them. A hint written
+  through a global name (`from torch import Tensor`, `Hint = torch.Tensor`) is
+  a global that Triton's walk records and its code generator cannot read, so it
+  meets the global refusal like any other global.
+- `typing.Optional[...]` and `typing.Union[...]` hints, written unquoted,
+  directly or through an alias (`Hint = Optional[torch.Tensor]`), raise
+  `UnsupportedKernel` at `check()` on the kernel or on any JIT function
+  `check()`'s walk reaches. Triton's dependency walk refuses them
+  (`Unsupported function referenced: typing.Optional`, Triton 3.7 and 3.8), so
+  native Triton cannot compile such a kernel either; write
+  `torch.Tensor | None` instead. A quoted one is text Triton's walk never
+  reads, and is ignored. intj finds them in the signature before Triton's walk
+  runs: a failed walk leaves a recursion placeholder as the function's hash,
+  and a later walk accepts that placeholder with no globals recorded. A
+  function only codegen selects (through `getattr`, a local alias or an
+  argument) meets Triton's own walk, and fails as in Triton. intj compiles the
+  user's JIT functions as written and never rewrites one to get past Triton's
+  walk.
 
 A Triton-typed parameter (`n: tl.int64`, `n: int`, `x: tl.pointer_type(...)`)
 gets its signature type from the annotation, not from the value. The type

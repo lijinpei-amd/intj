@@ -37,7 +37,7 @@ import triton
 import triton.language as tl
 
 @triton.jit
-def scale(v: Optional[tl.tensor], n):
+def scale(v: tl.tensor | None, n):
     return v * n
 
 
@@ -53,13 +53,13 @@ def hinted_store(o: {o}, x: {x}, n, BLOCK: tl.constexpr):
     ["", "from __future__ import annotations\n"],
     ids=["evaluated", "postponed"],
 )
-def test_optional_and_union_hints_compile_and_launch(tmp_path, future):
-    """Triton's own walk refuses these hints; intj compiles and launches past them.
+def test_hints_triton_accepts_compile_and_launch_as_written(tmp_path, future):
+    """`| None` and a quoted typing form compile and launch, as in Triton.
 
-    The hinted helper `scale` compiles from its own hint-free view too.
+    The hinted helper `scale` compiles from its view, which is its source.
     """
     source = future + _HINTED_STORE.format(
-        o="Optional[torch.Tensor]", x="typing.Union[None, tl.tensor]"
+        o="torch.Tensor | None", x="'typing.Union[None, tl.tensor]'"
     )
     module = _module_from_source(tmp_path / "hinted_store.py", source)
     kernel = module.hinted_store
@@ -128,7 +128,7 @@ import triton
 import triton.language as tl
 
 @triton.jit
-def _scale(v: Optional[tl.tensor], n{default}):
+def _scale(v: tl.tensor | None, n{default}):
     return v * n
 
 cfg = types.ModuleType("cfg")
@@ -142,7 +142,7 @@ def qualified_store(o, x, n, BLOCK: tl.constexpr):
 
 
 @pytest.mark.parametrize("default", [False, True], ids=["no-default", "default"])
-def test_a_module_qualified_hinted_helper_compiles_from_its_view(tmp_path, default):
+def test_a_module_qualified_helper_compiles_from_its_view(tmp_path, default):
     """`cfg.scale(...)` compiles from the intj view the check walked.
 
     The user's helper is neither walked nor compiled: no hash, no globals.
@@ -189,6 +189,7 @@ def test_a_callee_the_check_never_walked_compiles_as_triton_compiles_it(
     as native Triton compiles it. Hinted, that fails and caches nothing for the
     same source with another helper. Unhinted, it compiles under an intj
     identity that names the helper, which Triton's own identity does not.
+    Hinted, it meets Triton's own walk, not check()'s typing-hint refusal.
     """
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     (tmp_path / "hinted").mkdir()
@@ -299,7 +300,7 @@ cfg = types.ModuleType("cfg")
 cfg.G = tl.constexpr({value})
 
 @triton.jit
-def helper(v: Optional[tl.tensor]):
+def helper(v: tl.tensor | None):
     return v + cfg.G
 
 @triton.jit
@@ -488,7 +489,7 @@ cfg = types.ModuleType("cfg")
 cfg.G = int(os.environ.get("INTJ_TEST_G", "0"))
 
 @triton.jit
-def hinted_helper(v: Optional[tl.tensor]):
+def hinted_helper(v: tl.tensor | None):
     return v + cfg.G
 
 @triton.jit
@@ -525,7 +526,7 @@ def pick(i):
     return TABLE[i]
 
 @triton.jit
-def tuple_helper(v: Optional[tl.tensor]):
+def tuple_helper(v: tl.tensor | None):
     return v + pick(0)
 
 @triton.jit
@@ -1495,10 +1496,10 @@ def _causes(error):
 
 
 def test_a_late_callee_meets_triton_s_own_check(tmp_path, monkeypatch):
-    """A helper only codegen selects keeps its Optional parameter hint.
+    """A helper only codegen selects: check()'s walk never reaches it.
 
-    Its check is Triton's, on an unstripped copy: refused as Triton refuses it,
-    every time, with the user's helper untouched.
+    Its check is Triton's, on a copy: refused as Triton refuses it, every time,
+    with the user's helper untouched.
     """
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     (module,) = _same_file_modules(tmp_path, _LATE_OPTIONAL, count=1)
@@ -1524,7 +1525,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 @gluon.jit
-def gluon_scale(v: Optional[torch.Tensor], s):
+def gluon_scale(v: torch.Tensor | None, s):
     return v * s
 
 @gluon.jit
@@ -1537,6 +1538,7 @@ def gluon_scaled_copy(x, o, n, BLOCK: gl.constexpr, WARP: gl.constexpr):
 
 
 def test_a_gluon_kernel_compiles_a_hinted_helper_from_its_view(tmp_path):
+    """A Gluon helper hinted `torch.Tensor | None` compiles from its view, as written."""
     module = _module_from_source(tmp_path / "gluon_scaled.py", _GLUON_SCALED)
     target = triton.runtime.driver.active.get_current_target()
     assert target is not None

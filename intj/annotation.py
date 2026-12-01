@@ -414,9 +414,10 @@ def _is_tensor_hint(
 
     `torch.Tensor`, `tl.tensor`, or either `| None` (`Optional[...]`,
     `Union[..., None]`), quoted, aliased or both (`Hint = Optional[torch.Tensor]`):
-    Triton ignores these, and so does intj. A name is looked up in `namespace`
-    (the kernel's globals) as `_resolved` does; one not found there is read by
-    its spelling.
+    Triton ignores these, and so does intj. `check()` has already refused an
+    unquoted typing form (`typing_union_hints`). A name is looked up in
+    `namespace` (the kernel's globals) as `_resolved` does; one not found there
+    is read by its spelling.
     """
     import typing
 
@@ -479,20 +480,51 @@ def _namespace(jit_func: Any) -> Mapping[str, object]:
     return collections.ChainMap(cells, cast("dict[str, object]", scope))
 
 
-def ignored_params(jit_func: Any) -> frozenset[str]:
-    """Returns the names of a JIT function's parameters annotated with a tensor hint.
+def typing_union_hints(jit_func: Any) -> list[str]:
+    """Returns each annotation in `jit_func`'s signature that Triton's walk refuses.
 
-    Decided once, from the raw signature: an evaluated annotation by the object
-    it is, a postponed or quoted one by the names it reads. `kernel_view` drops
-    these annotations from the parameters and the AST alike.
+    A parameter or return annotation naming `typing.Optional` or `typing.Union`,
+    directly or through a name bound to a hint made with one
+    (`Hint = Optional[torch.Tensor]`). Triton's walk reads the source as written,
+    so it never resolves a quoted annotation, and `X | None` is no typing form.
+    Names are looked up in the function's closure, then its globals; nothing is
+    evaluated.
     """
     namespace = _namespace(jit_func)
-    signature = getattr(jit_func, "signature", None) or inspect.signature(jit_func.fn)
-    return frozenset(
-        name
-        for name, param in signature.parameters.items()
-        if param.annotation is not inspect.Parameter.empty
-        and _is_tensor_hint(param.annotation, namespace)
+    node = jit_func.parse().body[0]
+    args = node.args
+    annotated = [
+        (f"{arg.arg}: ", arg.annotation)
+        for arg in (
+            *args.posonlyargs,
+            *args.args,
+            args.vararg,
+            *args.kwonlyargs,
+            args.kwarg,
+        )
+        if arg is not None
+    ]
+    annotated.append(("-> ", node.returns))
+    return [
+        prefix + ast.unparse(annotation)
+        for prefix, annotation in annotated
+        if annotation is not None
+        and any(
+            _is_typing_union(resolve_dotted(sub, namespace))
+            for sub in ast.walk(annotation)
+            if isinstance(sub, (ast.Name, ast.Attribute))
+        )
+    ]
+
+
+def _is_typing_union(value: object) -> bool:
+    # by identity and exact type: `X | None` is `_UNION_TYPES[1]`, which Python
+    # 3.14 also returns for `Optional[X]`, and Triton's walk accepts it
+    alias, bar = _UNION_TYPES
+    return (
+        value is typing.Optional
+        or value is typing.Union
+        or (type(value) is alias and alias is not bar)
     )
 
 
