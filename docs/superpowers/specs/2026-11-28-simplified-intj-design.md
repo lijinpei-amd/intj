@@ -68,6 +68,43 @@ Platform:
   `CppExtensionUnavailable` and the mode fallback go.
 - `requires-python = ">=3.10"`; pyright's `pythonVersion` becomes 3.10.
 
+## Globals and Triton's cache
+
+intj's global policy covers what `check()`'s dependency walk records, as on
+`develop`. That is Triton's own walk, run on intj's copies of the kernel and of
+each JIT function it reaches, with three corrections:
+
+- Triton 3.7's callee order is fixed: each callee is walked before its globals
+  merge.
+- A closure's names shadow the module's, as codegen sees them.
+- A `module.attr` read is recorded as a global of that module.
+
+Those globals are refused by default. Under `assume_constant_globals=True`
+their values key the module.
+
+Nothing runs at compile time to extend that policy, and Triton compiles with
+its own `ASTSource` under its own identity. This drops about 700 lines that
+the Task 7 review rounds added:
+
+- recording what codegen reads beyond the walk: `getattr`/`hasattr` on a
+  module, a module alias, a JIT function reached only through `getattr`, a
+  local alias or an argument, a callee default written as an expression, and a
+  JIT function used as data;
+- the static analysis of `triton.constexpr_function` bodies for dynamic reads
+  (`intj/constexpr_reads.py`);
+- intj's IR-keyed compile identity, and the MLIR comparison of Triton cache
+  hits.
+
+Known limitations, as in native Triton:
+
+- A read the walk does not record is neither refused nor keyed: the value it
+  has at the first compile is baked into the binary.
+- Triton's disk cache key does not tell some inputs apart: such a read's value,
+  a plain global's value under the promise (on Triton 3.7, a constexpr
+  global's too), and constexprs such as `7` and `"7"`. A compile can then load
+  a binary another compile stored under the same key. A private
+  `TRITON_CACHE_DIR` per configuration avoids it.
+
 ## Annotation design
 
 ```python
