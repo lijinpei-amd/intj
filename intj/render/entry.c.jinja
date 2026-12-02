@@ -38,21 +38,16 @@
 {% endif %}
 #include "intj_map.h"
 
-/* One compiled kernel's record, stored by value in the kernel cache. */
-typedef struct {
-  intj_kernel k;
-} intj_final;
-static inline int intj_final_live(const intj_final *f) { return intj_kernel_live(&f->k); }
-
 /* Outside any lock: dropping a CompiledKernel may run a finalizer. */
-static void intj_final_release(intj_final *f) {
+static void intj_kernel_release(intj_kernel *k) {
 {% if return_compiled %}
-  Py_XDECREF(f->k.compiled);
+  Py_XDECREF(k->compiled);
 {% endif %}
-  (void)f;
+  (void)k;
 }
 
-INTJ_DEFINE_CACHE(intj_final)
+/* One compiled kernel's record, stored by value in the kernel cache. */
+INTJ_DEFINE_CACHE(intj_kernel)
 /* the key, the hash above two words, and the record with no padding */
 static_assert(sizeof(intj_cache_slot) == 8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
               "kernel-cache slot layout");
@@ -501,11 +496,11 @@ static int intj_grid_py(intj_bound_launcher *bound, PyObject *const *dyn,
 {% endif %}
 
 /* Lists the references a stored record owns, in room reserved for them. */
-#define INTJ_FINAL_REFS {{ final_refs }}
-static inline void intj_final_list(intj_refs *refs, const intj_final *f) {
-  (void)refs; (void)f;
+#define INTJ_KERNEL_REFS {{ final_refs }}
+static inline void intj_kernel_list(intj_refs *refs, const intj_kernel *k) {
+  (void)refs; (void)k;
 {% if return_compiled %}
-  intj_refs_push(refs, f->k.compiled);
+  intj_refs_push(refs, k->compiled);
 {% endif %}
 }
 
@@ -540,10 +535,9 @@ static PyObject *intj_driver_error(intj_state *st, const char *call, int32_t sta
 }
 
 /* The key's record with the read lock held, or NULL with the lock released. */
-static INTJ_ALWAYS_INLINE intj_final *intj_lookup(intj_bound_launcher *bound, const uint64_t *key) {
-  (void)key;
+static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup(intj_bound_launcher *bound, const uint64_t *key) {
   INTJ_RDLOCK(&bound->lock);
-  intj_final *s0 = intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key);
+  intj_kernel *s0 = intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key);
   if (INTJ_UNLIKELY(!s0))
     INTJ_RWUNLOCK(&bound->lock);
   return s0;
@@ -625,33 +619,32 @@ static int intj_fill(intj_state *st, intj_bound_launcher *bound, const uint64_t 
     return -1;
   }
 {% endif %}
-  intj_final fresh;
+  intj_kernel fresh;
   memset(&fresh, 0, sizeof(fresh));
-  fresh.k.function = (void *)(uintptr_t)function;
-  fresh.k.block_dim = block_dim;
-  fresh.k.shared = shared;
-  fresh.k.nparams = nparams;
+  fresh.function = (void *)(uintptr_t)function;
+  fresh.block_dim = block_dim;
+  fresh.shared = shared;
+  fresh.nparams = nparams;
 {% if return_compiled %}
-  fresh.k.compiled = Py_NewRef(compiled);
+  fresh.compiled = Py_NewRef(compiled);
 {% endif %}
   Py_DECREF(res);
   int taken = 0, failed = 0;
   intj_cache *cache = INTJ_BOUND_CACHE_OF(bound);
   INTJ_WRLOCK(&bound->lock);
-  intj_final *stored = intj_cache_lookup(cache, key);
+  intj_kernel *stored = intj_cache_lookup(cache, key);
   if (!stored) {
-    stored = intj_refs_reserve(&bound->refs, INTJ_FINAL_REFS) == 0
+    stored = intj_refs_reserve(&bound->refs, INTJ_KERNEL_REFS) == 0
                  ? intj_cache_put(cache, key, &fresh)
                  : NULL;
     taken = stored != NULL;
     failed = stored == NULL;
     if (taken)
-      intj_final_list(&bound->refs, stored);
+      intj_kernel_list(&bound->refs, stored);
   }
-  (void)stored;
   INTJ_RWUNLOCK(&bound->lock);
   if (!taken)
-    intj_final_release(&fresh);
+    intj_kernel_release(&fresh);
   if (failed) {
     PyErr_NoMemory();
     return -1;
@@ -668,11 +661,8 @@ static int intj_eval_grid(PyObject *const *args, uint32_t dims[3]) {
 static INTJ_ALWAYS_INLINE int intj_parse_call(intj_state *st,
                                               PyObject *const *args, Py_ssize_t nargs,
                                               int64_t *device, uint64_t *stream) {
-  if (INTJ_UNLIKELY(!st->torch.abi.ready)) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    "intj: _set_torch_abi has not been called");
-    return -1;
-  }
+  /* No `torch.abi.ready` test: this entry exists only once `_init` has
+   * checked it, and it is never reset. */
   if (INTJ_UNLIKELY(nargs != {{ ncontrols }} + INTJ_NDYN + INTJ_NPARAMS)) {
     PyErr_Format(PyExc_TypeError,
                  "intj: %s takes exactly %d arguments ({{ controls_doc }}, "
@@ -709,9 +699,8 @@ static INTJ_ALWAYS_INLINE int intj_parse_call(intj_state *st,
 /* args starts at grid controls, then dynamic values, then the public kernel arguments. */
 static PyObject *intj_call(intj_state *st,
                            int64_t device_ordinal, uint64_t stream,
-                           PyObject *const *args, Py_ssize_t nargs,
+                           PyObject *const *args,
                            intj_bound_launcher *bound, PyObject *launcher) {
-  (void)nargs;
   PyObject *const *dyn = args + {{ grid_count }};
   PyObject *const *kargs = dyn + INTJ_NDYN;
   /* grid */
@@ -728,10 +717,6 @@ static PyObject *intj_call(intj_state *st,
     return NULL;
   gx = dims[0]; gy = dims[1]; gz = dims[2];
 {% elif grid_mode == 'py' %}
-  if (INTJ_UNLIKELY(!bound || !bound->grid_py)) {
-    PyErr_SetString(PyExc_TypeError, "intj: grid_py requires its bound launcher");
-    return NULL;
-  }
   if (intj_grid_py(bound, dyn, kargs, &gx, &gy, &gz) != 0)
     return NULL;
 {% else %}
@@ -751,7 +736,7 @@ static PyObject *intj_call(intj_state *st,
   if (intj_pack(st, dyn, kargs, key, vals, &np, (uint32_t)device_ordinal, bound, ranges) != 0)
     return NULL;
 
-  intj_final *kernel = intj_lookup(bound, key);
+  intj_kernel *kernel = intj_lookup(bound, key);
   if (INTJ_UNLIKELY(!kernel)) {
     if (intj_fill(st, bound, key, np, device_ordinal, dyn, ranges, launcher) != 0)
       return NULL;
@@ -763,16 +748,16 @@ static PyObject *intj_call(intj_state *st,
 {% if return_compiled %}
   PyObject *out = NULL;
 {% endif %}
-  uint32_t recorded_np = kernel->k.nparams;
+  uint32_t recorded_np = kernel->nparams;
   int32_t status = 0;
   if (INTJ_LIKELY((uint32_t)np == recorded_np)) {
 {% if return_compiled %}
     if (gx && gy && gz)
 {% endif %}
-      status = intj_launch(st, &kernel->k, gx, gy, gz, stream, vals, np);
+      status = intj_launch(st, kernel, gx, gy, gz, stream, vals, np);
 {% if return_compiled %}
     if (!status)
-      out = Py_NewRef(kernel->k.compiled);
+      out = Py_NewRef(kernel->compiled);
 {% endif %}
   }
   INTJ_RWUNLOCK(&bound->lock);
@@ -811,21 +796,9 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
   if (Py_EnterRecursiveCall(" while calling an intj launcher"))
     return NULL;
 {% endif %}
-  PyObject *result = NULL;
-#ifdef __cplusplus
-  try {
-#endif
-    result = intj_call(st, device, stream, args + 2,
-                        nargs - 2, bound, self);
-#ifdef __cplusplus
-  } catch (const std::bad_alloc &) {
-    PyErr_NoMemory();
-  } catch (const std::exception &error) {
-    PyErr_SetString(PyExc_RuntimeError, error.what());
-  } catch (...) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: C++ exception in bound launcher");
-  }
-#endif
+  /* No try/catch: nothing this module calls throws (intj_runtime.h reads
+   * torch's fields rather than its throwing accessors). */
+  PyObject *result = intj_call(st, device, stream, args + 2, bound, self);
 {% if guarded %}
   Py_LeaveRecursiveCall();
 {% endif %}
@@ -856,7 +829,7 @@ static void intj_release(void *state) {
   intj_objtab_clear(&bound->objtab);
   if (bound->cache_ready) {
     bound->cache_ready = 0;
-    intj_cache_free(INTJ_BOUND_CACHE_OF(bound), intj_final_release);
+    intj_cache_free(INTJ_BOUND_CACHE_OF(bound), intj_kernel_release);
   }
   intj_refs_free(&bound->refs);
   INTJ_RWLOCK_DESTROY(&bound->lock);
@@ -875,6 +848,7 @@ static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, in
 static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
   intj_state *st = (intj_state *)PyModule_GetState(self);
   intj_bound_launcher *bound = NULL;
+  PyObject *entry = NULL;
   if (nargs != 2 + {{ grid_py_offset }}) {
     PyErr_Format(PyExc_TypeError, "intj: _init takes %d arguments, got %zd",
                  2 + {{ grid_py_offset }}, nargs);
@@ -914,53 +888,40 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nar
     return PyErr_NoMemory();
   INTJ_RWLOCK_INIT(&bound->lock);
   bound->st = st;
-#ifdef __cplusplus
-  try {
-#endif
-    bound->intern = Py_NewRef(interner);
-    {
-      /* optional: the type the object table keys by `name` (tl.dtype) */
-      PyObject *dtype_type = PyObject_GetAttrString(interner, "dtype_type");
-      if (dtype_type && PyType_Check(dtype_type))
-        bound->objtab.dtype_type = dtype_type;
-      else if (dtype_type)
-        Py_DECREF(dtype_type);
-      else if (PyErr_ExceptionMatches(PyExc_AttributeError))
-        PyErr_Clear();
-      else
-        goto fail;
-    }
-{% if grid_py_mode %}
-    bound->grid_py = Py_NewRef(args[0]);
-    bound->grid_hidden = Py_NewRef(args[1]);
-{% endif %}
-    if (intj_cache_init(INTJ_BOUND_CACHE_OF(bound)) != 0) {
-      PyErr_NoMemory();
+  bound->intern = Py_NewRef(interner);
+  {
+    /* optional: the type the object table keys by `name` (tl.dtype) */
+    PyObject *dtype_type = PyObject_GetAttrString(interner, "dtype_type");
+    if (dtype_type && PyType_Check(dtype_type))
+      bound->objtab.dtype_type = dtype_type;
+    else if (dtype_type)
+      Py_DECREF(dtype_type);
+    else if (PyErr_ExceptionMatches(PyExc_AttributeError))
+      PyErr_Clear();
+    else
       goto fail;
-    }
-    bound->cache_ready = 1;
-    PyObject *entry = PyLong_FromVoidPtr((void *)intj_bound_entry);
-    if (!entry)
-      goto fail;
-    h->ops = &intj_ops;
-    Py_BEGIN_CRITICAL_SECTION((PyObject *)h);
-    h->module = Py_NewRef(self);
-    Py_END_CRITICAL_SECTION();
-    /* Last: the entry reads it with acquire ordering. */
-    __atomic_store_n(&h->state, bound, __ATOMIC_RELEASE);
-    return entry;
-#ifdef __cplusplus
-  } catch (const std::bad_alloc &) {
-    PyErr_NoMemory();
-  } catch (const std::exception &error) {
-    PyErr_SetString(PyExc_RuntimeError, error.what());
-  } catch (...) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: C++ exception while initializing a launcher");
   }
-#endif
+{% if grid_py_mode %}
+  bound->grid_py = Py_NewRef(args[0]);
+  bound->grid_hidden = Py_NewRef(args[1]);
+{% endif %}
+  if (intj_cache_init(INTJ_BOUND_CACHE_OF(bound)) != 0) {
+    PyErr_NoMemory();
+    goto fail;
+  }
+  bound->cache_ready = 1;
+  entry = PyLong_FromVoidPtr((void *)intj_bound_entry);
+  if (!entry)
+    goto fail;
+  h->ops = &intj_ops;
+  Py_BEGIN_CRITICAL_SECTION((PyObject *)h);
+  h->module = Py_NewRef(self);
+  Py_END_CRITICAL_SECTION();
+  /* Last: the entry reads it with acquire ordering. */
+  __atomic_store_n(&h->state, bound, __ATOMIC_RELEASE);
+  return entry;
 fail:
-  if (bound)
-    intj_release(bound); /* drops whatever was filled; the launcher stays unbuilt */
+  intj_release(bound); /* drops whatever was filled; the launcher stays unbuilt */
   return NULL;
 }
 
@@ -1060,9 +1021,8 @@ static PyObject *intj_set_torch_abi(PyObject *self, PyObject *const *args,
 }
 
 static void *intj_dlopen(const char *path) {
-  void *h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL | RTLD_NOLOAD);
-  if (!h)
-    h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+  /* returns the loaded library's handle if it is already loaded */
+  void *h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
   if (!h)
     PyErr_Format(PyExc_RuntimeError, "intj: cannot dlopen %s: %s", path,
                  dlerror());

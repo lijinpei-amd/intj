@@ -12,10 +12,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
-#ifdef __cplusplus
-#include <exception>
-#include <new>
-#endif
 
 #include "intj_map.h"
 

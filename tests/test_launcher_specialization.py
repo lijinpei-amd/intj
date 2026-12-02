@@ -81,7 +81,7 @@ def test_repeated_key_uses_last_lookup_before_hash(tmp_path):
     ]
     walk_body = source[
         source.index(
-            "static INTJ_ALWAYS_INLINE intj_final *intj_lookup"
+            "static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup"
         ) : source.index("static int intj_fill")
     ]
     assert "intj_lookup(" in call

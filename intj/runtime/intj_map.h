@@ -107,7 +107,7 @@ static inline int intj_kernel_live(const intj_kernel *k) {
  * rejects block_dim 0.  At one and two words the hash is a multiply or two
  * away, so a slot leaves it out (a zero-length array, which gcc and clang
  * accept in C and C++) and a rehash recomputes it; a probe compares the key.
- * That keeps the one-word intj_final slot at 32 bytes.  Keeping the key rather
+ * That keeps the one-word intj_kernel slot at 32 bytes.  Keeping the key rather
  * than the hash lets the memo compare without hashing, which measured ~1.3 ns
  * on the launch path.
  *
