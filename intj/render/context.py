@@ -28,9 +28,7 @@ def render(key: RenderKey) -> str:
         ENTRY_TEMPLATE.read_text(), undefined=jinja2.StrictUndefined
     )
     # shallow, so the views keep their attributes
-    return template.render(
-        {f.name: getattr(context, f.name) for f in dataclasses.fields(context)}
-    )
+    return template.render(vars(context))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -162,8 +160,6 @@ class RenderContext:
     error_style: str
     python_version: tuple[int, int, int]
     free_threaded: bool
-    grid_arg_num: int | None
-    grid_py_mode: bool
     grid_cpp: tuple[Step, ...] | None  # `grid_cpp`, lowered
     return_compiled: bool
     ndebug: bool
@@ -176,9 +172,7 @@ class RenderContext:
     grid_object: bool  # needs `intj_grid_object`
     grid_count: int  # grid arguments of a call
     ncontrols: int
-    grid_py_offset: (
-        int  # _init's arguments before the kernel's: grid_py and its fixed values
-    )
+    grid_py_offset: int  # _init's arguments before the kernel's: grid_py, fixed values
     launch_signature: str
     controls_doc: str
     guarded: bool  # can recurse into Python, so takes the recursion guard
@@ -192,7 +186,6 @@ class RenderContext:
     ndyn: int
     nslots: int
     key_bytes: int
-    param_names_len: int
     nranges: int  # the range observations a miss passes on
     range_len: int  # their array, never empty
 
@@ -214,7 +207,6 @@ class RenderContext:
             "object": 1,
             "dims": key.grid_arg_num or 0,
         }[grid_mode]
-        grid_py_offset = 2 if key.grid_py_mode else 0
         auto_decode = not any(_needs_generic_decode(p.annotation) for p in key.params)
         codes: dict[str, int] = {}
         for name, code in key.pointer_types:
@@ -253,8 +245,6 @@ class RenderContext:
             error_style=key.error_style,
             python_version=key.python_version,
             free_threaded=key.free_threaded,
-            grid_arg_num=key.grid_arg_num,
-            grid_py_mode=key.grid_py_mode,
             grid_cpp=key.grid_cpp,
             return_compiled=key.return_compiled,
             ndebug=key.ndebug,
@@ -264,7 +254,7 @@ class RenderContext:
             grid_object=grid_mode in ("object", "py"),
             grid_count=grid_count,
             ncontrols=2 + grid_count,
-            grid_py_offset=grid_py_offset,
+            grid_py_offset=2 if key.grid_py_mode else 0,
             launch_signature=_launch_signature(key, grid_mode),
             controls_doc=_controls_doc(grid_mode),
             guarded=key.grid_py_mode,
@@ -278,9 +268,8 @@ class RenderContext:
             nmemo=sum(p.memo is not None for p in key.params) + len(key.dynamic),
             nparams=sum(p.call_index is not None for p in key.params),
             ndyn=len(key.dynamic),
-            nslots=max(key.max_slots, 1),
+            nslots=max(sum(p.annotation.kind == "argument" for p in key.params), 1),
             key_bytes=key.nwords * 8,
-            param_names_len=len(key.params) + 1,
             nranges=len(ranged),
             range_len=max(len(ranged), 1),
         )

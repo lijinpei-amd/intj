@@ -115,11 +115,10 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
         ClassGlobalWarning: `assume_constant_globals=True` keyed a class
             global by its qualified name.
     """
-    assert option.delayed is None, "resolve delayed first"
     dynamic = _check_values(option)
     kernel = _checked_kernel(option)
     options = dict(sorted((option.options or {}).items()))
-    kernel = _check_kernel(kernel, options, option.assume_constant_globals)
+    _check_kernel(kernel, options, option.assume_constant_globals)
     if not option.no_gpu:  # a host build compiles nothing
         refuse_compile_hooks()
     global_values = _global_values(kernel) if option.assume_constant_globals else ()
@@ -315,11 +314,8 @@ def _baked_options(
     """
     constexprs = {p.name for p in kernel.params if p.is_constexpr}
     baked = {n: v for n, v in options.items() if n in constexprs}
-    twice = (
-        sorted(set(baked) & set(cast("Mapping[str, object]", annotations)))
-        if isinstance(annotations, Mapping)
-        else []
-    )
+    # `_check_values` refused anything but a mapping or None
+    twice = sorted(set(baked) & set(cast("Mapping[str, object]", annotations or {})))
     if twice:
         raise UnsupportedKernel(
             f"intj: options {twice} also named in annotations; give a "
@@ -369,17 +365,14 @@ def _grid(
         if option.grid_arg_num is None:
             return Grid("object")
         return Grid("dims", dims=option.grid_arg_num)
-    from .grid import GridError, compile_grid
+    from .grid import compile_grid
 
-    try:
-        code = compile_grid(
-            option.grid_cpp,
-            numbered,
-            {p.index: p.baked for p in resolved if p.annotation.baked_value},
-            dynamic,
-        )
-    except GridError as error:
-        raise UnsupportedKernel(f"intj: {error}") from error
+    code = compile_grid(
+        option.grid_cpp,
+        numbered,
+        {p.index: p.baked for p in resolved if p.annotation.baked_value},
+        dynamic,
+    )
     return Grid("cpp", code=code, fn=option.grid_cpp)
 
 
@@ -399,11 +392,7 @@ def _warn_unverifiable(
         )
 
 
-def _launch_doc(
-    params: Sequence[Param],
-    grid: Grid,
-    dynamic: Sequence[str] = (),
-) -> bytes:
+def _launch_doc(params: Sequence[Param], grid: Grid, dynamic: Sequence[str]) -> bytes:
     """Returns the launcher's `__text_signature__`.
 
     Its controls (`device`, `stream`, grid) are renamed away from kernel names.
@@ -500,9 +489,9 @@ def _check_dynamic(
 def _check_kernel(
     jit_func: JitFunction,
     options: Mapping[str, Any],
-    assume_constant_globals: bool = False,
-) -> JitFunction:
-    """Returns `jit_func` once it is a kernel intj can launch.
+    assume_constant_globals: bool,
+) -> None:
+    """Refuses a kernel intj cannot launch.
 
     Raises:
         UnsupportedKernel: Not a JITFunction, has pre-run hooks, reads globals
@@ -527,7 +516,6 @@ def _check_kernel(
     for key in FORBIDDEN_OPTIONS:
         if key in options:
             raise UnsupportedKernel(f"intj: option {key!r} is not allowed")
-    return jit_func
 
 
 def _canonical_global(value: object) -> tuple[object, ...]:

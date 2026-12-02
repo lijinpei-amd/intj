@@ -1112,7 +1112,9 @@ def test_annotated_pointer_spec_key_is_never_coarser_than_triton(
 
 
 @pytest.mark.parametrize("key", [b"", b"\x00" * 8])
-def test_annotated_cold_invariant_checks_final_compiler_input(power_kernel, key):
+def test_annotated_cold_invariant_checks_final_compiler_input(
+    power_kernel, key, monkeypatch
+):
     from intj.annotation import resolve_annotations
     from intj.compiler import KernelCompiler
     from intj.specialization import call_layout
@@ -1130,9 +1132,10 @@ def test_annotated_cold_invariant_checks_final_compiler_input(power_kernel, key)
         src = types.SimpleNamespace(signature=dict(source.signature))
         return types.SimpleNamespace(metadata=md, src=src, function=0)
 
+    monkeypatch.setattr(compiler, "triton_load", fake_load)
     params = call_layout(resolve_annotations(power_kernel, {"N": Arg()}))
     state = KernelCompiler(
-        power_kernel, {}, compile_options.live_knobs(), params=params, load=fake_load
+        power_kernel, {}, compile_options.live_knobs(), params=params
     )
     device = torch.cuda.current_device()
     state.compile_miss(key, 0, device, 1)

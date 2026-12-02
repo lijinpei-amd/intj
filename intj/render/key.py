@@ -79,9 +79,8 @@ class RenderKey:
     """
 
     # What the render does not read: it is a pure function of the template,
-    # the runtime headers and the fields after these.
+    # the runtime headers (hashed into `build_flags`) and the fields after these.
     template: str  # entry.c.jinja bytes, hex
-    runtime_header: str  # runtime/*.h bytes, hex
     cache_key: str  # jit_func.cache_key plus AST language: source and callees
     target: tuple[Any, ...]  # backend, arch, warp size
     options: str  # canonicalized compile options, hashed by triton
@@ -107,7 +106,6 @@ class RenderKey:
     nwords: int  # spec-key length, in uint64 words
     device_offset: int  # the device byte's offset in the key
     verify_annotation: bool
-    max_slots: int  # kernel param slots, upper bound
     spec_pointer_range: int  # 1 if the backend specializes pointers on a 2 GiB range
     driver_path: str
     launch_symbol: str

@@ -22,12 +22,7 @@ from .. import _imports
 from .. import backend as backends
 from ..compile_options import refuse_unknown_options, resolve
 from ..scalar_types import dtype_index_table, is_pointer, live_dtypes, triton_name
-from .build import (
-    compiler_identity,
-    digest_flags,
-    load,
-    runtime_headers,
-)
+from .build import compiler_identity, digest_flags, load
 from .context import ENTRY_TEMPLATE
 from .key import Param, RenderKey
 
@@ -71,12 +66,11 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
     # itself.
     key = RenderKey(
         module_name=module_name,
-        kernel_repr=get_full_name(b.jit_func),
+        kernel_repr=f"{b.jit_func.__module__}.{b.jit_func.__qualname__}",
         params=params,
         nwords=layout.nwords,
         device_offset=layout.device_offset,
         verify_annotation=b.option.verify_annotation,
-        max_slots=sum(p.annotation.kind == "argument" for p in params),
         # Where the backend specializes on it, the pointer-range bit is always in
         # the key, even when the knob that emits it is off: a key that cannot tell
         # a > 2 GiB buffer apart would launch a tt.pointer_range=32 binary on it
@@ -100,7 +94,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         ndebug=b.option.ndebug,
         dynamic=layout.dynamic,
         template=ENTRY_TEMPLATE.read_bytes().hex(),
-        runtime_header=runtime_headers().hex(),
         cache_key=b.jit_func.cache_key + (":gluon" if b.jit_func.is_gluon() else ""),
         target=(target.backend, target.arch, target.warp_size)
         if target is not None
@@ -189,15 +182,12 @@ def _torch_version() -> str:
 
 def _pointer_types(params: Sequence[Param]) -> tuple[tuple[str, int], ...]:
     """Resolves explicit pointer names to the live torch dtype codes `dtype_index_table` maps."""
-    _imports.ensure_triton_imported()
     wanted = {
         ty[1:]
         for p in params
         for ty in p.annotation.types or ()
         if ty is not None and is_pointer(ty)
     }
-    if not wanted:
-        return ()
     return tuple(
         sorted(
             ("*" + canonical, code)
@@ -213,11 +203,6 @@ def _triton_identity() -> tuple[Any, ...]:
     libtriton = Path(_imports.triton.__file__).parent / "_C" / "libtriton.so"
     stat = libtriton.stat()
     return (_imports.triton.__version__, stat.st_size, stat.st_mtime)
-
-
-def get_full_name(fn: Any) -> str:
-    """Returns `fn`'s `<module>.<qualname>`."""
-    return f"{fn.__module__}.{fn.__qualname__}"
 
 
 _LOADED: dict[RenderKey, types.ModuleType] = {}

@@ -137,8 +137,8 @@ def cxx_lib_dirs() -> tuple[str, ...] | None:
     return None if toolchain is None else tuple(toolchain[1])
 
 
-def require_cxx_toolchain() -> tuple[str, ...]:
-    """Returns `cxx_lib_dirs()`, refusing where no module could build.
+def require_cxx_toolchain() -> None:
+    """Refuses where no module could build.
 
     `check()` asks this: every module is C++ against torch's headers.
 
@@ -158,14 +158,12 @@ def require_cxx_toolchain() -> tuple[str, ...]:
             "intj: a launcher builds as C++ and needs a C++ compiler: "
             f"{compiler!r} is not an executable (check $CXX)"
         )
-    libs = cxx_lib_dirs()
-    if libs is None:
+    if cxx_lib_dirs() is None:
         raise UnsupportedKernel(
             "intj: a launcher builds against torch and needs torch's C++ headers "
             f"({', '.join(_TORCH_HEADERS)}) and library directory; this torch "
             "ships none, or torch.utils.cpp_extension fails to import"
         )
-    return libs
 
 
 def _lib_dirs_without_cpp_extension() -> tuple[str, ...] | None:
@@ -226,8 +224,7 @@ def load(key: RenderKey, kernel_module: str) -> types.ModuleType:
     # Loading by hand, rather than through import_module, keeps the module out of
     # sys.modules.
     spec = importlib.util.spec_from_file_location(key.module_name, so_path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"intj: cannot load {so_path}")
+    assert spec is not None and spec.loader is not None, "an extension suffix"
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -241,8 +238,7 @@ def build(so_path: Path, key: RenderKey) -> None:
     so_path.parent.mkdir(parents=True, exist_ok=True)
     # The source is kept next to the binary: it is what you read when a launch
     # misbehaves, and what you recompile by hand to debug it.
-    suffix = ".cpp" if flags["language"] == "c++" else ".c"
-    _install(src.encode(), so_path.with_name(f"{key.module_name}{suffix}"))
+    _install(src.encode(), so_path.with_name(f"{key.module_name}.cpp"))
     _install(binary, so_path)
 
 
@@ -256,12 +252,10 @@ def _compile_so_bytes(src: str, name: str, flags: Mapping[str, Any]) -> bytes:
     if compile_so is not None:
         return Path(compile_so(src=src, name=name, **flags)).read_bytes()
 
-    language = flags["language"]
     with tempfile.TemporaryDirectory() as directory:
-        source = Path(directory) / f"{name}{'.cpp' if language == 'c++' else '.c'}"
+        source = Path(directory) / f"{name}.cpp"
         source.write_text(src)
-        suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
-        binary = Path(directory) / f"{name}{suffix}"
+        binary = Path(directory) / f"{name}.so"  # only read back as bytes
         includes = [
             *flags.get("include_dirs", ()),
             directory,
@@ -269,7 +263,7 @@ def _compile_so_bytes(src: str, name: str, flags: Mapping[str, Any]) -> bytes:
             *_imports.knobs.build.backend_dirs,
         ]
         command = [
-            compiler_path(language),
+            compiler_path("c++"),
             str(source),
             "-O3",
             "-shared",

@@ -49,7 +49,6 @@ class HipBackend(Backend):
     pointer_range = True
 
     def library_path(self, stub: types.ModuleType) -> str:
-        del stub
         # private, but it is the resolution order triton itself launches through;
         # imported here, as a triton built without the AMD backend lacks it
         from triton.backends.amd import driver
@@ -70,7 +69,6 @@ class CudaBackend(Backend):
     pointer_range = False
 
     def library_path(self, stub: types.ModuleType) -> str:
-        del stub
         return "libcuda.so.1"  # already mapped by torch, resolved through the normal search path
 
 

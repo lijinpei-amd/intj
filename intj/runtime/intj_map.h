@@ -12,7 +12,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(__GNUC__) || defined(__clang__)
 #define INTJ_ALWAYS_INLINE __attribute__((always_inline)) inline
 /* Only for branches whose outcome is a property of the design, not a guess
  * about the caller: a bad argument, a launch failure, a cold cache.  The
@@ -20,11 +19,6 @@
  * whether a parameter is usually a tensor or an int. */
 #define INTJ_LIKELY(x) __builtin_expect(!!(x), 1)
 #define INTJ_UNLIKELY(x) __builtin_expect(!!(x), 0)
-#else
-#define INTJ_ALWAYS_INLINE inline
-#define INTJ_LIKELY(x) (x)
-#define INTJ_UNLIKELY(x) (x)
-#endif
 
 /* The memo `last` is read and written by concurrent readers only on a
  * free-threaded build.  Under the GIL a plain access is enough, and an atomic
@@ -74,11 +68,9 @@ static INTJ_ALWAYS_INLINE uint64_t intj_hash_n(const uint64_t *w, int nw) {
   return intj_mix(h0 ^ h1, (uint64_t)nw * 8 + s1);
 }
 
-#ifdef INTJ_NWORDS
 static inline uint64_t intj_hash(const uint64_t *w) {
   return intj_hash_n(w, INTJ_NWORDS);
 }
-#endif
 
 /* 24 bytes, 32 with `compiled`.  block_dim and nparams would fit 16 bits and
  * make it 16/24, but that measured slower on 1-64-key hits (2026-09-27). */

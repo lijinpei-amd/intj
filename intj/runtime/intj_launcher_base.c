@@ -14,10 +14,6 @@
 
 #include "intj_launcher_base.h"
 
-typedef struct {
-  PyTypeObject *type;
-} intj_launcher_base_state;
-
 static PyObject *intj_launcher_base_call(PyObject *self, PyObject *const *args,
                                          Py_ssize_t nargs);
 #define INTJ_SHIM ((PyCFunction)(void (*)(void))intj_launcher_base_call)
@@ -230,22 +226,18 @@ static PyObject *intj_launcher_base_build_method(PyObject *self,
   return module;
 }
 
-/* The built launcher's state block, or NULL with an error set. */
-static void *intj_launcher_base_built_state(intj_launcher *h) {
-  if (intj_launcher_base_build(h) != 0)
-    return NULL;
-  void *state = __atomic_load_n(&h->state, __ATOMIC_ACQUIRE);
-  if (!state)
-    PyErr_SetString(PyExc_RuntimeError, "intj: launcher has been cleared");
-  return state;
-}
-
 static PyObject *intj_launcher_base_spec_key(PyObject *self,
                                              PyObject *const *args,
                                              Py_ssize_t nargs) {
   intj_launcher *h = (intj_launcher *)self;
-  void *state = intj_launcher_base_built_state(h);
-  return state ? h->ops->spec_key(state, args, nargs) : NULL;
+  if (intj_launcher_base_build(h) != 0)
+    return NULL;
+  void *state = __atomic_load_n(&h->state, __ATOMIC_ACQUIRE);
+  if (!state) {
+    PyErr_SetString(PyExc_RuntimeError, "intj: launcher has been cleared");
+    return NULL;
+  }
+  return h->ops->spec_key(state, args, nargs);
 }
 
 /* _C_set_options(options): only from inside _C_locked on this thread, so
@@ -369,11 +361,8 @@ static PyType_Slot intj_launcher_base_slots[] = {
 
 static PyType_Spec intj_launcher_base_spec = {
     "_intj_launcher_base.Launcher", sizeof(intj_launcher), 0,
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_BASETYPE
-#ifdef Py_TPFLAGS_IMMUTABLETYPE
-        | Py_TPFLAGS_IMMUTABLETYPE
-#endif
-    ,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_BASETYPE |
+        Py_TPFLAGS_IMMUTABLETYPE,
     intj_launcher_base_slots};
 
 /* new_launcher(cls, options) -> an unbuilt launcher: a PyCFunction over a
@@ -381,11 +370,10 @@ static PyType_Spec intj_launcher_base_spec = {
  * storage.  The first call runs its `_build_body`. */
 static PyObject *new_launcher(PyObject *m, PyObject *const *args,
                               Py_ssize_t nargs) {
-  intj_launcher_base_state *st =
-      (intj_launcher_base_state *)PyModule_GetState(m);
+  PyTypeObject *base = *(PyTypeObject **)PyModule_GetState(m);
   PyTypeObject *cls =
       nargs == 2 && PyType_Check(args[0]) ? (PyTypeObject *)args[0] : NULL;
-  if (!cls || !PyType_IsSubtype(cls, st->type) || cls->tp_itemsize != 0) {
+  if (!cls || !PyType_IsSubtype(cls, base) || cls->tp_itemsize != 0) {
     PyErr_SetString(PyExc_TypeError, "intj: new_launcher(cls, options)");
     return NULL;
   }
@@ -434,28 +422,22 @@ static PyObject *header_size(PyObject *m, PyObject *unused) {
 }
 
 static int intj_launcher_base_exec(PyObject *m) {
-  intj_launcher_base_state *st =
-      (intj_launcher_base_state *)PyModule_GetState(m);
-  st->type = (PyTypeObject *)PyType_FromModuleAndSpec(
-      m, &intj_launcher_base_spec, NULL);
-  if (!st->type)
+  PyTypeObject **type = (PyTypeObject **)PyModule_GetState(m);
+  *type = (PyTypeObject *)PyType_FromModuleAndSpec(m, &intj_launcher_base_spec,
+                                                   NULL);
+  if (!*type)
     return -1;
-  Py_INCREF(st->type);
-  if (PyModule_AddObject(m, "Launcher", (PyObject *)st->type) != 0) {
-    Py_DECREF(st->type);
-    return -1;
-  }
-  return 0;
+  return PyModule_AddType(m, *type); /* adds it as `Launcher` */
 }
 
 static int intj_launcher_base_module_traverse(PyObject *m, visitproc visit,
                                               void *arg) {
-  Py_VISIT(((intj_launcher_base_state *)PyModule_GetState(m))->type);
+  Py_VISIT(*(PyTypeObject **)PyModule_GetState(m));
   return 0;
 }
 
 static int intj_launcher_base_module_clear(PyObject *m) {
-  Py_CLEAR(((intj_launcher_base_state *)PyModule_GetState(m))->type);
+  Py_CLEAR(*(PyTypeObject **)PyModule_GetState(m));
   return 0;
 }
 
@@ -479,7 +461,7 @@ static struct PyModuleDef intj_launcher_base_module_def = {
     PyModuleDef_HEAD_INIT,
     "_intj_launcher_base",
     NULL,
-    sizeof(intj_launcher_base_state),
+    sizeof(PyTypeObject *),
     intj_launcher_base_methods,
     intj_launcher_base_module_slots,
     intj_launcher_base_module_traverse,

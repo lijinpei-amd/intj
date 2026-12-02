@@ -26,8 +26,6 @@
     if (!(x))                                                                  \
       __builtin_unreachable();                                                 \
   } while (0)
-#else
-#define INTJ_ASSUME(x) ((void)0)
 #endif
 
 /* The compiled grid subset uses checked Python-style signed integer arithmetic. */
@@ -77,8 +75,9 @@ static INTJ_ALWAYS_INLINE int intj_grid_mul(int64_t a, int64_t b,
                                                           : 0;
 }
 
-static INTJ_ALWAYS_INLINE int intj_grid_floor128(__int128 n, int64_t d,
-                                                 int64_t *out) {
+/* `n` is wide so that cdiv's `a + b - 1` cannot overflow. */
+static INTJ_ALWAYS_INLINE int intj_grid_floor(__int128 n, int64_t d,
+                                              int64_t *out) {
   if (INTJ_UNLIKELY(d == 0)) {
     PyErr_SetString(PyExc_ZeroDivisionError, "intj: grid division by zero");
     return -1;
@@ -93,14 +92,9 @@ static INTJ_ALWAYS_INLINE int intj_grid_floor128(__int128 n, int64_t d,
   return 0;
 }
 
-static INTJ_ALWAYS_INLINE int intj_grid_floor(int64_t a, int64_t b,
-                                              int64_t *out) {
-  return intj_grid_floor128(a, b, out);
-}
-
 static INTJ_ALWAYS_INLINE int intj_grid_cdiv(int64_t a, int64_t b,
                                              int64_t *out) {
-  return intj_grid_floor128((__int128)a + b - 1, b, out);
+  return intj_grid_floor((__int128)a + b - 1, b, out);
 }
 
 static INTJ_ALWAYS_INLINE int intj_grid_output(int64_t value, uint32_t *out) {
@@ -199,11 +193,11 @@ INTJ_ROB(si_data_ptr, c10::StorageImpl, data_ptr_, c10::DataPtr)
 #undef INTJ_ROB
 } // namespace intj_rob
 
-static INTJ_ALWAYS_INLINE int intj_read_cxx_tensor(const at::Tensor &t,
-                                                   void **p, int32_t *dt,
-                                                   int want_size, int64_t *sz) {
+static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, void **p,
+                                               int32_t *dt, int want_size,
+                                               int64_t *sz) {
   using namespace intj_rob;
-  c10::TensorImpl *ti = t.unsafeGetTensorImpl();
+  c10::TensorImpl *ti = intj_cdata(o).unsafeGetTensorImpl();
 
   /* No storage means no dense data pointer -- sparse, mkldnn.  torch raises
    * here and so does intj, rather than handing the kernel a null. */
@@ -241,16 +235,6 @@ static INTJ_ALWAYS_INLINE int intj_read_cxx_tensor(const at::Tensor &t,
   return 0;
 }
 
-/* `abi` is unused; the template's auto-argument decode passes it, and its
- * render stays as it was. */
-static INTJ_ALWAYS_INLINE int intj_read_tensor(const intj_torch_abi *abi,
-                                               PyObject *o, void **p,
-                                               int32_t *dt, int want_size,
-                                               int64_t *sz) {
-  (void)abi;
-  return intj_read_cxx_tensor(intj_cdata(o), p, dt, want_size, sz);
-}
-
 /* Re-raise the reader's error as "which argument", keeping torch's own message
  * as __cause__.  The reader knows what went wrong; only the caller knows which
  * parameter it was reading. */
@@ -258,12 +242,10 @@ static inline void intj_note_param(const char *pname) {
   PyObject *exc = PyErr_GetRaisedException();
   PyErr_Format(PyExc_RuntimeError, "intj: cannot read tensor argument '%s'",
                pname);
-  if (exc) {
-    PyObject *raised = PyErr_GetRaisedException();
-    PyException_SetCause(raised, Py_NewRef(exc));
-    PyException_SetContext(raised, exc); /* steals the reference */
-    PyErr_SetRaisedException(raised);
-  }
+  PyObject *raised = PyErr_GetRaisedException();
+  PyException_SetCause(raised, Py_NewRef(exc));
+  PyException_SetContext(raised, exc); /* steals the reference */
+  PyErr_SetRaisedException(raised);
 }
 
 /* Intern the names the object table and the pointer-range test look up.
@@ -481,7 +463,7 @@ intj_decode_tensor_checked(const intj_torch_abi *abi, PyObject *o,
     want_size = !found;
   }
   int32_t dtype = -1;
-  if (INTJ_UNLIKELY(intj_read_tensor(abi, o, &out->pointer, &dtype, want_size,
+  if (INTJ_UNLIKELY(intj_read_tensor(o, &out->pointer, &dtype, want_size,
                                      &out->storage_nbytes) != 0)) {
     intj_note_param(pname);
     return -1;
@@ -532,9 +514,6 @@ intj_decode_pointer_argument(const intj_torch *t, PyObject *o, int want_size,
   return intj_check_address(out, pname);
 }
 
-#ifndef INTJ_NMEMO
-#define INTJ_NMEMO 0
-#endif
 #define INTJ_MEMO_SLOTS (INTJ_NMEMO ? INTJ_NMEMO : 1)
 
 typedef struct intj_launcher_state intj_bound_launcher;
@@ -622,7 +601,6 @@ static inline void intj_refs_free(intj_refs *r) {
     c = next;
   }
   PyMem_RawFree(r->spare);
-  memset(r, 0, sizeof(*r));
 }
 
 typedef struct {
@@ -635,8 +613,7 @@ typedef struct {
 /* One launcher's state, behind intj_launcher.state: `_init` allocates and
  * fills it, ops->release frees it.  Hot fields first. */
 struct intj_launcher_state {
-  void *st; /* the module's intj_state */
-  int32_t cache_ready;
+  void *st;          /* the module's intj_state */
   uint64_t cache[3]; /* opaque intj_cache storage, only ever accessed as one */
   /* Cold. */
   /* callable(value) -> id or None: this launcher's intern table */
@@ -822,10 +799,6 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
     }
   }
   if (key) {
-#if PY_VERSION_HEX < 0x030C0000
-    if (PyUnicode_READY(key) < 0)
-      goto fail;
-#endif
     hash = PyObject_Hash(key); /* cached in the str after the first call */
     if (hash == -1)
       goto fail;

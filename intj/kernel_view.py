@@ -125,10 +125,7 @@ def _copy(func: Any, **names: object) -> Any:
             f"intj: this Triton's {func.__qualname__} reads none of {sorted(missing)}; "
             "intj cannot check through its kernel view"
         )
-    return _with_globals(func, {**func.__globals__, **names})
-
-
-def _with_globals(func: Any, scope: dict[str, Any]) -> Any:
+    scope = {**func.__globals__, **names}
     copied = types.FunctionType(
         func.__code__, scope, func.__name__, func.__defaults__, func.__closure__
     )

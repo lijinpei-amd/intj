@@ -77,7 +77,6 @@ _AUTO = CanonicalAnnotation(
     equal_to_one=RUNTIME,
     aligned_16=RUNTIME,
     pointer_range_32=RUNTIME,
-    facts=(),
     power_of_two_or_zero=False,
     baked_value=(),
 )
@@ -165,7 +164,6 @@ def _key(driver_path: str = "") -> RenderKey:
         nwords=_NWORDS,
         device_offset=_DEVICE_OFFSET,
         verify_annotation=False,
-        max_slots=5,
         spec_pointer_range=1,
         driver_path=driver_path,
         launch_symbol="stub_launch",
@@ -177,7 +175,6 @@ def _key(driver_path: str = "") -> RenderKey:
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         # rendered and built here directly, so never hashed or read
         template="",
-        runtime_header="",
         cache_key="",
         target=(),
         options="",

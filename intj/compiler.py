@@ -28,10 +28,6 @@ if TYPE_CHECKING:
 JitFunction = Any
 CompiledKernel = Any
 
-#: The port to Triton: compile `compiler_input` for `target` under the
-#: canonical options and load the binary on the current device.
-TritonLoad = Callable[[JitFunction, CompilerInput, Any, Any], CompiledKernel]
-
 
 def triton_load(
     jit_func: JitFunction,
@@ -119,15 +115,6 @@ class _Identity:
     options_hash: str
     knobs: tuple[tuple[str, object], ...]
 
-    @classmethod
-    def of(
-        cls,
-        compiler_input: CompilerInput,
-        canonical: Any,
-        knobs: Mapping[str, object],
-    ) -> _Identity:
-        return cls(compiler_input, canonical.hash(), tuple(sorted(knobs.items())))
-
 
 def record(kernel: CompiledKernel, nparams: int) -> tuple[int, int, int, int]:
     """Returns `kernel`'s record for C: function, block_dim, shared, nparams.
@@ -163,7 +150,6 @@ class KernelCompiler:
         params: Sequence[Param] = (),
         baked_values: Mapping[int, object] | None = None,
         dynamic: Sequence[str] = (),
-        load: TritonLoad | None = None,
     ) -> None:
         self.jit_func = jit_func
         self.target = backends.current_target() if jit_func is not None else None
@@ -188,23 +174,14 @@ class KernelCompiler:
         self._baked_values = baked_values
         self._return_compiled = return_compiled
         self._dynamic = dynamic
-        # None: `triton_load`, looked up on each compile so a test can replace it
-        self._load = load
-        fed = (
-            {
-                p.name: p
-                for p in params
-                if p.name in compile_options.parameter_options(self.backend, params)
-            }
-            if self.target is not None
-            else {}
-        )
-        # a dynamic option parameter's value comes with each miss's dynamic values
-        self._dynamic_params = {
-            p.name: p.index
+        # empty for a host compiler: `host()` has no params
+        fed = {
+            p.name: p
             for p in params
-            if p.annotation.dynamic and p.call_index is None
+            if p.name in compile_options.parameter_options(self.backend, params)
         }
+        # a dynamic option parameter's value comes with each miss's dynamic values
+        self._dynamic_params = {p.name: p.index for p in params if p.annotation.dynamic}
         self._fixed = {
             n: (baked_values or {})[p.index]
             for n, p in fed.items()
@@ -231,7 +208,6 @@ class KernelCompiler:
         _, target = backends.select(b.option.no_gpu)
         if target is None:
             return cls.host()
-        assert b.knob_values is not None, "GPU builds read knobs at the first call"
         return cls(
             b.jit_func,
             dict(b.compile_options),
@@ -263,8 +239,8 @@ class KernelCompiler:
             kernel = self._compiled.get(key)
             if kernel is None:
                 compile_options.refuse_compile_hooks()  # set since the build
-                load = self._load if self._load is not None else triton_load
-                fresh = load(
+                # looked up on each compile, so a test can replace it
+                fresh = triton_load(
                     self.jit_func, identity.compiler_input, self.target, canonical
                 )
                 _refuse_unlaunchable(fresh)
@@ -272,21 +248,6 @@ class KernelCompiler:
                 # already be cached, so its kernel is the one that must stay
                 kernel = self._compiled.setdefault(key, fresh)
         return kernel
-
-    def split_call(
-        self, device: int, args: tuple[Any, ...]
-    ) -> tuple[dict[str, object], dict[str, object], tuple[Any, ...]]:
-        """Splits a miss's arguments into its dynamic options, its knobs, and the rest.
-
-        Raises:
-            UnsupportedKernel: `device` is not the current device.
-            ValueError: A declared knob was passed other than its live value.
-        """
-        _check_device(device)
-        dynamic = self._dynamic
-        options, knobs = _split_dynamic(dynamic, args[: len(dynamic)])
-        _check_live_knobs(knobs)
-        return options, knobs, args[len(dynamic) :]
 
     def miss(
         self,
@@ -296,7 +257,10 @@ class KernelCompiler:
         *args: Any,
         ranges: Mapping[int, bool] | None = None,
     ) -> Any:
-        """Returns the record for one miss: the override's, else `compile_miss`'s."""
+        """Returns the record for one miss: the override's, else `compile_miss`'s.
+
+        An override may call `compile_miss` itself.
+        """
         if self.override is not None:
             return self.override(keyblob, nparams, device, *args)
         return self.compile_miss(keyblob, nparams, device, *args, ranges=ranges)
@@ -311,11 +275,20 @@ class KernelCompiler:
     ) -> Any:
         """Compiles or reuses the kernel for one miss and returns its record.
 
+        `args` are the dynamic values, then the public kernel arguments.
         `ranges` are the pointer ranges the key measured; see `compiler_input`.
+
+        Raises:
+            UnsupportedKernel: `device` is not the current device.
+            ValueError: A declared knob was passed other than its live value.
         """
         if self.target is None:
             return 0, 1, 0, nparams
-        dyn_options, dyn_knobs, args = self.split_call(device, args)
+        _check_device(device)
+        dynamic = self._dynamic
+        dyn_options, dyn_knobs = _split_dynamic(dynamic, args[: len(dynamic)])
+        _check_live_knobs(dyn_knobs)
+        args = args[len(dynamic) :]
         canonical = (
             self._fixed_options
             if self._fixed_options is not None
@@ -342,7 +315,7 @@ class KernelCompiler:
             baked_values=baked_values,
             ranges=ranges,
         )
-        identity = _Identity.of(source, canonical, dyn_knobs)
+        identity = _Identity(source, canonical.hash(), tuple(sorted(dyn_knobs.items())))
         # seen is per launcher.
         if self.seen.setdefault(keyblob, identity) != identity:
             raise RuntimeError(

@@ -8,9 +8,6 @@
 #include <Python.h>
 #include <stdint.h>
 
-#if PY_VERSION_HEX < 0x030A0000
-#error "intj: needs CPython 3.10 or later"
-#endif
 #if PY_VERSION_HEX < 0x030B0000
 #include <longintrepr.h> /* Python.h includes it itself from 3.11 */
 #endif
@@ -67,7 +64,9 @@ intj_long_magnitude(PyLongObject *v, __uint128_t *acc, int *negative) {
   return 0;
 }
 
-/* 0 = ok, -1 = does not fit */
+/* 0 = ok, -1 = does not fit.  Its own digit walk rather than a call to
+ * `intj_as_int`: that measured ~8 ns slower per call with 32 int arguments
+ * (`bench_launch.py --last-key`, 2026-12-02). */
 static INTJ_ALWAYS_INLINE int intj_as_i64(PyObject *o, int64_t *out) {
   PyLongObject *v = (PyLongObject *)o;
   if (INTJ_LIKELY(intj_long_compact(v, out)))

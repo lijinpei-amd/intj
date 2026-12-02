@@ -88,9 +88,7 @@ def narrowness(name: str | None) -> tuple[int, str]:
     """Narrowest first, so the first type a value fits is the one it keys as.
 
     Only `u1`, the integers and `fp64` have a width here: `fp32`, pointers and
-    None sort as width 0, by name. Rendered modules test types in this order,
-    and a module's digest does not hash the order itself, so changing it would
-    let a cached module disagree with a new render.
+    None sort as width 0, by name. Rendered modules test types in this order.
     """
     if name is None:
         return (0, "")

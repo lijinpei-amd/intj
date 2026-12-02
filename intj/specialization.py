@@ -40,8 +40,6 @@ def _cache_key_fields(
     if annotation.kind == "constexpr":
         if annotation.power_of_two_or_zero:
             return (CacheKeyField("payload", 1),)
-        if types == (None,):
-            return ()
         descriptor = types is None or len(types) > 1
         width = 8 if types is None else max(key_bytes(ty) for ty in types)
         return ((CacheKeyField("descriptor", 1),) if descriptor else ()) + (
@@ -50,10 +48,8 @@ def _cache_key_fields(
     descriptor = (
         types is None
         or len(types) > 1
-        or any(
-            mode is Spec.RUNTIME and any(fact_applies(ty, field) for ty in types)
-            for field, mode in annotation.fact_modes()
-        )
+        # a RUNTIME fact is one the type holds (`_resolve_modes`)
+        or any(mode is Spec.RUNTIME for _, mode in annotation.fact_modes())
     )
     return (CacheKeyField("descriptor", 1),) if descriptor else ()
 
@@ -311,7 +307,6 @@ def compiler_input(
     whether a tensor's range is within 2 GiB as the spec key already measured
     it; Triton is told that rather than measuring again.
     """
-    _imports.ensure_triton_imported()
     signature: list[tuple[str, str]] = []
     constants: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
     attrs: list[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = []
@@ -331,20 +326,14 @@ def compiler_input(
         if annotation.kind == "argument":
             fixed_type = annotation.types is not None and len(annotation.types) == 1
             effective = annotation.types[0] if fixed_type and annotation.types else None
+            # a fact not NEVER is one the types hold (`_resolve_modes`)
             modes = annotation.fact_modes()
+            runtime = any(mode is Spec.RUNTIME for _, mode in modes)
             if annotation.triton_typed and is_integer(effective):
                 value = _launched_int(value)
-            assumed_one = annotation.equal_to_one is Spec.ASSUME and fact_applies(
-                effective, "equal_to_one"
-            )
+            assumed_one = fixed_type and annotation.equal_to_one is Spec.ASSUME
             inferred_desc = None
-            if not assumed_one and (
-                not fixed_type
-                or any(
-                    mode is Spec.RUNTIME and fact_applies(effective, field)
-                    for field, mode in modes
-                )
-            ):
+            if not assumed_one and (not fixed_type or runtime):
                 # A typed value keeps the facts Triton gives the value itself, as
                 # its binder does: `("*fp32",) + specialize_impl(value)[1:]`. An
                 # int address is divisible or not but has no pointer range; None
@@ -360,7 +349,7 @@ def compiler_input(
                     inference_value,
                     backend=backend,
                     is_const=jit_func.params[param.index].is_const,
-                    specialize=any(mode is Spec.RUNTIME for _, mode in modes),
+                    specialize=runtime,
                     align=annotation.aligned_16 is Spec.RUNTIME,
                 )
                 if not fixed_type:

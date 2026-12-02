@@ -73,9 +73,6 @@ RANGE32 = Fact.RANGE32
 #: The facts' field names, plain strs, in the order every per-fact tuple holds them.
 FACT_NAMES: tuple[str, ...] = tuple(fact.value for fact in Fact)
 
-#: What an assumed fact compiles as, in `CanonicalAnnotation.facts`.
-_FACT_AMOUNTS = {"equal_to_one": 1, "aligned_16": 16, "pointer_range_32": 32}
-
 
 @dataclasses.dataclass(frozen=True)
 class _Unset:
@@ -83,14 +80,6 @@ class _Unset:
 
 
 UNSET = _Unset()
-
-
-def _normalize_type_field(value: object) -> object:
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        value = tuple(value)
-        if not value:
-            raise ValueError("intj: type sequence must not be empty")
-    return value
 
 
 def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
@@ -161,7 +150,12 @@ class Arg:
     power_of_two_or_zero: bool = False
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "type", _normalize_type_field(self.type))
+        value = self.type
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+            value = tuple(value)
+            if not value:
+                raise ValueError("intj: type sequence must not be empty")
+            object.__setattr__(self, "type", value)
         object.__setattr__(self, "spec", _spec_items(self.spec))
         if not isinstance(cast(object, self.ptr_range), bool):
             raise TypeError("intj: ptr_range must be bool")
@@ -212,7 +206,6 @@ class CanonicalAnnotation:
     equal_to_one: Spec
     aligned_16: Spec
     pointer_range_32: Spec
-    facts: tuple[tuple[str, int], ...]
     power_of_two_or_zero: bool
     baked_value: tuple[object, ...]
     key_fields: tuple[CacheKeyField, ...] = ()
@@ -354,8 +347,6 @@ def _is_tensor_class(
     value: object, namespace: Mapping[str, object], depth: int
 ) -> bool:
     """Whether `value`, an object or an expression, is `torch.Tensor` or `tl.tensor`."""
-    import typing
-
     if depth > _HINT_DEPTH:
         return False
     if issubclass(type(value), ast.expr):
@@ -394,8 +385,6 @@ def _is_none_and_tensor(
 
 
 def _typing_form(node: ast.expr, namespace: Mapping[str, object]) -> str | None:
-    import typing
-
     found = resolve_dotted(node, namespace)
     if found is _MISSING:  # not resolvable here: go by the spelling
         parts = _dotted(node)
@@ -414,11 +403,9 @@ def _is_tensor_hint(
     `Union[..., None]`), quoted, aliased or both (`Hint = Optional[torch.Tensor]`):
     Triton ignores these, and so does intj. `check()` has already refused an
     unquoted typing form (`typing_union_hints`). A name is looked up in
-    `namespace` (the kernel's globals) as `_resolved` does; one not found there
+    `namespace` (the kernel's globals) as `resolve_dotted` does; one not found there
     is read by its spelling.
     """
-    import typing
-
     if depth > _HINT_DEPTH:
         return False
     if type(value) is str:
@@ -672,7 +659,6 @@ def resolve_annotations(
             conflicting or impossible combination.
     """
     _imports.ensure_triton_imported()
-    check_signature(jit_func)
     given = dict(annotations or {})
     unknown = set(given) - {param.name for param in jit_func.params}
     if unknown:
@@ -700,7 +686,12 @@ def _resolve_param(
     triton_type = cast(str, param.annotation_type)
     kind = "constexpr" if param.is_constexpr else "argument"
     if kind == "argument" and not triton_type:
-        _check_signature_hint(param._param.annotation, name, namespace)
+        # unannotated or tensor-hinted; `check_signature` refused intj annotations
+        raw = param._param.annotation
+        if raw is not inspect.Parameter.empty and not _is_tensor_hint(raw, namespace):
+            raise ValueError(
+                f"intj: parameter {name!r} has unsupported annotation {raw!r}"
+            )
     if kind == "constexpr" and (arg.spec or arg.ptr_range):
         field = "spec" if arg.spec else "ptr_range"
         raise ValueError(
@@ -747,37 +738,16 @@ def _resolve_param(
             arg.ptr_range,
         )
     )
-    facts = tuple(
-        (field, _FACT_AMOUNTS[field])
-        for field, mode in zip(FACT_NAMES, modes)
-        if mode is Spec.ASSUME
-    )
     annotation = CanonicalAnnotation(
         kind,
         types,
         *modes,
-        facts,
         power,
         tag,
         triton_typed=bool(triton_type),
         ptr_range=arg.ptr_range,
     )
     return ResolvedParam(name, index, annotation, baked)
-
-
-def _check_signature_hint(
-    raw: object, name: str, namespace: Mapping[str, object]
-) -> None:
-    """Accepts a runtime parameter's unannotated or tensor-hinted signature.
-
-    `check_signature` has already refused an intj annotation there.
-
-    Raises:
-        ValueError: Any other annotation Triton does not type.
-    """
-    if raw is inspect.Parameter.empty or _is_tensor_hint(raw, namespace):
-        return
-    raise ValueError(f"intj: parameter {name!r} has unsupported annotation {raw!r}")
 
 
 def _fixed_facts(param: Any, triton_type: str) -> dict[str, str]:
@@ -809,10 +779,8 @@ def _baked_types(
     """
     if kind == "constexpr":
         if types is None:
-            if (
-                not isinstance(baked, (_imports.tl.dtype, _imports.JITFunction))
-                and type(baked) is not str
-            ):
+            # `canonical_value` let only an int through that this can refuse
+            if type(baked) is int:
                 inferred_type(baked)  # Enforce Triton's scalar integer domain.
             return None
         matching = [ty for ty in types if fits(baked, ty)]
@@ -880,39 +848,30 @@ def _resolve_modes(
         )
         for field in FACT_NAMES
     )
-    if ptr_range and (
-        pointer_range is Spec.NEVER
-        or baked is not UNSET
-        or not holds["pointer_range_32"]
-    ):
+    # a fact the types cannot hold, and so any baked (non-pointer) one, is NEVER
+    if ptr_range and pointer_range is Spec.NEVER:
         raise ValueError(
             f"intj: parameter {name!r} has dead ptr_range: it needs a passed "
             "pointer whose RANGE32 is not NEVER"
         )
-    for branch in branches:
-        if (
-            one is Spec.ASSUME
-            and aligned is Spec.ASSUME
-            and fact_applies(branch, "equal_to_one")
-            and fact_applies(branch, "aligned_16")
-        ):
+    for branch in branches:  # an integer holds both, and cannot be 1 and 16-divisible
+        if one is Spec.ASSUME and aligned is Spec.ASSUME and is_integer(branch):
             raise ValueError(f"intj: parameter {name!r} has impossible {branch} branch")
     if baked is not UNSET:
-        assert types is not None
-        ty, number = types[0], cast(int, baked)
-        if one is Spec.ASSUME and fact_applies(ty, "equal_to_one") and baked != 1:
+        # one non-pointer type: a fact not NEVER is one that type holds
+        number = cast(int, baked)
+        if one is Spec.ASSUME and baked != 1:
             raise ValueError(
                 f"intj: parameter {name!r} baked value violates equal_to_one"
             )
-        if aligned is Spec.ASSUME and fact_applies(ty, "aligned_16") and number % 16:
+        if aligned is Spec.ASSUME and number % 16:
             raise ValueError(
                 f"intj: parameter {name!r} baked value violates aligned_16"
             )
         # as Triton specializes a passed int: 1 folds into a constexpr, and a
-        # multiple of 16 (0 and negatives too) is divisible by 16
-        if one is Spec.RUNTIME and fact_applies(ty, "equal_to_one"):
+        # multiple of 16 (0 and negatives too) is divisible by 16; 1 is not
+        if one is Spec.RUNTIME:
             one = Spec.ASSUME if baked == 1 else Spec.NEVER
-        if aligned is Spec.RUNTIME and fact_applies(ty, "aligned_16"):
-            divisible = one is not Spec.ASSUME and number % 16 == 0
-            aligned = Spec.ASSUME if divisible else Spec.NEVER
+        if aligned is Spec.RUNTIME:
+            aligned = Spec.ASSUME if number % 16 == 0 else Spec.NEVER
     return one, aligned, pointer_range

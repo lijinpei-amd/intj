@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, cast
 
 from . import _imports
+from .errors import UnsupportedKernel
 from .render.key import Operand, Step
 from .scalar_types import fits
 
@@ -20,10 +21,6 @@ if TYPE_CHECKING:
     from .render.key import Param
 
 _BUILTIN_MIN = builtins.min
-
-
-class GridError(ValueError):
-    """An annotated grid is outside the native subset."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -56,26 +53,28 @@ def compile_grid(
             grid extras and the public arguments.
 
     Raises:
-        GridError: `fn` is outside the native subset.
+        UnsupportedKernel: `fn` is outside the native subset.
     """
     if type(fn) is not types.FunctionType:
-        raise GridError("grid_cpp requires a Python def function")
+        raise UnsupportedKernel("intj: grid_cpp requires a Python def function")
     if fn.__code__.co_freevars:
-        raise GridError(
-            f"grid_cpp cannot reference free variables {fn.__code__.co_freevars}"
+        raise UnsupportedKernel(
+            f"intj: grid_cpp cannot reference free variables {fn.__code__.co_freevars}"
         )
     try:
         raw, start_line = inspect.getsourcelines(fn)
         tree = ast.parse(textwrap.dedent("".join(raw)))
     except (OSError, IOError, SyntaxError) as error:
-        raise GridError("grid_cpp requires available Python source") from error
+        raise UnsupportedKernel(
+            "intj: grid_cpp requires available Python source"
+        ) from error
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
-        raise GridError("grid_cpp requires one Python def function")
+        raise UnsupportedKernel("intj: grid_cpp requires one Python def function")
     body = tree.body[0]
 
-    def fail(node: ast.AST, message: str) -> GridError:
+    def fail(node: ast.AST, message: str) -> UnsupportedKernel:
         line = start_line + getattr(node, "lineno", 1) - 1
-        return GridError(f"{fn.__code__.co_filename}:{line}: {message}")
+        return UnsupportedKernel(f"intj: {fn.__code__.co_filename}:{line}: {message}")
 
     if body.decorator_list or body.name != fn.__name__:
         raise fail(body, "grid_cpp source must be an undecorated def")
@@ -128,11 +127,7 @@ def compile_grid(
         for node in ast.walk(body)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     }
-    builtin_namespace = getattr(fn, "__builtins__", None)
-    if builtin_namespace is None:
-        builtin_namespace = fn.__globals__.get("__builtins__", builtins)
-    if isinstance(builtin_namespace, types.ModuleType):
-        builtin_namespace = vars(builtin_namespace)
+    builtin_namespace = getattr(fn, "__builtins__", None)  # a dict from 3.10
     builtin_min = (
         builtin_namespace.get("min") if isinstance(builtin_namespace, dict) else None
     )
@@ -159,49 +154,31 @@ def compile_grid(
         name = arg.arg
         kind = kinds[name]
         var = temp()
-        if name in extras:
-            steps.append(Step("declare", var))
-            steps.append(
-                Step(
-                    "grid_input",
-                    var,
-                    a=Operand("arg", extras.index(name)),
-                    fn=kind,
-                    name=name,
-                )
-            )
-        else:
-            param = by_name[name]
-            if param.annotation.dynamic:
-                index = len(extras) + list(dynamic).index(name)
-                steps.append(Step("declare", var))
-                steps.append(
-                    Step("grid_input", var, a=Operand("arg", index), fn=kind, name=name)
-                )
-            elif param.call_index is not None:
-                index = len(extras) + len(dynamic) + param.call_index
-                steps.append(Step("declare", var))
-                steps.append(
-                    Step("grid_input", var, a=Operand("arg", index), fn=kind, name=name)
-                )
-            else:
-                value = baked[param.index]
-                if (
-                    kind == "int"
-                    and type(value) is not int
-                    or kind == "bool"
-                    and type(value) is not bool
-                ):
-                    raise fail(
-                        arg, f"grid_cpp baked parameter {name!r} has the wrong type"
-                    )
-                scalar = cast(int, value)
-                if kind == "int" and not fits(scalar, "i64"):
-                    raise fail(
-                        arg, f"grid_cpp baked parameter {name!r} is outside int64"
-                    )
-                steps.append(Step("declare", var, a=literal(int(scalar))))
         bound[name] = var, kind
+        if name in extras:
+            index = extras.index(name)
+        elif (param := by_name[name]).annotation.dynamic:
+            index = len(extras) + list(dynamic).index(name)
+        elif param.call_index is not None:
+            index = len(extras) + len(dynamic) + param.call_index
+        else:
+            value = baked[param.index]
+            if (
+                kind == "int"
+                and type(value) is not int
+                or kind == "bool"
+                and type(value) is not bool
+            ):
+                raise fail(arg, f"grid_cpp baked parameter {name!r} has the wrong type")
+            scalar = cast(int, value)
+            if kind == "int" and not fits(scalar, "i64"):
+                raise fail(arg, f"grid_cpp baked parameter {name!r} is outside int64")
+            steps.append(Step("declare", var, a=literal(int(scalar))))
+            continue
+        steps.append(Step("declare", var))
+        steps.append(
+            Step("grid_input", var, a=Operand("arg", index), fn=kind, name=name)
+        )
 
     def emit(node: ast.AST, out: list[Step]) -> tuple[Operand, str]:
         """Appends the steps for `node` to `out`; returns its temp and kind.

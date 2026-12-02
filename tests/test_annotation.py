@@ -212,9 +212,7 @@ def test_spec_entries_set_their_facts_and_the_default_fills_the_rest(tmp_path):
         )
     )
     assert _modes(x) == (RUNTIME, ASSUME, RUNTIME)
-    assert x.facts == (("aligned_16", 16),)
     assert _modes(n) == (NEVER, RUNTIME, RUNTIME)
-    assert n.facts == ()
 
 
 def test_explicit_runtime_entries_are_the_default(tmp_path):
@@ -1003,7 +1001,6 @@ def test_assumptions_and_types_sort(tmp_path):
         kernel, {"x": Arg(type=types, spec={RANGE32: ASSUME, DIV16: ASSUME})}
     )[0].annotation
     assert annotation.types == (None, "*fp32", "*i32")
-    assert annotation.facts == (("aligned_16", 16), ("pointer_range_32", 32))
     assert _modes(annotation) == (NEVER, ASSUME, ASSUME)  # no type holds ONE
 
 
@@ -1157,14 +1154,6 @@ def test_baked_ints_resolve_runtime_facts_from_their_value(
         types,
         equal_to_one,
         aligned_16,
-    )
-    assert annotation.facts == tuple(
-        (field, amount)
-        for field, amount, mode in (
-            ("equal_to_one", 1, equal_to_one),
-            ("aligned_16", 16, aligned_16),
-        )
-        if mode is ASSUME
     )
 
 
