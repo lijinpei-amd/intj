@@ -1,7 +1,7 @@
 /* `_intj_launcher_base`: the type every launcher's object comes from, and
  * the shim its PyCFunction starts on. No kernel code or GPU, so a launcher
  * exists before its module is rendered.  The first call builds: the
- * subclass's `_build_body` renders and loads the module, whose `_init`
+ * subclass's `_build_body` renders and loads the module, whose `_C_init`
  * allocates and fills the launcher's state block and returns its entry; the
  * shim swaps def.ml_meth to that entry.  The rest of the Python side runs
  * under the same build lock through `_C_locked`.  CPython reads
@@ -114,11 +114,10 @@ static void intj_launcher_base_unlock(intj_launcher *h) {
   PyThread_release_lock(h->build_lock);
 }
 
-/* Run `self._build_body()` once: 0, or -1 with an error set.  It returns
- * (entry address, resolved options, doc); they are published, then the entry
- * swapped in.  A failure leaves the shim and unpublishes what `_init` may
- * have published before it (an exception after `_init` returned, a malformed
- * result), so the next call retries from an unbuilt launcher. */
+/* Run `self._build_body()` once: 0, or -1 with an error set. It returns
+ * (entry address, resolved options, signature bytes). Publish the options
+ * and the named signature before swapping the entry. A failure leaves the
+ * shim and releases any state that `_C_init` published so a call can retry. */
 static int intj_launcher_base_build(intj_launcher *h) {
   if (__atomic_load_n(&h->def.ml_meth, __ATOMIC_ACQUIRE) != INTJ_SHIM)
     return 0;
@@ -144,7 +143,15 @@ static int intj_launcher_base_build(intj_launcher *h) {
                         "bytes)");
       else if (result)
         address = PyLong_AsVoidPtr(PyTuple_GET_ITEM(result, 0));
-      if (!address) {
+      PyObject *doc = NULL;
+      if (address) {
+        PyObject *signature = PyTuple_GET_ITEM(result, 2);
+        doc = PyBytes_GET_SIZE(signature)
+                  ? PyBytes_FromFormat("%s%s", h->def.ml_name,
+                                       PyBytes_AS_STRING(signature))
+                  : Py_NewRef(signature);
+      }
+      if (!doc) {
         if (!PyErr_Occurred())
           PyErr_SetString(PyExc_RuntimeError,
                           "intj: _build_body returned no entry");
@@ -157,9 +164,7 @@ static int intj_launcher_base_build(intj_launcher *h) {
         Py_END_CRITICAL_SECTION();
       } else {
         PyObject *options = PyTuple_GET_ITEM(result, 1);
-        PyObject *doc = PyTuple_GET_ITEM(result, 2);
         Py_INCREF(options);
-        Py_INCREF(doc);
         Py_BEGIN_CRITICAL_SECTION(h);
         old = h->options;
         h->options = options;
@@ -294,7 +299,7 @@ static int intj_launcher_base_traverse(PyObject *self, visitproc visit,
   Py_VISIT(Py_TYPE(self));
   Py_VISIT(h->options);
   Py_VISIT(h->module);
-  /* the module's hook visits what `_init` stored in the state block */
+  /* the module's hook visits what `_C_init` stored in the state block */
   return h->state ? h->ops->traverse(h->state, visit, arg) : 0;
 }
 
@@ -360,12 +365,12 @@ static PyType_Slot intj_launcher_base_slots[] = {
     {0, NULL}};
 
 static PyType_Spec intj_launcher_base_spec = {
-    "_intj_launcher_base.Launcher", sizeof(intj_launcher), 0,
+    "_intj_launcher_base._C_Launcher", sizeof(intj_launcher), 0,
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_BASETYPE |
         Py_TPFLAGS_IMMUTABLETYPE,
     intj_launcher_base_slots};
 
-/* new_launcher(cls, options) -> an unbuilt launcher: a PyCFunction over a
+/* _C_new_launcher(cls, options) -> an unbuilt launcher: a PyCFunction over a
  * `cls` instance, with intj_launcher as its C base; Python subclasses may add
  * storage.  The first call runs its `_build_body`. */
 static PyObject *new_launcher(PyObject *m, PyObject *const *args,
@@ -374,7 +379,7 @@ static PyObject *new_launcher(PyObject *m, PyObject *const *args,
   PyTypeObject *cls =
       nargs == 2 && PyType_Check(args[0]) ? (PyTypeObject *)args[0] : NULL;
   if (!cls || !PyType_IsSubtype(cls, base) || cls->tp_itemsize != 0) {
-    PyErr_SetString(PyExc_TypeError, "intj: new_launcher(cls, options)");
+    PyErr_SetString(PyExc_TypeError, "intj: _C_new_launcher(cls, options)");
     return NULL;
   }
   intj_launcher *h = (intj_launcher *)cls->tp_alloc(cls, 0);
@@ -387,7 +392,7 @@ static PyObject *new_launcher(PyObject *m, PyObject *const *args,
   }
   Py_INCREF(args[1]);
   h->options = args[1];
-  h->def.ml_name = "launch";
+  h->def.ml_name = "c_launch";
   h->def.ml_meth = INTJ_SHIM;
   h->def.ml_flags = METH_FASTCALL;
   h->def.ml_doc = NULL; /* the build sets the signature */
@@ -427,7 +432,7 @@ static int intj_launcher_base_exec(PyObject *m) {
                                                    NULL);
   if (!*type)
     return -1;
-  return PyModule_AddType(m, *type); /* adds it as `Launcher` */
+  return PyModule_AddType(m, *type);
 }
 
 static int intj_launcher_base_module_traverse(PyObject *m, visitproc visit,
@@ -442,9 +447,9 @@ static int intj_launcher_base_module_clear(PyObject *m) {
 }
 
 static PyMethodDef intj_launcher_base_methods[] = {
-    {"new_launcher", (PyCFunction)(void (*)(void))new_launcher, METH_FASTCALL,
-     "new_launcher(cls, options) -> launcher"},
-    {"_header_size", header_size, METH_NOARGS, NULL},
+    {"_C_new_launcher", (PyCFunction)(void (*)(void))new_launcher,
+     METH_FASTCALL, "_C_new_launcher(cls, options) -> launcher"},
+    {"_C_header_size", header_size, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}};
 
 static PyModuleDef_Slot intj_launcher_base_module_slots[] = {

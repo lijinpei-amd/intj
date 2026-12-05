@@ -94,7 +94,7 @@ class BuildPlan:
     knob_values: Mapping[str, object] | None
     global_values: tuple[tuple[str, str, tuple[object, ...]], ...]
     grid: Grid
-    doc: bytes  # the launcher's `__text_signature__`
+    doc: bytes  # C prepends the callable's name before publishing this
 
 
 def build_plan(option: MakeLauncherOption) -> BuildPlan:
@@ -393,7 +393,7 @@ def _warn_unverifiable(
 
 
 def _launch_doc(params: Sequence[Param], grid: Grid, dynamic: Sequence[str]) -> bytes:
-    """Returns the launcher's `__text_signature__`.
+    """Returns the arguments and delimiter for the launcher's C doc string.
 
     Its controls (`device`, `stream`, grid) are renamed away from kernel names.
     """
@@ -410,9 +410,7 @@ def _launch_doc(params: Sequence[Param], grid: Grid, dynamic: Sequence[str]) -> 
         while name in occupied or name in controls:
             name += "_"
         controls.append(name)
-    return (
-        f"launch({', '.join(controls + extras + values + public)}, /)\n--\n\n".encode()
-    )
+    return f"({', '.join(controls + extras + values + public)}, /)\n--\n\n".encode()
 
 
 _PACKAGE = os.path.dirname(__file__) + os.sep

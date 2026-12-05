@@ -6,6 +6,7 @@ import pathlib
 import shutil
 import subprocess
 import sysconfig
+from types import BuiltinFunctionType
 
 import pytest
 
@@ -52,9 +53,9 @@ static PyObject *reraise(PyObject *self, PyObject *unused) {
 }
 
 static PyMethodDef methods[] = {
-  {"decode", decode, METH_O, NULL},
-  {"float_value", float_value, METH_O, NULL},
-  {"reraise", reraise, METH_NOARGS, NULL},
+  {"_C_decode", decode, METH_O, NULL},
+  {"_C_float_value", float_value, METH_O, NULL},
+  {"_C_reraise", reraise, METH_NOARGS, NULL},
   {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef definition = {
@@ -116,17 +117,17 @@ def test_integer_decoder_matches_python(probe, value):
     fits_i64 = -(2**63) <= value < 2**63
     kind = 1 if fits_i64 else 2 if 2**63 <= value < 2**64 else 0
     bits = value % 2**64 if kind else None
-    assert probe.decode(value) == (kind, bits, value if fits_i64 else None)
+    assert probe._C_decode(value) == (kind, bits, value if fits_i64 else None)
 
 
 @pytest.mark.parametrize("value", [0.0, -0.0, 1.5, -2.25, 1e300, float("inf")])
 def test_float_reader_matches_python(probe, value):
-    assert probe.float_value(value).hex() == value.hex()
+    assert probe._C_float_value(value).hex() == value.hex()
 
 
 def test_raised_exception_round_trips(probe):
     with pytest.raises(ValueError, match="^inner$"):
-        probe.reraise()
+        probe._C_reraise()
 
 
 def test_host_launcher_builds_with_installed_triton(tmp_path):
@@ -142,6 +143,8 @@ def test_host_launcher_builds_with_installed_triton(tmp_path):
     spec.loader.exec_module(module)
 
     launch = make_launcher(module.kernel, no_gpu=True)
+    assert isinstance(launch, BuiltinFunctionType)
+    assert launch.__name__ == "c_launch"
     assert launch(0, 0, 1, 7) is None
     assert launch(0, 0, 1, torch.arange(4)) is None
     with pytest.raises(RuntimeError, match="cannot read tensor argument 'x'") as error:

@@ -1,8 +1,8 @@
 /* A launcher's C base.  Python subclasses may append instance storage.
  * `_intj_launcher_base` allocates the concrete instance at decoration;
- * a rendered module's `_init` allocates the per-launcher state block behind
+ * a rendered module's `_C_init` allocates the per-launcher state block behind
  * `state` and installs `ops`.  Both compile this one definition;
- * `_header_size` lets Python check they agree. */
+ * `_C_header_size` lets Python check they agree. */
 #pragma once
 
 #include <Python.h>

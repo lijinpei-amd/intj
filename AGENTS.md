@@ -2,6 +2,8 @@
 
 Terminology is defined in [CONCETPS.md](CONCETPS.md).
 
+Coding style of this repo is defined in [CODING_STYLE.md](CODING_STYLE.md)
+
 ## Shared C/C++ and python definitions
 
 Anything both sides need (enums, key layout, structs) is defined **once in C++**:
@@ -98,7 +100,7 @@ state. `test_modules_stay_out_of_the_import_system` guards both halves.
 `_intj_launcher_base` (`intj/launcher_base.py`, `runtime/intj_launcher_base.c`),
 the C base every launcher uses, follows the same rule. Every launcher is a
 `PyCFunction` over a `PyMethodDef` embedded in its launcher object
-(`intj.launcher.Launcher`, a subclass of `_intj_launcher_base.Launcher` with a
+(`intj.launcher.Launcher`, a subclass of `_intj_launcher_base._C_Launcher` with a
 Python `_compile_state` slot). The Python behavior base keeps `__slots__ = ()`;
 `_over_stub` adds the slot to the
 concrete class so the two bases remain layout-compatible. Subclasses may append
@@ -114,13 +116,14 @@ one in place (through `_C_locked`, under the build lock) until it is
 built. No other private helper is named `_` + a public name. The launcher holds
 one `MakeLauncherOption`, `delayed` included, and nothing derived from it: the
 build resolves `delayed`, checks (`build_plan` -> `BuildPlan`, a
-return value only), renders, and returns `(entry, resolved options, doc)` for
-C to publish before it swaps the entry in. The
-module's `_init` allocates the launcher's state block behind `state` and
+return value only), renders, and returns `(entry, resolved options, signature)`.
+C prepends the callable's name to the signature and publishes the options and
+signature before swapping the entry in. The module's `_C_init` allocates the
+launcher's state block behind `state` and
 installs the `traverse`/`release` ops GC and dealloc reach it through. All
 mutable launch state (cache, lock, Python compile state) is the launcher's; the
-module's C state is written once, at load. `_set_launcher_type` installs the
-stub's C base type at load, so `_init` validates the subtype before reading the
+module's C state is written once, at load. `_C_set_launcher_type` installs the
+stub's C base type at load, so `_C_init` validates the subtype before reading the
 launcher's C fields.
 
 The rendered C miss path calls `Launcher._compile_miss(keyblob, nparams,
@@ -128,7 +131,7 @@ device, *dynamic, *args)` by name through the Python C API, the same call from
 every module, and reads back `(function, block_dim, shared, nparams[,
 compiled])`. When a `ptr_range=True` range is keyed, C also passes `ranges=`,
 a dict of the pointer ranges the key measured, by parameter index. `_build_body` stores the Python compile state in the launcher's
-`_compile_state` slot after `_init` succeeds, before C publishes the rendered
+`_compile_state` slot after `_C_init` succeeds, before C publishes the rendered
 entry: a `KernelCompiler` (the private compiled-kernel cache, specialization
 check map, compile options, and miss override). `Launcher._compile_miss` hands
 the miss to `KernelCompiler.miss`, which applies the current compile override
@@ -199,7 +202,7 @@ On a free-threaded build, modules declare `Py_MOD_GIL_NOT_USED`. A launcher's
 held shared across a launch's lookups and the GPU launch, exclusive by a put,
 and never while Python runs; a miss checks again under the write lock before
 inserting, since another thread may have filled the key while it compiled.
-The publication order (`_init` release-stores `state`, then the shim the
+The publication order (`_C_init` release-stores `state`, then the shim the
 entry) is untested on non-TSO hosts.
 
 ## Refusals are loud and early

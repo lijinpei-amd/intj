@@ -121,13 +121,13 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         module = _LOADED.get(key)
         if module is None:
             module = load(key, b.jit_func.__module__)
-            if module._header_size() != stub._header_size():
+            if module._C_header_size() != stub._C_header_size():
                 raise ImportError(
                     f"intj: {module.__file__} disagrees with _intj_launcher_base on the launcher "
                     "header; it was built by another intj -- delete it to rebuild"
                 )
-            module._set_launcher_type(stub.Launcher)
-            module._set_torch_abi(dtype_index_table())
+            module._C_set_launcher_type(stub._C_Launcher)
+            module._C_set_torch_abi(dtype_index_table())
             _LOADED[key] = module
         return module
 

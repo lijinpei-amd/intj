@@ -75,7 +75,7 @@ class Launcher:
     `k` is a C function whose entry is a build shim until its first call
     succeeds, then the rendered launch.  This object holds that entry, the
     options and, once built, the module's per-launcher state.  The C base
-    (`_intj_launcher_base.Launcher`) defines the `_C_*` attributes and methods,
+    (`_intj_launcher_base._C_Launcher`) defines the `_C_*` attributes and methods,
     and runs `_build_body` on the first call; `check()` and the in-place edits
     run under its build lock through `_C_locked`. Every edit comes in two forms:
     `foo` returns a new, unbuilt launcher and `_foo` changes this one in place
@@ -219,7 +219,7 @@ class Launcher:
         Resolves `delayed`, checks (`build_plan`, as `check()` does), then
         queries the target, renders, compiles, loads, and fills this
         launcher's state block. Returns the rendered entry's address, the
-        resolved options and the `__text_signature__`, for
+        resolved options and the signature bytes, for
         `_intj_launcher_base` to publish and swap in; if anything fails after
         the state block is filled, `_intj_launcher_base` releases it, so the
         next call builds again.
@@ -233,7 +233,7 @@ class Launcher:
         module = render_module._build_module(b, _stub())  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
         grid_py = (b.grid.fn, b.grid.hidden) if b.grid.mode == "py" else ()
         state = self._new_compile_state(b)
-        address = module._init(self, _Interner(), *grid_py)
+        address = module._C_init(self, _Interner(), *grid_py)
         self._compile_state = state
         return address, option, b.doc
 
@@ -269,7 +269,7 @@ class LaunchFunction(Protocol):
 
 def _unbuilt_launcher(options: MakeLauncherOption) -> LaunchFunction:
     stub, plain = _stub_and_type()
-    return stub.new_launcher(plain, options)
+    return stub._C_new_launcher(plain, options)
 
 
 @overload
@@ -417,7 +417,7 @@ def _over_stub(base: type[Launcher], stub: types.ModuleType) -> type[Launcher]:
         "type[Launcher]",
         type(
             base.__name__,
-            (base, stub.Launcher),
+            (base, stub._C_Launcher),
             {"__slots__": ("_compile_state",), "__module__": base.__module__},
         ),
     )
@@ -427,7 +427,7 @@ def _stub_and_type() -> tuple[types.ModuleType, type[Launcher]]:
     """Returns the process's C launcher base and the `Launcher` type over it.
 
     Loaded beside the modules intj renders, once, under a lock: a second load
-    has its own `_intj_launcher_base.Launcher`, and `new_launcher` refuses a
+    has its own `_intj_launcher_base._C_Launcher`, and `_C_new_launcher` refuses a
     type over another load's.
     """
     global _stub_loaded
@@ -477,7 +477,7 @@ class _Interner:
         _imports.ensure_triton_imported()
         self._ids: dict[tuple[object, ...], int] = {}
         self._lock = threading.Lock()
-        self.dtype_type: type = _imports.tl.dtype  # read once by _init
+        self.dtype_type: type = _imports.tl.dtype  # read once by _C_init
 
     def __call__(self, value: object) -> int | None:
         try:

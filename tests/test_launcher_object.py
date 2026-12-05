@@ -73,7 +73,7 @@ def test_compile_state_is_published_only_after_initialization(monkeypatch):
 
     def build_module(b, stub):
         module = original_build(b, stub)
-        monkeypatch.setattr(module, "_init", refuse_init)
+        monkeypatch.setattr(module, "_C_init", refuse_init)
         return module
 
     monkeypatch.setattr(Launcher, "_new_compile_state", new_state)

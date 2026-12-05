@@ -123,7 +123,7 @@ class RenderKey:
     python_version: tuple[int, int, int]
     free_threaded: bool
     # Explicit pointer names -> live torch ScalarType codes; their compact key
-    # indices come from the table `_set_torch_abi` installs.
+    # indices come from the table `_C_set_torch_abi` installs.
     pointer_types: tuple[tuple[str, int], ...] = ()
     grid_arg_num: int | None = None
     grid_py_mode: bool = False

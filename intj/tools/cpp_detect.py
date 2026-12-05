@@ -37,7 +37,7 @@ using Cdata = decltype(THPVariable::cdata);
 
 // A shared object rather than a program: pybind11, which python_variable.h
 // pulls in, leaves references to libpython that only a live interpreter fills.
-extern "C" const char *intj_detect() {
+extern "C" const char *c_intj_detect() {
   static char out[128];
   (void)&intj_cdata;  // its accessor still compiles against this torch
   bool same = std::is_same_v<Cdata, decltype(intj_THPVariable::cdata)> &&
@@ -96,7 +96,7 @@ def measure() -> dict[str, int]:
             check=True,
         )
         # `import torch` above loaded the symbols the .so leaves undefined
-        detect_fn = ctypes.CDLL(str(lib)).intj_detect
+        detect_fn = ctypes.CDLL(str(lib)).c_intj_detect
         detect_fn.restype = ctypes.c_char_p
         out = detect_fn().decode()
     return {k: int(v) for k, v in (p.split("=") for p in out.split())}

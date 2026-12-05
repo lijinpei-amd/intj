@@ -657,7 +657,7 @@ static int intj_eval_grid(PyObject *const *args, uint32_t dims[3]) {
 
 static INTJ_ALWAYS_INLINE int intj_parse_call(PyObject *const *args, Py_ssize_t nargs,
                                               int64_t *device, uint64_t *stream) {
-  /* No `torch.abi.ready` test: this entry exists only once `_init` has
+  /* No `torch.abi.ready` test: this entry exists only once `_C_init` has
    * checked it, and it is never reset. */
   if (INTJ_UNLIKELY(nargs != {{ ncontrols }} + INTJ_NDYN + INTJ_NPARAMS)) {
     PyErr_Format(PyExc_TypeError,
@@ -809,7 +809,7 @@ static int intj_traverse_state(void *state, visitproc visit, void *arg) {
   Py_VISIT(bound->intern);
   for (int k = 0; k < INTJ_NMEMO; k++)
     Py_VISIT(bound->memo[k].obj);
-  /* dtype_type: set by _init, dropped only by release */
+  /* dtype_type: set by _C_init, dropped only by release */
   Py_VISIT(bound->objtab.dtype_type);
   /* the kernel cache's and the object table's */
   return intj_refs_visit(bound, visit, arg);
@@ -832,7 +832,7 @@ static void intj_release(void *state) {
 static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t nargs);
 static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key};
 
-/* _init(launcher, interner, [grid_py, fixed values])
+/* _C_init(launcher, interner, [grid_py, fixed values])
  * -> the entry's address.  Allocates and fills the launcher's state block, then
  * publishes it.  On failure the launcher is left unbuilt, so its next call
  * retries.
@@ -843,36 +843,36 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nar
   intj_bound_launcher *bound = NULL;
   PyObject *entry = NULL;
   if (nargs != 2 + {{ grid_py_offset }}) {
-    PyErr_Format(PyExc_TypeError, "intj: _init takes %d arguments, got %zd",
+    PyErr_Format(PyExc_TypeError, "intj: _C_init takes %d arguments, got %zd",
                  2 + {{ grid_py_offset }}, nargs);
     return NULL;
   }
   PyTypeObject *type = Py_TYPE(args[0]);
   if (!st->launcher_type || !PyType_IsSubtype(type, st->launcher_type) ||
       type->tp_itemsize != 0) {
-    PyErr_SetString(PyExc_TypeError, "intj: _init needs an unbuilt launcher");
+    PyErr_SetString(PyExc_TypeError, "intj: _C_init needs an unbuilt launcher");
     return NULL;
   }
   intj_launcher *h = (intj_launcher *)args[0];
   if (h->state || h->module) {
-    PyErr_SetString(PyExc_TypeError, "intj: _init needs an unbuilt launcher");
+    PyErr_SetString(PyExc_TypeError, "intj: _C_init needs an unbuilt launcher");
     return NULL;
   }
   PyObject *interner = args[1];
   if (!PyCallable_Check(interner)) {
-    PyErr_SetString(PyExc_TypeError, "intj: _init needs the launcher's interner");
+    PyErr_SetString(PyExc_TypeError, "intj: _C_init needs the launcher's interner");
     return NULL;
   }
   args += 2;
   if (!st->torch.abi.ready) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: _set_torch_abi has not been called");
+    PyErr_SetString(PyExc_RuntimeError, "intj: _C_set_torch_abi has not been called");
     return NULL;
   }
 {% if grid_mode == 'py' %}
   if (!PyCallable_Check(args[0]) || !PyTuple_CheckExact(args[1]) ||
       PyTuple_GET_SIZE(args[1]) != {{ nhidden }}) {
     PyErr_SetString(PyExc_TypeError,
-                    "intj: _init needs a callable grid_py and a fixed-value tuple");
+                    "intj: _C_init needs a callable grid_py and a fixed-value tuple");
     return NULL;
   }
 {% endif %}
@@ -923,13 +923,13 @@ static PyObject *header_size(PyObject *self, PyObject *unused) {
   return PyLong_FromSize_t(sizeof(intj_launcher));
 }
 
-/* Install this load's C launcher base before _init can read its fields. */
+/* Install this load's C launcher base before _C_init can read its fields. */
 static PyObject *intj_set_launcher_type(PyObject *self, PyObject *value) {
   intj_state *st = (intj_state *)PyModule_GetState(self);
   if (!PyType_Check(value) ||
       ((PyTypeObject *)value)->tp_basicsize < (Py_ssize_t)sizeof(intj_launcher) ||
       ((PyTypeObject *)value)->tp_itemsize != 0) {
-    PyErr_SetString(PyExc_TypeError, "intj: _set_launcher_type needs a C launcher base");
+    PyErr_SetString(PyExc_TypeError, "intj: _C_set_launcher_type needs a C launcher base");
     return NULL;
   }
   if (st->launcher_type) {
@@ -963,7 +963,7 @@ static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t na
   return Py_BuildValue("(y#i)", (const char *)key, (Py_ssize_t)INTJ_KEY_BYTES, np);
 }
 
-/* _set_torch_abi(dtype_index) -- install the dtype index table.
+/* _C_set_torch_abi(dtype_index) -- install the dtype index table.
  *
  * Nothing is written into `st->torch.abi` until the table has been checked, and
  * a configured module cannot be configured again.
@@ -976,7 +976,7 @@ static PyObject *intj_set_torch_abi(PyObject *self, PyObject *const *args,
                                    Py_ssize_t nargs) {
   intj_state *st = (intj_state *)PyModule_GetState(self);
   if (nargs != 1) {
-    PyErr_SetString(PyExc_TypeError, "intj: _set_torch_abi takes (dtype_index)");
+    PyErr_SetString(PyExc_TypeError, "intj: _C_set_torch_abi takes (dtype_index)");
     return NULL;
   }
   Py_ssize_t n = PyBytes_Size(args[0]);
@@ -1084,10 +1084,10 @@ static int intj_clear(PyObject *m) {
 }
 
 static PyMethodDef intj_methods[] = {
-    {"_init", (PyCFunction)(void (*)(void))intj_init, METH_FASTCALL, NULL},
-    {"_header_size", header_size, METH_NOARGS, NULL},
-    {"_set_launcher_type", intj_set_launcher_type, METH_O, NULL},
-    {"_set_torch_abi", (PyCFunction)(void (*)(void))intj_set_torch_abi,
+    {"_C_init", (PyCFunction)(void (*)(void))intj_init, METH_FASTCALL, NULL},
+    {"_C_header_size", header_size, METH_NOARGS, NULL},
+    {"_C_set_launcher_type", intj_set_launcher_type, METH_O, NULL},
+    {"_C_set_torch_abi", (PyCFunction)(void (*)(void))intj_set_torch_abi,
      METH_FASTCALL, NULL},
     {NULL, NULL, 0, NULL}};
 

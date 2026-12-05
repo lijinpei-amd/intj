@@ -513,24 +513,24 @@ def test_a_failed_set_torch_abi_changes_nothing():
         bytes([32]) + index[1:],  # an index past five bits
     ):
         with pytest.raises(ValueError):
-            module._set_torch_abi(table)
+            module._C_set_torch_abi(table)
         # per case, not once at the end: each rejection has its own way of
         # committing early, and one masks the next
         assert keys() == before
     # a valid all-zero table, refused only because one is installed
     with pytest.raises(RuntimeError, match="already installed"):
-        module._set_torch_abi(bytes(NDTYPES))
+        module._C_set_torch_abi(bytes(NDTYPES))
     assert keys() == before
 
 
 def test_set_torch_abi_needs_the_dtype_index():
-    """`_set_torch_abi(dtype_index)`: the one table every tensor key reads."""
+    """`_C_set_torch_abi(dtype_index)`: the one table every tensor key reads."""
     module = module_of(make_launcher(scale))
     for args in ((), (None, dtype_index_table())):
         with pytest.raises(TypeError, match="dtype_index"):
-            module._set_torch_abi(*args)
+            module._C_set_torch_abi(*args)
     with pytest.raises(ValueError, match="dtype index table"):
-        module._set_torch_abi(b"\xff" * (NDTYPES - 1))
+        module._C_set_torch_abi(b"\xff" * (NDTYPES - 1))
 
 
 def test_storageless_tensor_is_refused():
@@ -581,7 +581,7 @@ def test_launchers_share_a_launcher_type_with_private_state(
     )
     assert first(0, 0, 1, 0, 0, 7) is None and second(0, 0, 1, 7) is None
     t1, t2 = type(first.__self__), type(second.__self__)
-    assert t1 is t2 and issubclass(t1, _stub().Launcher)
+    assert t1 is t2 and issubclass(t1, _stub()._C_Launcher)
     assert t1.__itemsize__ == 0
     assert first.__self__._compile_state is not second.__self__._compile_state
 

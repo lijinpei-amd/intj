@@ -172,7 +172,7 @@ class RenderContext:
     grid_object: bool  # needs `intj_grid_object`
     grid_count: int  # grid arguments of a call
     ncontrols: int
-    grid_py_offset: int  # _init's arguments before the kernel's: grid_py, fixed values
+    grid_py_offset: int  # Number of grid_py arguments passed to _C_init.
     launch_signature: str
     controls_doc: str
     guarded: bool  # can recurse into Python, so takes the recursion guard

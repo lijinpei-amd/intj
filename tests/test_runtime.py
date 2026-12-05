@@ -49,21 +49,21 @@ _STUB = r"""
 #include <stdint.h>
 #include <string.h>
 
-uint64_t intj_stub_params[16];
-uint64_t intj_stub_launch[5]; /* gx, gy, gz, block_dim, stream */
-long intj_stub_calls;
+uint64_t c_stub_params[16];
+uint64_t c_stub_launch[5]; /* gx, gy, gz, block_dim, stream */
+long c_stub_calls;
 
 int32_t stub_launch(void *f, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
                     uint32_t by, uint32_t bz, uint32_t shared, void *stream,
                     void **params, void **extra) {
-  __atomic_fetch_add(&intj_stub_calls, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&c_stub_calls, 1, __ATOMIC_RELAXED);
   if ((uintptr_t)f == 0xbad)
     return 7;
   uint64_t launch[5] = {gx, gy, gz, bx, (uint64_t)(uintptr_t)stream};
-  memcpy(intj_stub_launch, launch, sizeof(launch));
+  memcpy(c_stub_launch, launch, sizeof(launch));
   /* the fake handle is 0x1000 + the argument count */
   for (uintptr_t i = 0; i < (uintptr_t)f - 0x1000; i++)
-    memcpy(&intj_stub_params[i], params[i], 8);
+    memcpy(&c_stub_params[i], params[i], 8);
   return 0;
 }
 
@@ -146,12 +146,12 @@ class Stub:
         self.lib = lib
 
     def calls(self) -> int:
-        return ctypes.c_long.in_dll(self.lib, "intj_stub_calls").value
+        return ctypes.c_long.in_dll(self.lib, "c_stub_calls").value
 
     def last(self, nparams: int):
         """Returns `(grid, block_dim, stream, params)` of the last launch."""
-        launch = list((ctypes.c_uint64 * 5).in_dll(self.lib, "intj_stub_launch"))
-        params = list((ctypes.c_uint64 * 16).in_dll(self.lib, "intj_stub_params"))
+        launch = list((ctypes.c_uint64 * 5).in_dll(self.lib, "c_stub_launch"))
+        params = list((ctypes.c_uint64 * 16).in_dll(self.lib, "c_stub_params"))
         return tuple(launch[:3]), launch[3], launch[4], params[:nparams]
 
 
@@ -232,11 +232,11 @@ def built(stub, stub_module, tmp_path_factory):
     spec = importlib.util.spec_from_file_location(key.module_name, so)
     module = importlib.util.module_from_spec(spec)  # pyright: ignore[reportArgumentType]
     spec.loader.exec_module(module)  # pyright: ignore
-    module._set_launcher_type(stub_module.Launcher)
+    module._C_set_launcher_type(stub_module._C_Launcher)
 
     compiles = []
     # every torch code its own 5-bit index; the real one comes from triton
-    module._set_torch_abi(bytes(c if c < 32 else 0xFF for c in range(NDTYPES)))
+    module._C_set_torch_abi(bytes(c if c < 32 else 0xFF for c in range(NDTYPES)))
     return module, Stub(lib), compiles
 
 
@@ -437,7 +437,7 @@ def test_torch_abi_is_installed_once(built):
     module, _, _ = built
     index = bytes(c if c < 32 else 0xFF for c in range(NDTYPES))
     with pytest.raises(RuntimeError, match="already installed"):
-        module._set_torch_abi(index)
+        module._C_set_torch_abi(index)
 
 
 def test_gil_stays_off_on_a_free_threaded_build(built):
@@ -553,13 +553,13 @@ import torch
 spec = importlib.util.spec_from_file_location({module.__name__!r}, {module.__file__!r})
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-module._set_torch_abi({bytes(c if c < 32 else 0xFF for c in range(NDTYPES))!r})
+module._C_set_torch_abi({bytes(c if c < 32 else 0xFF for c in range(NDTYPES))!r})
 spec = importlib.util.spec_from_file_location("_intj_launcher_base", {stub_module.__file__!r})
 launcher_base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher_base)
-module._set_launcher_type(launcher_base.Launcher)
-build = lambda header: (module._init(header, print), None, b"")
-launch = launcher_base.new_launcher(type("L", (launcher_base.Launcher,), {{"__slots__": (), "_build_body": build}}), None)
+module._C_set_launcher_type(launcher_base._C_Launcher)
+build = lambda header: (module._C_init(header, print), None, b"")
+launch = launcher_base._C_new_launcher(type("L", (launcher_base._C_Launcher,), {{"__slots__": (), "_build_body": build}}), None)
 assert not sys._is_gil_enabled()
 grid = [0, 1000, 1000]
 stop = threading.Event()
@@ -796,7 +796,7 @@ def _compile_state(compiles):
 
 
 def _init_launcher(module, holder, state, interner):
-    address = module._init(holder, interner)
+    address = module._C_init(holder, interner)
     holder._compile_state = state
     return address
 
@@ -806,8 +806,8 @@ def _new_launcher(stub_module, options, build, *, compile_miss=None):
     namespace = {"__slots__": ("_compile_state",), "_build_body": build}
     if compile_miss is not None:
         namespace["_compile_miss"] = compile_miss
-    cls = type("L", (launcher.Launcher, stub_module.Launcher), namespace)
-    return stub_module.new_launcher(cls, options)
+    cls = type("L", (launcher.Launcher, stub_module._C_Launcher), namespace)
+    return stub_module._C_new_launcher(cls, options)
 
 
 @pytest.fixture(scope="module")
@@ -891,7 +891,7 @@ def test_compile_state_referent_cycle_is_collected(built, stub_module):
 def test_stub_stays_out_of_sys_modules_and_matches_the_header(built, stub_module):
     module, _, _ = built
     assert "_intj_launcher_base" not in sys.modules
-    assert stub_module._header_size() == module._header_size()
+    assert stub_module._C_header_size() == module._C_header_size()
 
 
 def test_first_call_builds_and_swaps_for_old_references(built, stub_module):
@@ -1024,9 +1024,9 @@ def test_call_during_build_is_refused(built, stub_module):
 def test_a_failure_after_init_unpublishes_and_the_next_call_retries(
     built, stub_module, failure
 ):
-    """A build failing once `_init` published the state block releases it.
+    """A build failing once `_C_init` published the state block releases it.
 
-    Otherwise every retry's `_init` would refuse a half-built launcher.
+    Otherwise every retry's `_C_init` would refuse a half-built launcher.
     """
     module, _, _ = built
     interners = []
@@ -1041,7 +1041,7 @@ def test_a_failure_after_init_unpublishes_and_the_next_call_retries(
         if len(interners) > 1:
             return _built(address)
         if failure == "raises":
-            raise KeyboardInterrupt  # say, a Ctrl-C right after `_init` returned
+            raise KeyboardInterrupt  # say, a Ctrl-C right after `_C_init` returned
         return address, None, "not bytes"
 
     launch = _new_launcher(stub_module, None, build)
@@ -1132,7 +1132,7 @@ def test_unbuilt_and_built_launchers_are_collected(built, stub_module, subclass)
         owner.launch = (
             _new_launcher(stub_module, owner, build)
             if subclass
-            else stub_module.new_launcher(stub_module.Launcher, owner)
+            else stub_module._C_new_launcher(stub_module._C_Launcher, owner)
         )
         if call_first:
             owner.launch(*_args())
@@ -1214,19 +1214,19 @@ def test_memo_holds_its_object_until_replaced(built, stub_module):
 
 def test_launchers_come_only_from_new_launcher(stub_module):
     with pytest.raises(TypeError, match="come from make_launcher"):
-        stub_module.Launcher()
+        stub_module._C_Launcher()
 
-    class Sub(stub_module.Launcher):
+    class Sub(stub_module._C_Launcher):
         __slots__ = ()
 
     with pytest.raises(TypeError, match="come from make_launcher"):
         Sub()
     for cls in (object, int):
-        with pytest.raises(TypeError, match="new_launcher"):
-            stub_module.new_launcher(cls, None)
-    with pytest.raises(TypeError, match="new_launcher"):
-        stub_module.new_launcher(Sub, None, print)  # no builder argument
-    assert type(stub_module.new_launcher(Sub, None).__self__) is Sub
+        with pytest.raises(TypeError, match="_C_new_launcher"):
+            stub_module._C_new_launcher(cls, None)
+    with pytest.raises(TypeError, match="_C_new_launcher"):
+        stub_module._C_new_launcher(Sub, None, print)  # no builder argument
+    assert type(stub_module._C_new_launcher(Sub, None).__self__) is Sub
 
 
 @pytest.mark.parametrize("slots", [("extra",), None], ids=["slots", "dict"])
@@ -1243,8 +1243,8 @@ def test_launcher_subclass_fields_survive_build_and_are_collected(
     namespace: dict[str, object] = {"_build_body": build_body}
     if slots is not None:
         namespace["__slots__"] = ("_compile_state", *slots)
-    cls = type("L", (launcher.Launcher, stub_module.Launcher), namespace)
-    launch = stub_module.new_launcher(cls, None)
+    cls = type("L", (launcher.Launcher, stub_module._C_Launcher), namespace)
+    launch = stub_module._C_new_launcher(cls, None)
 
     class Owner:
         launch: Callable[..., object]
@@ -1261,7 +1261,7 @@ def test_launcher_subclass_fields_survive_build_and_are_collected(
     assert launch.__self__.extra is owner
     assert launch.__self__._C_module is module
     with pytest.raises(TypeError, match="unbuilt launcher"):
-        module._init(launch.__self__, _interner())
+        module._C_init(launch.__self__, _interner())
     del owner, launch
     gc.collect()
     assert ref() is None
@@ -1269,29 +1269,31 @@ def test_launcher_subclass_fields_survive_build_and_are_collected(
 
 def test_init_rejects_objects_with_unrelated_c_layouts(built, stub_module):
     module, _, _ = built
-    words = (stub_module._header_size() - object.__basicsize__) // struct.calcsize("P")
+    words = (stub_module._C_header_size() - object.__basicsize__) // struct.calcsize(
+        "P"
+    )
     same = type("SameSize", (), {"__slots__": tuple(f"slot{i}" for i in range(words))})
     larger = type("Larger", (same,), {"__slots__": ("extra",)})
-    assert same.__basicsize__ == stub_module._header_size()
+    assert same.__basicsize__ == stub_module._C_header_size()
     for value in (object(), same(), larger()):
         with pytest.raises(TypeError, match="unbuilt launcher"):
-            module._init(value, _interner())
+            module._C_init(value, _interner())
 
 
 def test_launcher_type_cannot_be_replaced(built, tmp_path):
     module, _, _ = built
     other = launcher_base.load_stub(tmp_path, _cc("c"))
     with pytest.raises(RuntimeError, match="launcher type already installed"):
-        module._set_launcher_type(other.Launcher)
+        module._C_set_launcher_type(other._C_Launcher)
 
 
 def test_init_rejects_a_launcher_from_another_stub(built, tmp_path):
     module, _, _ = built
     other = launcher_base.load_stub(tmp_path, _cc("c"))
-    cls = type("Other", (other.Launcher,), {"__slots__": ()})
-    launch = other.new_launcher(cls, None)
+    cls = type("Other", (other._C_Launcher,), {"__slots__": ()})
+    launch = other._C_new_launcher(cls, None)
     with pytest.raises(TypeError, match="unbuilt launcher"):
-        module._init(launch.__self__, _interner())
+        module._C_init(launch.__self__, _interner())
     assert launch.__self__._C_module is None
 
 
@@ -1327,7 +1329,7 @@ def test_build_body_must_return_entry_options_and_doc(stub_module):
         with pytest.raises(error):
             launch()
         assert launch.__self__._C_options == "before"  # nothing published
-    bare = stub_module.new_launcher(stub_module.Launcher, "before")
+    bare = stub_module._C_new_launcher(stub_module._C_Launcher, "before")
     with pytest.raises(AttributeError, match="_build_body"):
         bare()
     assert not bare.__self__._C_built
@@ -1341,7 +1343,7 @@ def test_build_publishes_options_and_signature_and_refuses_edits(built, stub_mod
         lambda h: (
             _init_launcher(module, h, _compile_state(built[2]), _interner()),
             "resolved",
-            b"launch(a, /)\n--\n\n",
+            b"(a, /)\n--\n\n",
         ),
     )
     h = launch.__self__

@@ -120,7 +120,7 @@ typedef struct {
   /* dtype code -> the spec key's 5-bit index, 0xFF where triton takes no such
    * dtype: what the key encodes. */
   uint8_t dtype_index[INTJ_NDTYPES];
-  int ready; /* _set_torch_abi has run */
+  int ready; /* _C_set_torch_abi has run */
 } intj_torch_abi;
 
 /* What reading a tensor argument needs: the two exact types one may have,
@@ -610,7 +610,7 @@ typedef struct {
   PyObject *dtype_type; /* the interner's `dtype_type`; NULL: none */
 } intj_objtab;
 
-/* One launcher's state, behind intj_launcher.state: `_init` allocates and
+/* One launcher's state, behind intj_launcher.state: `_C_init` allocates and
  * fills it, ops->release frees it.  Hot fields first. */
 struct intj_launcher_state {
   void *st;          /* the module's intj_state */
@@ -787,7 +787,7 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
     if (intj_objtab_lookup(bound, INTJ_OBJ_SAME, intj_pointer_hash(o), o,
                            &value))
       goto hit;
-    /* dtype_type: set by _init, dropped only by release */
+    /* dtype_type: set by _C_init, dropped only by release */
     if (t->dtype_type && PyObject_TypeCheck(o, (PyTypeObject *)t->dtype_type)) {
       key = PyObject_GetAttr(o, intj_str_name);
       if (!key)
@@ -808,7 +808,7 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
     }
   }
   {
-    /* never NULL: _init sets it before publishing the state block, and only
+    /* never NULL: _C_init sets it before publishing the state block, and only
      * release drops it, after the entry and spec_key stop reaching it */
     PyObject *r = PyObject_CallFunctionObjArgs(bound->intern, o, NULL);
     if (!r)

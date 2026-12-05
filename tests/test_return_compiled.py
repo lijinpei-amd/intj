@@ -253,10 +253,10 @@ def test_launcher_cache_compiled_reference_is_gc_traversed(monkeypatch):
 def traversal_helpers(tmp_path_factory):
     """Builds and loads a C library that drives an object's `tp_traverse` directly.
 
-    `traverse_count(owner, trigger, callback)` counts visited objects of
+    `c_traverse_count(owner, trigger, callback)` counts visited objects of
     `trigger`'s type and calls `callback` once when `trigger` is visited;
-    `traverse_fail(owner, trigger)` fails the traversal with 77 at the first such
-    object; `traverse_count_without_memory(owner, trigger)` counts them while
+    `c_traverse_fail(owner, trigger)` fails the traversal with 77 at the first such
+    object; `c_traverse_count_without_memory(owner, trigger)` counts them while
     every allocation fails.
     """
     path = tmp_path_factory.mktemp("visit")
@@ -287,7 +287,7 @@ static int visit_owner(PyObject *object, void *opaque) {
   return 0;
 }
 
-int traverse_count(PyObject *owner, PyObject *trigger, PyObject *callback) {
+int c_traverse_count(PyObject *owner, PyObject *trigger, PyObject *callback) {
   visit_context context = {trigger, callback, 0, 0};
   if (Py_TYPE(owner)->tp_traverse(owner, visit_owner, &context))
     return -1;
@@ -302,7 +302,7 @@ static int fail_on_owner(PyObject *object, void *opaque) {
   return Py_TYPE(object) == Py_TYPE((PyObject *)opaque) ? 77 : 0;
 }
 
-int traverse_fail(PyObject *owner, PyObject *trigger) {
+int c_traverse_fail(PyObject *owner, PyObject *trigger) {
   return Py_TYPE(owner)->tp_traverse(owner, fail_on_owner, trigger);
 }
 
@@ -321,7 +321,7 @@ static int count_owner(PyObject *object, void *opaque) {
   return 0;
 }
 
-int traverse_count_without_memory(PyObject *owner, PyObject *trigger) {
+int c_traverse_count_without_memory(PyObject *owner, PyObject *trigger) {
   static const PyMemAllocatorDomain domains[3] = {
       PYMEM_DOMAIN_RAW, PYMEM_DOMAIN_MEM, PYMEM_DOMAIN_OBJ};
   PyMemAllocatorEx saved[3], failing[3];
@@ -352,12 +352,12 @@ int traverse_count_without_memory(PyObject *owner, PyObject *trigger) {
         check=True,
     )
     lib = ctypes.PyDLL(str(library))
-    lib.traverse_count.argtypes = [ctypes.py_object] * 3
-    lib.traverse_count.restype = ctypes.c_int
-    lib.traverse_fail.argtypes = [ctypes.py_object] * 2
-    lib.traverse_fail.restype = ctypes.c_int
-    lib.traverse_count_without_memory.argtypes = [ctypes.py_object] * 2
-    lib.traverse_count_without_memory.restype = ctypes.c_int
+    lib.c_traverse_count.argtypes = [ctypes.py_object] * 3
+    lib.c_traverse_count.restype = ctypes.c_int
+    lib.c_traverse_fail.argtypes = [ctypes.py_object] * 2
+    lib.c_traverse_fail.restype = ctypes.c_int
+    lib.c_traverse_count_without_memory.argtypes = [ctypes.py_object] * 2
+    lib.c_traverse_count_without_memory.restype = ctypes.c_int
     return lib
 
 
@@ -388,17 +388,17 @@ def test_cache_traversal_survives_no_memory_and_a_visitor_that_reenters(
         assert launch(value) is owners[-1]
     assert sum(type(ref) is Owner for ref in gc.get_referents(owner)) == 8
     refcounts = [sys.getrefcount(value) for value in owners]
-    assert traversal_helpers.traverse_fail(owner, owners[0]) == 77
+    assert traversal_helpers.c_traverse_fail(owner, owners[0]) == 77
     assert [sys.getrefcount(value) for value in owners] == refcounts
     # GC visits every cached reference even when it cannot allocate: a missed
     # one looks unreachable and is finalized while the cache still holds it
-    assert traversal_helpers.traverse_count_without_memory(owner, owners[0]) == 8
+    assert traversal_helpers.c_traverse_count_without_memory(owner, owners[0]) == 8
 
     def grow_cache():
         for value in range(8, 32):
             launch(value)
 
-    assert traversal_helpers.traverse_count(owner, owners[0], grow_cache) == 8
+    assert traversal_helpers.c_traverse_count(owner, owners[0], grow_cache) == 8
     assert len(owners) == 32
 
 
