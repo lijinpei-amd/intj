@@ -166,7 +166,7 @@ def test_different_global_values_never_share_a_module(tmp_path, kind):
         o = torch.zeros(1, device="cuda", dtype=torch.int32)
         launch(0, 0, 1, o)
         out.append(o.item())
-    assert module_of(launches[0]) is not module_of(launches[1])
+    assert module_of(launches[0]).__file__ != module_of(launches[1]).__file__
     if kind == "constexpr":
         assert out == [1, 2]
 
@@ -290,7 +290,7 @@ def test_different_class_globals_never_share_a_module(tmp_path):
         for launch in launches:
             launch.__self__.check()  # the check and the build both warn
         modules = [module_of(launch) for launch in launches]
-    assert modules[0] is not modules[1]
+    assert modules[0].__file__ != modules[1].__file__
 
 
 def test_gluon_layout_class_global_launches():
@@ -383,13 +383,12 @@ def test_build_refuses_where_cpp_extension_cannot_import(tmp_path, monkeypatch):
     missing = (str(tmp_path / "lib"),)  # no `.so` on disk has this rpath
     monkeypatch.setattr(build, "cxx_lib_dirs", lambda: missing)
     monkeypatch.setattr(build, "cxx_toolchain", lambda: None)
-    monkeypatch.setattr(render_module, "_LOADED", {})
     kernel = _kernel_from_source(tmp_path, "unconfirmed_kernel", "x, n")
     launch = make_launcher(kernel, no_gpu=True)
     launch.__self__.check()
     with pytest.raises(UnsupportedKernel, match="cpp_extension"):
         launch(0, 0, (1,), 0, 1)
-    assert not render_module._LOADED
+    assert launch.__self__._C_module is None
 
 
 def test_module_on_disk_loads_without_asking_cpp_extension(tmp_path, monkeypatch):
@@ -406,7 +405,6 @@ def test_module_on_disk_loads_without_asking_cpp_extension(tmp_path, monkeypatch
         raise AssertionError("asked cpp_extension for a module already on disk")
 
     monkeypatch.setattr(build, "cxx_toolchain", unavailable)
-    monkeypatch.setattr(render_module, "_LOADED", {})
     launch = make_launcher(kernel, no_gpu=True)
     launch(0, 0, (1,), 0, 1)
     assert module_of(launch).__file__ == module_of(built).__file__
@@ -581,7 +579,7 @@ def test_launchers_share_a_launcher_type_with_private_state(
     )
     assert first(0, 0, 1, 0, 0, 7) is None and second(0, 0, 1, 7) is None
     t1, t2 = type(first.__self__), type(second.__self__)
-    assert t1 is t2 and issubclass(t1, _stub()._C_Launcher)
+    assert t1 is t2 and issubclass(t1, _stub()._CLauncherState)
     assert t1.__itemsize__ == 0
     assert first.__self__._compile_state is not second.__self__._compile_state
 
@@ -608,7 +606,8 @@ def test_sibling_launchers_compile_once_each(monkeypatch):
     second(device, stream, 1, x, o, 64, 3.0, 64)
     torch.cuda.synchronize()
     assert o[0].item() == 3.0
-    assert module_of(first) is module_of(second) and len(compiles) == 2
+    assert module_of(first).__file__ == module_of(second).__file__
+    assert len(compiles) == 2
     first(device, stream, 1, x, o, 64, 4.0, 64)
     second(device, stream, 1, x, o, 64, 5.0, 64)
     assert o[0].item() == 5.0
@@ -681,7 +680,7 @@ def test_dynamic_num_warps_keys_separate_records():
 def test_declared_knob_stays_out_of_the_render_key(monkeypatch):
     """The live value of a declared knob is not read into the RenderKey.
 
-    So flipping it before the first call builds no second module.
+    Flipping it before the first call reuses the existing extension binary.
     """
     from triton import knobs
 
@@ -691,7 +690,7 @@ def test_declared_knob_stays_out_of_the_render_key(monkeypatch):
 
     first = build()
     monkeypatch.setattr(knobs.runtime, "debug", not knobs.runtime.debug)
-    assert build() is first
+    assert build().__file__ == first.__file__
 
 
 def test_declared_knob_only_keys_and_must_match_the_live_value(monkeypatch):
@@ -1080,9 +1079,6 @@ def test_option_parameter_invariant_catches_a_dropped_dynamic_value(monkeypatch)
 
 
 def test_option_parameter_invariant_catches_an_unfed_option(monkeypatch):
-    # the key is unchanged, so a fresh module table keeps the loaded module's
-    # compile function (built unmutated) out of the way
-    monkeypatch.setattr(render_module, "_LOADED", {})
     monkeypatch.setattr(
         compile_options, "parameter_options", lambda backend, params: ()
     )

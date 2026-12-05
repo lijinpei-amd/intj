@@ -1,7 +1,7 @@
 /* A launcher's C base.  Python subclasses may append instance storage.
  * `_intj_launcher_base` allocates the concrete instance at decoration;
- * a rendered module's `_C_init` allocates the per-launcher state block behind
- * `state` and installs `ops`.  Both compile this one definition;
+ * a rendered module's `_C_init` publishes its C state behind `state` and installs
+ * `ops`. Both compile this one definition;
  * `_C_header_size` lets Python check they agree. */
 #pragma once
 
@@ -44,17 +44,17 @@ typedef char intj_rwlock;
 /* What the rendered module does with its state block. */
 typedef struct intj_launcher_ops {
   int (*traverse)(void *state, visitproc visit, void *arg);
-  /* drops the block's references, frees its cache and lock, then the block */
+  /* drops the bound state's references, cache and lock */
   void (*release)(void *state);
   PyObject *(*spec_key)(void *state, PyObject *const *args, Py_ssize_t nargs);
 } intj_launcher_ops;
 
 typedef struct intj_launcher {
   PyObject_HEAD
-  /* hot: the module's intj_launcher_state; NULL until built, and after clear */
+  /* hot: the module's C state; NULL until built, and after clear */
   void *state;
   PyMethodDef def;   /* the launcher PyCFunction's; ml_meth is swapped once */
-  PyObject *options; /* MakeLauncherOption; the resolved one once built */
+  PyObject *options; /* MakeLauncherOptions; the resolved one once built */
   PyObject *module;
   PyObject *doc; /* bytes behind def.ml_doc, once built */
   PyThread_type_lock build_lock;

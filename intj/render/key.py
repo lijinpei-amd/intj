@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import json
 from typing import Any
@@ -96,7 +97,7 @@ class RenderKey:
     #: `assume_constant_globals=True`: the globals the kernel reads, by value.
     #: triton's `cache_key` hashes only the `tl.constexpr` ones; a plain global
     #: (a tuple read by a `constexpr_function`) would otherwise let two
-    #: different values share a module despite describing different globals.
+    #: different values share a binary despite describing different globals.
     global_values: tuple[tuple[str, str, tuple[object, ...]], ...]
 
     # What the render reads, through `RenderContext`.
@@ -134,6 +135,7 @@ class RenderKey:
     #: `dynamic_options`, in call order: they shape the call and the key
     dynamic: tuple[DynamicSlot, ...] = ()
 
+    @functools.lru_cache(maxsize=128)
     def digest(self) -> str:
         """Returns the SHA-256 hex digest of every field, independent of field order."""
         # sort_keys so the digest does not depend on field order

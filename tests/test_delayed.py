@@ -118,8 +118,8 @@ def test_results_enter_module_identity():
         return make_launcher(store, delayed=lambda: {"options": {"num_warps": warps}})
 
     four, eight, again = launcher(4), launcher(8), launcher(4)
-    assert module_of(four) is not module_of(eight)
-    assert module_of(four) is module_of(again)
+    assert module_of(four).__file__ != module_of(eight).__file__
+    assert module_of(four).__file__ == module_of(again).__file__
 
 
 def test_calling_itself_or_a_sibling_is_refused():

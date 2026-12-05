@@ -2,7 +2,7 @@
 
 Exports:
     make_launcher: builds a launcher for a kernel.
-    MakeLauncherOption: every make_launcher keyword, as one value.
+    MakeLauncherOptions: every make_launcher keyword, as one value.
     ClassGlobalWarning: the warning for class-valued globals.
     Arg: a per-parameter annotation, given in `make_launcher(annotations=)`.
     RUNTIME, ASSUME, NEVER: how a fact specializes (`intj.annotation.Spec`).
@@ -19,7 +19,7 @@ from ._version import __version__
 from .annotation import ASSUME, DIV16, NEVER, ONE, RANGE32, RUNTIME, Arg
 from .launcher import make_launcher
 from .plan import ClassGlobalWarning
-from .options import MakeLauncherOption
+from .options import MakeLauncherOptions
 
 if TYPE_CHECKING:
     from .annotation import FLOAT_TYPES, INT_TYPES
@@ -40,7 +40,7 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "make_launcher",
-    "MakeLauncherOption",
+    "MakeLauncherOptions",
     "ClassGlobalWarning",
     "Arg",
     "RUNTIME",

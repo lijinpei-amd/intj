@@ -132,9 +132,11 @@ def test_grid_modes_validate_options_and_keep_separate_modules():
     second = make_launcher(write_programs, grid_cpp=second_grid, no_gpu=True)
     one_dim = make_launcher(write_programs, grid_arg_num=1, no_gpu=True)
     two_dim = make_launcher(write_programs, grid_arg_num=2, no_gpu=True)
-    assert module_of(first) is module_of(again)
+    assert module_of(first).__file__ == module_of(again).__file__
     assert (
-        len({id(module_of(launch)) for launch in (first, second, one_dim, two_dim)})
+        len(
+            {module_of(launch).__file__ for launch in (first, second, one_dim, two_dim)}
+        )
         == 4
     )
 
@@ -154,7 +156,7 @@ def test_grid_py_receives_current_meta_on_every_call_and_owns_callback():
     first_launch = make_launcher(write_programs, grid_py=first, no_gpu=True)
     second_launch = make_launcher(write_programs, grid_py=second, no_gpu=True)
     assert first_launch.__self__ is not second_launch.__self__
-    assert module_of(first_launch) is module_of(second_launch)
+    assert module_of(first_launch).__file__ == module_of(second_launch).__file__
     compiled = []
 
     def compile_once(key, nparams, device, *args):
@@ -361,9 +363,8 @@ def test_grid_controls_do_not_change_kernel_specialization():
         assert len(misses) == 1
 
 
-def test_cuda_grid_modes_compile_without_cuda_gpu(tmp_path):
+def test_cuda_grid_modes_compile_without_cuda_gpu(tmp_path, render_keys):
     from intj.backend import BACKENDS
-    from intj.render.module import _LOADED
     from intj.render.build import build
 
     launchers = {
@@ -385,10 +386,9 @@ def test_cuda_grid_modes_compile_without_cuda_gpu(tmp_path):
     }
     backend = BACKENDS["cuda"]
     for name, launcher in launchers.items():
-        module = module_of(launcher)
-        key = next(key for key, value in _LOADED.items() if value is module)
+        module_of(launcher)
         key = dataclasses.replace(
-            key,
+            render_keys[-1],
             driver_path="/intj-test-no-driver.so",
             launch_symbol=backend.launch_symbol,
             error_symbol=backend.error_symbol,

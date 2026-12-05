@@ -60,8 +60,10 @@ static_assert(sizeof(intj_cache) <= sizeof(((intj_bound_launcher *)0)->cache),
 #define INTJ_NDYN {{ ndyn }}
 #define INTJ_NSLOTS {{ nslots }}
 
-/* Read-only once loaded: every mutable launch state is its launcher's. */
 typedef struct {
+  intj_bound_launcher bound;
+  int bound_active;
+  void *driver;
   PyTypeObject *launcher_type;
   PyObject *compile_name;
   intj_torch torch;
@@ -777,12 +779,11 @@ static PyObject *intj_call(intj_state *st,
 
 static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
                                  Py_ssize_t nargs) {
-  intj_bound_launcher *bound = (intj_bound_launcher *)((intj_launcher *)self)->state;
-  if (INTJ_UNLIKELY(!bound)) {
+  intj_state *st = (intj_state *)((intj_launcher *)self)->state;
+  if (INTJ_UNLIKELY(!st)) {
     PyErr_SetString(PyExc_RuntimeError, "intj: bound launcher has been cleared");
     return NULL;
   }
-  intj_state *st = (intj_state *)bound->st;
   int64_t device;
   uint64_t stream;
   if (intj_parse_call(args, nargs, &device, &stream) != 0)
@@ -794,7 +795,7 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
 {% endif %}
   /* No try/catch: nothing this module calls throws (intj_runtime.h reads
    * torch's fields rather than its throwing accessors). */
-  PyObject *result = intj_call(st, device, stream, args + 2, bound, self);
+  PyObject *result = intj_call(st, device, stream, args + 2, &st->bound, self);
 {% if guarded %}
   Py_LeaveRecursiveCall();
 {% endif %}
@@ -802,11 +803,13 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
 }
 
 static int intj_traverse_state(void *state, visitproc visit, void *arg) {
-  intj_bound_launcher *bound = (intj_bound_launcher *)state;
+  intj_state *st = (intj_state *)state;
+  intj_bound_launcher *bound = &st->bound;
   /* `_intj_launcher_base` visits the type and the object's members; never twice */
   Py_VISIT(bound->grid_py);
   Py_VISIT(bound->grid_hidden);
   Py_VISIT(bound->intern);
+  Py_VISIT(bound->dtype_name);
   for (int k = 0; k < INTJ_NMEMO; k++)
     Py_VISIT(bound->memo[k].obj);
   /* dtype_type: set by _C_init, dropped only by release */
@@ -816,31 +819,33 @@ static int intj_traverse_state(void *state, visitproc visit, void *arg) {
 }
 
 static void intj_release(void *state) {
-  intj_bound_launcher *bound = (intj_bound_launcher *)state;
+  intj_state *st = (intj_state *)state;
+  intj_bound_launcher *bound = &st->bound;
   Py_CLEAR(bound->grid_py);
   Py_CLEAR(bound->grid_hidden);
   Py_CLEAR(bound->intern);
+  Py_CLEAR(bound->dtype_name);
   for (int k = 0; k < INTJ_NMEMO; k++)
     Py_CLEAR(bound->memo[k].obj);
   intj_objtab_clear(&bound->objtab);
   intj_cache_free(INTJ_BOUND_CACHE_OF(bound), intj_kernel_release);
   intj_refs_free(&bound->refs);
   INTJ_RWLOCK_DESTROY(&bound->lock);
-  PyMem_RawFree(bound);
+  memset(bound, 0, sizeof *bound);
+  __atomic_store_n(&st->bound_active, 0, __ATOMIC_RELEASE);
 }
 
 static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t nargs);
 static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key};
 
 /* _C_init(launcher, interner, [grid_py, fixed values])
- * -> the entry's address.  Allocates and fills the launcher's state block, then
- * publishes it.  On failure the launcher is left unbuilt, so its next call
- * retries.
+ * -> the entry's address. Initializes the launcher's module state and publishes
+ * it. A failure leaves the launcher unbuilt so its next call retries.
  * `interner` is the launcher's own intern table: object value -> id, or None
  * if unsupported. */
 static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
   intj_state *st = (intj_state *)PyModule_GetState(self);
-  intj_bound_launcher *bound = NULL;
+  intj_bound_launcher *bound = &st->bound;
   PyObject *entry = NULL;
   if (nargs != 2 + {{ grid_py_offset }}) {
     PyErr_Format(PyExc_TypeError, "intj: _C_init takes %d arguments, got %zd",
@@ -876,12 +881,15 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nar
     return NULL;
   }
 {% endif %}
-  bound = (intj_bound_launcher *)PyMem_RawCalloc(1, sizeof *bound);
-  if (!bound)
-    return PyErr_NoMemory();
+  if (__atomic_exchange_n(&st->bound_active, 1, __ATOMIC_ACQ_REL)) {
+    PyErr_SetString(PyExc_RuntimeError, "intj: module already has a launcher");
+    return NULL;
+  }
   INTJ_RWLOCK_INIT(&bound->lock);
-  bound->st = st;
   bound->intern = Py_NewRef(interner);
+  bound->dtype_name = PyUnicode_InternFromString("name");
+  if (!bound->dtype_name)
+    goto fail;
   {
     /* optional: the type the object table keys by `name` (tl.dtype) */
     PyObject *dtype_type = PyObject_GetAttrString(interner, "dtype_type");
@@ -910,10 +918,10 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nar
   h->module = Py_NewRef(self);
   Py_END_CRITICAL_SECTION();
   /* Last: the entry reads it with acquire ordering. */
-  __atomic_store_n(&h->state, bound, __ATOMIC_RELEASE);
+  __atomic_store_n(&h->state, st, __ATOMIC_RELEASE);
   return entry;
 fail:
-  intj_release(bound); /* drops whatever was filled; the launcher stays unbuilt */
+  intj_release(st); /* drops whatever was filled; the launcher stays unbuilt */
   return NULL;
 }
 
@@ -944,8 +952,8 @@ static PyObject *intj_set_launcher_type(PyObject *self, PyObject *value) {
  * without compiling or launching anything.  Used by the differential tests to
  * assert that intj's key is never coarser than triton's specialization. */
 static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t nargs) {
-  intj_bound_launcher *bound = (intj_bound_launcher *)state;
-  intj_state *st = (intj_state *)bound->st;
+  intj_state *st = (intj_state *)state;
+  intj_bound_launcher *bound = &st->bound;
   int64_t device = 0;
   if (nargs != 1 + INTJ_NDYN + INTJ_NPARAMS || !PyLong_CheckExact(args[0]) ||
       intj_as_i64(args[0], &device) != 0 || device < 0 || device > 255) {
@@ -1011,22 +1019,6 @@ static PyObject *intj_set_torch_abi(PyObject *self, PyObject *const *args,
   Py_RETURN_NONE;
 }
 
-static void *intj_dlopen(const char *path) {
-  /* returns the loaded library's handle if it is already loaded */
-  void *h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
-  if (!h)
-    PyErr_Format(PyExc_RuntimeError, "intj: cannot dlopen %s: %s", path,
-                 dlerror());
-  return h;
-}
-
-static void *intj_dlsym(void *handle, const char *name) {
-  void *sym = dlsym(handle, name);
-  if (!sym)
-    PyErr_Format(PyExc_RuntimeError, "intj: missing symbol %s", name);
-  return sym;
-}
-
 static int intj_exec(PyObject *m) {
   intj_state *st = (intj_state *)PyModule_GetState(m);
 
@@ -1048,20 +1040,25 @@ static int intj_exec(PyObject *m) {
   if (!st->compile_name)
     return -1;
 
-  if (intj_intern_names() != 0)
+  st->torch.ptr_range_name = PyUnicode_InternFromString("ptr_range");
+  if (!st->torch.ptr_range_name)
+    return -1;
+  st->torch.int32_max = PyLong_FromLong(INT32_MAX);
+  if (!st->torch.int32_max)
     return -1;
 
-  void *gpu = intj_dlopen("{{ driver_path }}");
-  if (!gpu)
+  const char *driver_path = "{{ driver_path }}";
+  st->driver = dlopen(driver_path, RTLD_LAZY | RTLD_GLOBAL);
+  if (!st->driver) {
+    PyErr_Format(PyExc_RuntimeError, "intj: cannot dlopen %s: %s", driver_path, dlerror());
     return -1;
-  st->launch = (intj_launch_t)intj_dlsym(gpu, "{{ launch_symbol }}");
-  if (!st->launch)
+  }
+  st->launch = (intj_launch_t)dlsym(st->driver, "{{ launch_symbol }}");
+  if (!st->launch) {
+    PyErr_SetString(PyExc_RuntimeError, "intj: missing symbol {{ launch_symbol }}");
     return -1;
-{% if error_style == 'return' %}
-  st->error_string = (intj_error_string_ret_t)dlsym(gpu, "{{ error_symbol }}");
-{% else %}
-  st->error_string = (intj_error_string_out_t)dlsym(gpu, "{{ error_symbol }}");
-{% endif %}
+  }
+  st->error_string = (decltype(st->error_string))dlsym(st->driver, "{{ error_symbol }}");
   return 0;
 }
 
@@ -1070,6 +1067,8 @@ static int intj_traverse(PyObject *m, visitproc visit, void *arg) {
   Py_VISIT(st->launcher_type);
   Py_VISIT(st->torch.tensor_type);
   Py_VISIT(st->torch.param_type);
+  Py_VISIT(st->torch.ptr_range_name);
+  Py_VISIT(st->torch.int32_max);
   Py_VISIT(st->compile_name);
   return 0;
 }
@@ -1079,8 +1078,16 @@ static int intj_clear(PyObject *m) {
   Py_CLEAR(st->launcher_type);
   Py_CLEAR(st->torch.tensor_type);
   Py_CLEAR(st->torch.param_type);
+  Py_CLEAR(st->torch.ptr_range_name);
+  Py_CLEAR(st->torch.int32_max);
   Py_CLEAR(st->compile_name);
   return 0;
+}
+
+static void intj_free(void *m) {
+  intj_state *st = (intj_state *)PyModule_GetState((PyObject *)m);
+  if (st && st->driver)
+    dlclose(st->driver);
 }
 
 static PyMethodDef intj_methods[] = {
@@ -1104,7 +1111,7 @@ static PyModuleDef_Slot intj_slots[] = {
 static struct PyModuleDef intj_module = {
     PyModuleDef_HEAD_INIT, "{{ module_name }}", NULL, sizeof(intj_state),
     intj_methods,          intj_slots,          intj_traverse, intj_clear,
-    NULL};
+    intj_free};
 
 PyMODINIT_FUNC PyInit_{{ module_name }}(void) {
   return PyModuleDef_Init(&intj_module);

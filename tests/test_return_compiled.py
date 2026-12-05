@@ -16,7 +16,6 @@ from triton.compiler import CompiledKernel
 
 from intj import compiler, make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
-from intj.render import module as render_module
 
 
 @triton.jit
@@ -130,7 +129,6 @@ def test_reentrant_miss_keeps_the_recorded_kernel_alive(monkeypatch):
     A nested miss records its kernel first; the outer compile must not replace it
     in that cache, or the record's function handle is freed.
     """
-    monkeypatch.setattr(render_module, "_LOADED", {})
     x = torch.zeros(1, device="cuda", dtype=torch.int32)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
@@ -157,7 +155,6 @@ def test_reentrant_miss_keeps_the_recorded_kernel_alive(monkeypatch):
 
 def test_compile_override_keeps_cached_kernel_alive(monkeypatch):
 
-    monkeypatch.setattr(render_module, "_LOADED", {})
     real_compile = compiler.triton_load
     kernels = []
 
@@ -199,7 +196,7 @@ def test_ordinary_compiler_cache_dies_with_its_launcher(monkeypatch):
     first = make_launcher(reentrant_store)
     second = make_launcher(reentrant_store)
     module = module_of(first)
-    assert module_of(second) is module
+    assert module_of(second).__file__ == module.__file__
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
     first(device, stream, (1,), x, 5)
@@ -217,9 +214,8 @@ def test_ordinary_compiler_cache_dies_with_its_launcher(monkeypatch):
     assert kernels[1]() is None
 
 
-def test_launcher_cache_compiled_reference_is_gc_traversed(monkeypatch):
+def test_launcher_cache_compiled_reference_is_gc_traversed():
 
-    monkeypatch.setattr(render_module, "_LOADED", {})
     launch = make_launcher(gc_cycle_store, return_compiled=True)
     module = module_of(launch)
     module_ref = weakref.ref(module)
@@ -241,12 +237,12 @@ def test_launcher_cache_compiled_reference_is_gc_traversed(monkeypatch):
     )
     assert result is owner
     override_compile(launch, lambda *_args: None)
-    render_module._LOADED.clear()
-    del result, owner, compile_fake, launch, module
-
+    del result, owner, compile_fake, launch
+    gc.collect()
+    assert owner_ref() is None
+    del module
     gc.collect()
     assert module_ref() is None
-    assert owner_ref() is None
 
 
 @pytest.fixture(scope="module")
@@ -431,9 +427,8 @@ def test_undeclared_knobs_are_read_at_the_first_call(monkeypatch):
     assert kernel.metadata.debug is True
 
 
-def test_return_compiled_record_carries_its_kernel(monkeypatch):
+def test_return_compiled_record_carries_its_kernel():
 
-    monkeypatch.setattr(render_module, "_LOADED", {})
     launch = make_launcher(store_value, return_compiled=True)
     override_compile(launch, lambda _key, nparams, *_: (0, 1, 0, nparams))
     x = torch.zeros(1, device="cuda", dtype=torch.int32)

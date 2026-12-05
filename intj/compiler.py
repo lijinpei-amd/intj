@@ -21,7 +21,7 @@ from .render.key import Param
 from .specialization import CompilerInput, compiler_input
 
 if TYPE_CHECKING:
-    from .launcher import LaunchFunction
+    from .launcher import Launcher
     from .plan import BuildPlan
 
 # triton ships no type information
@@ -326,9 +326,7 @@ class KernelCompiler:
         return (*result, kernel) if self._return_compiled else result
 
 
-def override_compile(
-    launcher: LaunchFunction, fn: Callable[..., Any]
-) -> Callable[[], None]:
+def override_compile(launcher: Launcher, fn: Callable[..., Any]) -> Callable[[], None]:
     """Overrides one launcher's misses and returns a restore function.
 
     For tests and benchmarks. Builds `launcher` if needed. `fn` is called as

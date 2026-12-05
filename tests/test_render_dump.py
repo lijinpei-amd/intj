@@ -60,11 +60,17 @@ def _log(what):
 
 def test_resolve(monkeypatch):
     _log("pytest")
-    for _ in range(2):  # a miss (a build or a disk load), then a process hit
+    keys = []
+    load = module.load
+
+    def capture(key, kernel_module):
+        keys.append(key)
+        return load(key, kernel_module)
+
+    monkeypatch.setattr(module, "load", capture)
+    for _ in range(3):
         make_launcher(probe_kernel, no_gpu=True)(0, 0, 1, 0, 1)
-    monkeypatch.setattr(module, "_LOADED", {})  # a replaced cache
-    make_launcher(probe_kernel, no_gpu=True)(0, 0, 1, 0, 1)
-    context.render(next(iter(module._LOADED)))  # a direct render
+    context.render(keys[-1])
     # children with their own sitecustomize (a module, then a package with a
     # relative import), on a PYTHONPATH each replaces
     here = os.path.dirname(os.path.abspath(__file__))
@@ -95,7 +101,6 @@ def test_delegating_spy(monkeypatch):
         calls.append(key)
         return saved(key, *rest)
 
-    monkeypatch.setattr(module, "_LOADED", {})
     monkeypatch.setattr(module, "load", spy)
     make_launcher(spy_kernel, no_gpu=True)(0, 0, 1, 0, 1)  # one capture, cold or warm
     assert len(calls) == 1
@@ -110,13 +115,10 @@ def test_decorated_failing_spy(monkeypatch):
         keys.append(key)
         raise RuntimeError("spy")
 
-    monkeypatch.setattr(module, "_LOADED", {})
     monkeypatch.setattr(module, "load", spy)
     with pytest.raises(RuntimeError, match="spy"):
         make_launcher(decorated_kernel, no_gpu=True)(0, 0, 1, 0, 1)
-    # a loader that always renders, called directly: its render is direct
-    monkeypatch.setattr(module, "load", lambda key, *rest: context.render(key))
-    module.load(keys[0], "inner")
+    context.render(keys[0])  # a render outside the load
 
 
 def test_failed_load(monkeypatch):
@@ -126,11 +128,10 @@ def test_failed_load(monkeypatch):
         keys.append(key)
         raise RuntimeError("no build")
 
-    monkeypatch.setattr(module, "_LOADED", {})
     monkeypatch.setattr(module, "load", failing)
     with pytest.raises(RuntimeError, match="no build"):
         make_launcher(failing_kernel, no_gpu=True)(0, 0, 1, 0, 1)
-    context.render(keys[0])  # direct, though its lookup just missed
+    context.render(keys[0])  # direct after the failed load
 """
 
 
@@ -318,9 +319,9 @@ _C = (
 )
 
 
-def _verdict(tmp_path, new_text):
+def _verdict(tmp_path, new_text, old_text=_C):
     old, new = tmp_path / "old.c", tmp_path / "new.c"
-    old.write_text(_C)
+    old.write_text(old_text)
     new.write_text(new_text)
     return render_dump.verdict(old, new)
 
@@ -389,10 +390,15 @@ def test_only_a_plain_driver_path_is_normalized(tmp_path, literal):
     assert _verdict(tmp_path, edited) == "changed"
 
 
-def test_a_harmless_blank_line_and_a_driver_path_are_the_same(tmp_path):
-    moved = _C.replace("int x;\n", "int x;\n\n  \n").replace("/a/b.so", "/c/d.so")
-    assert moved != _C
-    assert _verdict(tmp_path, moved) == "same"
+@pytest.mark.parametrize(
+    "driver_line",
+    ['  void *gpu = intj_dlopen("/a/b.so");', '  const char *driver_path = "/a/b.so";'],
+)
+def test_a_harmless_blank_line_and_a_driver_path_are_the_same(tmp_path, driver_line):
+    source = _C.replace('  void *gpu = intj_dlopen("/a/b.so");', driver_line)
+    moved = source.replace("int x;\n", "int x;\n\n  \n").replace("/a/b.so", "/c/d.so")
+    assert moved != source
+    assert _verdict(tmp_path, moved, old_text=source) == "same"
 
 
 def test_an_empty_dump_is_refused(tmp_path):

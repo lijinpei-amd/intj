@@ -28,8 +28,7 @@ headers: `python -m intj.tools.cpp_detect`.
 - `context.py`: `RenderContext.from_key(key)`, what the template renders from.
 - `entry.c.jinja`: the rendered entry point.
 - `build.py`: build flags, compiling, and loading the `.so`.
-- `module.py`: assembling the key, ABI checks, and the per-process
-  loaded-module cache.
+- `module.py`: assembling the key, loading a module per launcher, and ABI checks.
 
 `plan.py` runs every GPU-free check, in a fixed refusal order, and returns the
 `BuildPlan` a build needs: the resolved option plus what is derived from it (key
@@ -90,18 +89,17 @@ target" is what says nothing compiles.
 
 ## Modules stay out of the import system
 
-Rendered extensions are loaded by hand (`spec_from_file_location` +
-`module_from_spec` + `exec_module`), never through `import_module`, so nothing lands
-in `sys.modules` and `intj.render.module._LOADED` is their sole process cache.
-The template must stay multi-phase (`PyModuleDef_Init`): a single-phase `m_size = -1` module gets cached by
-the interpreter per (name, path), and two launchers would then share one module's
-state. `test_modules_stay_out_of_the_import_system` guards both halves.
+Each launcher loads a fresh extension module by hand (`spec_from_file_location`,
+`module_from_spec`, `exec_module`). Equal render keys reuse the cached `.so`.
+The template uses multi-phase initialization (`PyModuleDef_Init`) to give
+each load its own C state and keep it out of `sys.modules`.
+`test_modules_stay_out_of_the_import_system` guards both properties.
 
 `_intj_launcher_base` (`intj/launcher_base.py`, `runtime/intj_launcher_base.c`),
-the C base every launcher uses, follows the same rule. Every launcher is a
-`PyCFunction` over a `PyMethodDef` embedded in its launcher object
-(`intj.launcher.Launcher`, a subclass of `_intj_launcher_base._C_Launcher` with a
-Python `_compile_state` slot). The Python behavior base keeps `__slots__ = ()`;
+the C base every launcher uses, follows the same rule. `Launcher` is the
+protocol for the `PyCFunction`. Its `__self__` is a `LauncherState` that embeds
+the `PyMethodDef`, subclasses `_intj_launcher_base._CLauncherState`, and has a
+Python `_compile_state` slot. The Python behavior base keeps `__slots__ = ()`;
 `_over_stub` adds the slot to the
 concrete class so the two bases remain layout-compatible. Subclasses may append
 Python instance storage while preserving the C base layout. The first call runs
@@ -114,34 +112,33 @@ Python subclass backed by C wraps its `_C_foo`. Each option edit comes in two
 forms: `foo` returns a new, unbuilt launcher, and the public `_foo` edits this
 one in place (through `_C_locked`, under the build lock) until it is
 built. No other private helper is named `_` + a public name. The launcher holds
-one `MakeLauncherOption`, `delayed` included, and nothing derived from it: the
+one `MakeLauncherOptions`, `delayed` included, and nothing derived from it: the
 build resolves `delayed`, checks (`build_plan` -> `BuildPlan`, a
 return value only), renders, and returns `(entry, resolved options, signature)`.
 C prepends the callable's name to the signature and publishes the options and
-signature before swapping the entry in. The module's `_C_init` allocates the
-launcher's state block behind `state` and
-installs the `traverse`/`release` ops GC and dealloc reach it through. All
-mutable launch state (cache, lock, Python compile state) is the launcher's; the
-module's C state is written once, at load. `_C_set_launcher_type` installs the
-stub's C base type at load, so `_C_init` validates the subtype before reading the
-launcher's C fields.
+signature before swapping the entry in. The module's C state embeds the
+launcher cache, cache lock and other native launch data. `_C_init` binds that
+state to one launcher and caches its address in `state`. The launcher holds the
+module reference and uses the `traverse`/`release` ops for the bound data, so
+its cache and Python references follow the launcher's lifetime. CPython frees
+the C storage with the module. `_C_set_launcher_type` installs the stub's C
+base type so `_C_init` can validate the subtype before reading its fields.
 
-The rendered C miss path calls `Launcher._compile_miss(keyblob, nparams,
+The rendered C miss path calls `LauncherState._compile_miss(keyblob, nparams,
 device, *dynamic, *args)` by name through the Python C API, the same call from
 every module, and reads back `(function, block_dim, shared, nparams[,
 compiled])`. When a `ptr_range=True` range is keyed, C also passes `ranges=`,
 a dict of the pointer ranges the key measured, by parameter index. `_build_body` stores the Python compile state in the launcher's
 `_compile_state` slot after `_C_init` succeeds, before C publishes the rendered
 entry: a `KernelCompiler` (the private compiled-kernel cache, specialization
-check map, compile options, and miss override). `Launcher._compile_miss` hands
+check map, compile options, and miss override). `LauncherState._compile_miss` hands
 the miss to `KernelCompiler.miss`, which applies the current compile override
 or compiles; C stores the returned record and launches it. C neither stores
 nor exposes Python compile state; Python's slot traversal and clearing manage
 its lifetime. `override_compile(launcher, fn)` builds the launcher if needed
 and returns a no-argument function restoring its previous override. Siblings
 are unaffected; replacing an override keeps the private compiler alive.
-Rendered modules hold no Python compiler or compiled-kernel cache. A cache hit
-skips this method.
+The native module cache stores launch records. A hit skips the Python compiler.
 
 ## The kernel cache is one interface over intj's own table
 

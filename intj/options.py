@@ -1,4 +1,4 @@
-"""`MakeLauncherOption`: every `make_launcher` keyword, as one value."""
+"""`MakeLauncherOptions`: every `make_launcher` keyword, as one value."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from .annotation import Arg, Spec
 
 
 @dataclasses.dataclass(frozen=True)
-class MakeLauncherOption:
+class MakeLauncherOptions:
     """Every `make_launcher` keyword, stored as given.
 
     Nothing is validated here: `k.__self__.check()`, at the latest the first
@@ -53,7 +53,7 @@ class MakeLauncherOption:
 
 
 class MakeLauncherKwargs(TypedDict, total=False):
-    """`make_launcher`'s `**kwargs`: `MakeLauncherOption`'s fields but `jit_func` and `delayed`."""
+    """`make_launcher`'s `**kwargs`: `MakeLauncherOptions`'s fields but `jit_func` and `delayed`."""
 
     options: Mapping[str, Any] | None
     dynamic_options: Sequence[str]
@@ -71,5 +71,5 @@ class MakeLauncherKwargs(TypedDict, total=False):
 
 #: the keywords `make_launcher` passes through `**kwargs` and `delayed` may return
 OPTION_FIELDS: frozenset[str] = frozenset(
-    f.name for f in dataclasses.fields(MakeLauncherOption)
+    f.name for f in dataclasses.fields(MakeLauncherOptions)
 ) - {"jit_func", "delayed"}

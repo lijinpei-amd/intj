@@ -4,12 +4,11 @@
 With `-p render_dump` and `INTJ_RENDER_DUMP=<dir>` (tests/ on PYTHONPATH), each
 render is written to `<dir>/<id>__<kernel>__<n>.c`:
 
-- every lookup in `intj.render.module._LOADED`, cache hit or miss, whatever
-  mapping a test has put there (`<n>` counts per test and kernel), so the files
-  a test produces do not depend on which earlier test first built a module;
-- every render that bypasses the lookup, a test's direct `build` or `render`
-  call (`direct<n>`);
-- every lookup in a Python subprocess a test starts (`sub<k>_<n>`, `<k>`
+- every module load, whether it builds or reuses the binary (`<n>` counts
+  per test and kernel);
+- every render that bypasses the module loader, such as a test's direct
+  `build` or `render` call (`direct<n>`);
+- every module load in a Python subprocess a test starts (`sub<k>_<n>`, `<k>`
   numbering the test's subprocesses that dump), through
   `render_dump_site/sitecustomize.py`.
 
@@ -20,7 +19,7 @@ its ids read under that file of its directory: tests moved out of `x.py` keep
 their renders' names.
 
 `python tests/render_dump.py OLD NEW` compares two dumps, with blank lines
-dropped and driver paths in `intj_dlopen("...")` normalized: `same`,
+dropped and generated driver paths normalized: `same`,
 `deletions-only` (NEW is an in-order subsequence of OLD), `changed`, `only-old`
 or `only-new`; it exits 1 on `changed` or `only-new`.
 
@@ -45,7 +44,6 @@ appear, and neither dump may be empty. It exits 1 otherwise.
 
 from __future__ import annotations
 
-import collections.abc
 import functools
 import importlib.util
 import os
@@ -71,8 +69,7 @@ class _State:
         self.child = child  # a subprocess: names its files `sub<k>_<n>`
         self.sub: int | None = None  # the subprocess's claimed `<k>`
         self.counts: dict[str, int] = {}
-        # .rendering: our own render; .pending: a lookup's miss, whose load
-        # comes next; .loading: the key that load is rendering
+        # .rendering: our own render; .loading: the key the loader is resolving
         self.local = threading.local()
 
     def dump(self, key: Any, kind: str = "") -> None:
@@ -105,50 +102,13 @@ class _State:
                 k += 1
 
 
-class _Recorder(collections.abc.MutableMapping):
-    """Stands in for a `_LOADED` mapping, which keeps every entry; dumps each `get`."""
-
-    def __init__(self, data: Any, state: _State) -> None:
-        self.data = data
-        self.state = state
-
-    def get(self, key: Any, default: Any = None) -> Any:
-        found = self.data.get(key, default)
-        if hasattr(key, "module_name"):
-            self.state.dump(key)
-            self.state.local.pending = key if found is None else None
-        return found
-
-    def __getitem__(self, key: Any) -> Any:
-        return self.data[key]
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        self.data[key] = value
-
-    def __delitem__(self, key: Any) -> None:
-        del self.data[key]
-
-    def __iter__(self) -> Any:
-        return iter(self.data)
-
-    def __len__(self) -> int:
-        return len(self.data)
-
-
 #: Every wrapper `_owned` made. Recognized by identity: `functools.wraps` on a
 #: test's spy copies a wrapper's attributes, not its identity.
 _WRAPPERS: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def _owned(load: Any, state: _State) -> Any:
-    """Wraps `load` so the render of a just-missed lookup's key is not dumped again.
-
-    Only the load called right after its lookup missed owns that key's render,
-    including through any loaders it delegates to with the same key (a test's
-    spy calling the saved `load`); a test calling `load` itself renders
-    directly. Each call restores the state it found, raising or not, so a
-    failed or warm load leaves nothing behind.
-    """
+    """Records a load once, including through spies that delegate to it."""
     if not callable(load) or load in _WRAPPERS:
         return load
 
@@ -156,12 +116,9 @@ def _owned(load: Any, state: _State) -> Any:
     def owned(key: Any, *args: Any, **kwargs: Any) -> Any:
         local = state.local
         previous = getattr(local, "loading", None)
-        pending, local.pending = getattr(local, "pending", None), None
-        if pending is key:
-            local.loading = key  # the load its lookup's miss starts
-        elif previous is not key:
-            local.loading = None  # a direct call
-        # else: the owning load delegating with the same key keeps ownership
+        if previous is not key:
+            state.dump(key)
+            local.loading = key
         try:
             return load(key, *args, **kwargs)
         finally:
@@ -182,17 +139,14 @@ def install(root: Path, test: str, child: bool = False) -> _State:
     root.mkdir(parents=True, exist_ok=True)
 
     class Watched(type(module)):
-        # a test that replaces `_LOADED` or `load` gets them recorded too
+        # a test that replaces `load` gets its resolutions recorded too
         def __setattr__(self, name: str, value: Any) -> None:
-            if name == "_LOADED" and not isinstance(value, _Recorder):
-                value = _Recorder(value, state)
-            elif name == "load":
+            if name == "load":
                 value = _owned(value, state)
             super().__setattr__(name, value)
 
     module.__class__ = Watched  # pyright: ignore[reportAttributeAccessIssue]
     module._render_dump_state = state  # pyright: ignore[reportAttributeAccessIssue]
-    module._LOADED = module._LOADED  # pyright: ignore[reportAttributeAccessIssue]
     module.load = module.load  # pyright: ignore[reportAttributeAccessIssue]
 
     from_key = context.RenderContext.__dict__["from_key"].__func__
@@ -298,15 +252,11 @@ def pytest_fixture_setup(fixturedef: Any, request: Any) -> Any:
         _state.test = saved
 
 
-# A module dlopens its driver by absolute path: the launcher base's digest
-# directory, or a pytest tmp dir. Neither says anything about the render.
-#: the generated driver load around a plain path or soname: ASCII letters,
-#: digits and `_./+=,:@%~-` only, so the C string is exactly the text between
-#: the quotes (no escape, quote, space, control or other Unicode character)
-_DLOPEN = re.compile(
-    r'^  void \*gpu = intj_dlopen\("[A-Za-z0-9_./+=,:@%~-]+"\);$', re.ASCII
+# Generated driver paths use a plain C string or soname.
+_PATH = r'"[A-Za-z0-9_./+=,:@%~-]+"'
+_DRIVER_LINE = re.compile(
+    rf"^(?:  void \*gpu = intj_dlopen\({_PATH}\);|  const char \*driver_path = {_PATH};)$"
 )
-_DLOPEN_LINE = '  void *gpu = intj_dlopen("<path>");'
 #: what C reads as whitespace inside a line
 _C_SPACE = " \t\v\f\r"
 
@@ -314,7 +264,7 @@ _C_SPACE = " \t\v\f\r"
 def lines(path: Path) -> list[str]:
     """Returns a dump's lines as C reads them, blanks dropped and the driver path normalized.
 
-    Only the generated `intj_dlopen` statement with a plain path is normalized:
+    Only a generated driver statement with a plain path is normalized:
     an escape such as `\\000` would change the string `dlopen` receives.
 
     Only a newline ends a C line: `str.splitlines` also splits at `\\v`, `\\f`
@@ -328,7 +278,9 @@ def lines(path: Path) -> list[str]:
     previous = ""
     for line in path.read_text().split("\n"):
         if line.strip(_C_SPACE) or previous.rstrip(_C_SPACE).endswith("\\"):
-            kept.append(_DLOPEN_LINE if _DLOPEN.match(line) else line)
+            if _DRIVER_LINE.fullmatch(line):
+                line = re.sub(_PATH, '"<path>"', line)
+            kept.append(line)
         previous = line
     return kept
 

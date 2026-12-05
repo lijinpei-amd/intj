@@ -26,7 +26,6 @@ from knob_helpers import (
     needs_pointer_range,
     triton_specialization,
 )
-from intj.render import module as render_module
 from test_launcher import (
     _OnConstexpr,
     _gpu_controls,
@@ -627,12 +626,6 @@ def test_grid_py_dynamic_options_with_str_and_jit_constexprs(monkeypatch):
     torch.cuda.synchronize()
     assert o.item() == -4.0 and neg_lines is not neg  # separate record per knob value
 
-    # `_LOADED` is the module's only owner (AGENTS.md); dropping it there is
-    # what makes the rest -- launcher, records, interned constexprs -- collectible.
-    from intj.render.module import _LOADED
-
-    key = next(key for key, loaded in _LOADED.items() if loaded is module)
-    _LOADED.pop(key)
     module_ref, launch_ref = weakref.ref(module), weakref.ref(launch)
     del launch, module, neg, same_neg, pos, neg_lines
     gc.collect()
@@ -640,12 +633,11 @@ def test_grid_py_dynamic_options_with_str_and_jit_constexprs(monkeypatch):
 
 
 def test_sibling_launchers_intern_independently(monkeypatch):
-    """Sibling launchers of one module intern object constexprs independently.
+    """Sibling launchers of one binary intern object constexprs independently.
 
     Id 0 is "neg" in one launcher and "pos" in the other; each launches right,
     and each launcher's compiler cache compiles each variant once.
     """
-    monkeypatch.setattr(render_module, "_LOADED", {})
     real, compiles = compiler.triton_load, []
 
     def counted(*args, **kwargs):
@@ -666,9 +658,8 @@ def test_sibling_launchers_intern_independently(monkeypatch):
         launch(*_gpu_controls(), o, 2.0, act)
         torch.cuda.synchronize()
         assert o.item() == want, (act, want)
-    assert (
-        module_of(first) is module_of(second) and len(compiles) == 4
-    )  # One per variant in each launcher.
+    assert module_of(first).__file__ == module_of(second).__file__
+    assert len(compiles) == 4  # One per variant in each launcher.
 
 
 def test_unsupported_object_constexpr_names_the_parameter():
@@ -801,13 +792,12 @@ def test_fresh_dtype_objects_hit_by_name(monkeypatch):
     assert calls == ["fp16"]
 
 
-def test_object_table_references_die_with_the_launcher(monkeypatch):
+def test_object_table_references_die_with_the_launcher():
     """An object the table holds is released when the launcher is collected.
 
     The memo no longer holds it.  The object is a fresh tl.dtype, not a JIT
     function: triton keeps every JITFunction in a registry of its own.
     """
-    monkeypatch.setattr(render_module, "_LOADED", {})
     launch = make_launcher(cast_store)
     module = module_of(launch)
     o = torch.zeros(1, device="cuda")
@@ -820,7 +810,6 @@ def test_object_table_references_die_with_the_launcher(monkeypatch):
     gc.collect()
     assert dt_ref() is not None  # the table holds it
     assert launch.__self__.spec_key(0, o, 2.0, tl.int32)[0] == key
-    render_module._LOADED.clear()
     del launch, module
     gc.collect()
     assert launch_ref() is None and dt_ref() is None

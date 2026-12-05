@@ -188,13 +188,8 @@ def _key(driver_path: str = "") -> RenderKey:
 
 
 @pytest.fixture(scope="module")
-def built(stub, stub_module, tmp_path_factory):
-    """Builds the entry module against the stub driver.
-
-    Returns:
-        The loaded module, a `Stub` over the driver, and the list of values the
-        compile callback was called with.
-    """
+def rendered_binary(stub, tmp_path_factory):
+    """Builds one entry binary against the stub driver."""
     lib, lib_path = stub
     key = _key(lib_path)
     with _test_compiler():
@@ -229,15 +224,21 @@ def built(stub, stub_module, tmp_path_factory):
         ],
         check=True,
     )
-    spec = importlib.util.spec_from_file_location(key.module_name, so)
+    return key.module_name, so, Stub(lib)
+
+
+@pytest.fixture
+def built(rendered_binary, stub_module):
+    """Loads a fresh module, with its driver and recorded compile inputs."""
+    name, so, driver = rendered_binary
+    spec = importlib.util.spec_from_file_location(name, so)
     module = importlib.util.module_from_spec(spec)  # pyright: ignore[reportArgumentType]
     spec.loader.exec_module(module)  # pyright: ignore
-    module._C_set_launcher_type(stub_module._C_Launcher)
+    module._C_set_launcher_type(stub_module._CLauncherState)
 
-    compiles = []
     # every torch code its own 5-bit index; the real one comes from triton
     module._C_set_torch_abi(bytes(c if c < 32 else 0xFF for c in range(NDTYPES)))
-    return module, Stub(lib), compiles
+    return module, driver, []
 
 
 def _f32(v: float) -> int:
@@ -360,6 +361,7 @@ def test_cxx_lib_dirs_need_a_cxx_compiler(monkeypatch, fresh_lib_dirs):
 )
 def test_build_refuses_where_cpp_extension_disagrees(monkeypatch, toolchain, match):
     """The digest was decided without cpp_extension: a build checks it."""
+    monkeypatch.setattr(build, "compiler_path", _cc)
     monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
     monkeypatch.setattr(build, "cxx_toolchain", lambda: toolchain)
     with pytest.raises(launcher.UnsupportedKernel, match=match):
@@ -367,6 +369,7 @@ def test_build_refuses_where_cpp_extension_disagrees(monkeypatch, toolchain, mat
 
 
 def test_build_flags_add_cpp_extension_includes_to_digest_flags(monkeypatch):
+    monkeypatch.setattr(build, "compiler_path", _cc)
     monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
     monkeypatch.setattr(build, "cxx_toolchain", lambda: (["/i"], ["/l"]))
     key = _key()
@@ -394,6 +397,7 @@ def test_triton_compile_cache_keys_on_the_headers_a_build_reads(monkeypatch, cha
     strings, so whatever names the headers has to reach one or the other:
     the two keys here render the same C against the same include paths.
     """
+    monkeypatch.setattr(build, "compiler_path", _cc)
     monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
     monkeypatch.setattr(build, "cxx_toolchain", lambda: (["/i"], ["/l"]))
     compiled = []
@@ -557,9 +561,9 @@ module._C_set_torch_abi({bytes(c if c < 32 else 0xFF for c in range(NDTYPES))!r}
 spec = importlib.util.spec_from_file_location("_intj_launcher_base", {stub_module.__file__!r})
 launcher_base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher_base)
-module._C_set_launcher_type(launcher_base._C_Launcher)
+module._C_set_launcher_type(launcher_base._CLauncherState)
 build = lambda header: (module._C_init(header, print), None, b"")
-launch = launcher_base._C_new_launcher(type("L", (launcher_base._C_Launcher,), {{"__slots__": (), "_build_body": build}}), None)
+launch = launcher_base._C_new_launcher(type("L", (launcher_base._CLauncherState,), {{"__slots__": (), "_build_body": build}}), None)
 assert not sys._is_gil_enabled()
 grid = [0, 1000, 1000]
 stop = threading.Event()
@@ -806,11 +810,11 @@ def _new_launcher(stub_module, options, build, *, compile_miss=None):
     namespace = {"__slots__": ("_compile_state",), "_build_body": build}
     if compile_miss is not None:
         namespace["_compile_miss"] = compile_miss
-    cls = type("L", (launcher.Launcher, stub_module._C_Launcher), namespace)
+    cls = type("L", (launcher.LauncherState, stub_module._CLauncherState), namespace)
     return stub_module._C_new_launcher(cls, options)
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def launch(built, stub_module):
     """A built launcher over the fixture module: what `module.entry` used to be."""
     module, _, _ = built
@@ -847,7 +851,7 @@ def test_compile_method_is_called_only_on_misses(built, stub_module, monkeypatch
     launch(*args)
     cls = type(launch.__self__)
     original = getattr(cls, "_compile_miss", None)
-    assert original is not None, "the C miss path must dispatch through Launcher"
+    assert original is not None, "the C miss path must dispatch through LauncherState"
 
     def refuse(self, *call):
         raise RuntimeError("compile method refused the miss")
@@ -1132,7 +1136,7 @@ def test_unbuilt_and_built_launchers_are_collected(built, stub_module, subclass)
         owner.launch = (
             _new_launcher(stub_module, owner, build)
             if subclass
-            else stub_module._C_new_launcher(stub_module._C_Launcher, owner)
+            else stub_module._C_new_launcher(stub_module._CLauncherState, owner)
         )
         if call_first:
             owner.launch(*_args())
@@ -1214,9 +1218,9 @@ def test_memo_holds_its_object_until_replaced(built, stub_module):
 
 def test_launchers_come_only_from_new_launcher(stub_module):
     with pytest.raises(TypeError, match="come from make_launcher"):
-        stub_module._C_Launcher()
+        stub_module._CLauncherState()
 
-    class Sub(stub_module._C_Launcher):
+    class Sub(stub_module._CLauncherState):
         __slots__ = ()
 
     with pytest.raises(TypeError, match="come from make_launcher"):
@@ -1243,7 +1247,7 @@ def test_launcher_subclass_fields_survive_build_and_are_collected(
     namespace: dict[str, object] = {"_build_body": build_body}
     if slots is not None:
         namespace["__slots__"] = ("_compile_state", *slots)
-    cls = type("L", (launcher.Launcher, stub_module._C_Launcher), namespace)
+    cls = type("L", (launcher.LauncherState, stub_module._CLauncherState), namespace)
     launch = stub_module._C_new_launcher(cls, None)
 
     class Owner:
@@ -1262,6 +1266,10 @@ def test_launcher_subclass_fields_survive_build_and_are_collected(
     assert launch.__self__._C_module is module
     with pytest.raises(TypeError, match="unbuilt launcher"):
         module._C_init(launch.__self__, _interner())
+    unbuilt = stub_module._C_new_launcher(cls, None)
+    with pytest.raises(RuntimeError, match="module already has a launcher"):
+        module._C_init(unbuilt.__self__, _interner())
+    assert unbuilt.__self__._C_module is None
     del owner, launch
     gc.collect()
     assert ref() is None
@@ -1284,13 +1292,13 @@ def test_launcher_type_cannot_be_replaced(built, tmp_path):
     module, _, _ = built
     other = launcher_base.load_stub(tmp_path, _cc("c"))
     with pytest.raises(RuntimeError, match="launcher type already installed"):
-        module._C_set_launcher_type(other._C_Launcher)
+        module._C_set_launcher_type(other._CLauncherState)
 
 
 def test_init_rejects_a_launcher_from_another_stub(built, tmp_path):
     module, _, _ = built
     other = launcher_base.load_stub(tmp_path, _cc("c"))
-    cls = type("Other", (other._C_Launcher,), {"__slots__": ()})
+    cls = type("Other", (other._CLauncherState,), {"__slots__": ()})
     launch = other._C_new_launcher(cls, None)
     with pytest.raises(TypeError, match="unbuilt launcher"):
         module._C_init(launch.__self__, _interner())
@@ -1329,7 +1337,7 @@ def test_build_body_must_return_entry_options_and_doc(stub_module):
         with pytest.raises(error):
             launch()
         assert launch.__self__._C_options == "before"  # nothing published
-    bare = stub_module._C_new_launcher(stub_module._C_Launcher, "before")
+    bare = stub_module._C_new_launcher(stub_module._CLauncherState, "before")
     with pytest.raises(AttributeError, match="_build_body"):
         bare()
     assert not bare.__self__._C_built
@@ -1385,7 +1393,9 @@ def test_miss_gets_the_device_then_the_arguments(built, stub_module):
 
     def compile_miss(self, keyblob, nparams, device, *args):
         calls.append((device, args))
-        return launcher.Launcher._compile_miss(self, keyblob, nparams, device, *args)
+        return launcher.LauncherState._compile_miss(
+            self, keyblob, nparams, device, *args
+        )
 
     launch = _new_launcher(
         stub_module,

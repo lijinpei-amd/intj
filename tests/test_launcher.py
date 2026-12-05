@@ -247,10 +247,6 @@ def _unwrap(kernel, annotation, tmp_path):
     return kernel, annotation
 
 
-def _launcher_module(launcher):
-    return module_of(launcher)
-
-
 @pytest.fixture
 def scalar_kernel(tmp_path):
     return _kernel_from_source(tmp_path, "scalar_kernel", "x")
@@ -420,6 +416,7 @@ def test_annotated_effective_compile_options_and_identity(
     scalar_kernel,
     tmp_path,
     monkeypatch,
+    render_keys,
     jit_debug,
     runtime_debug,
     instrumentation,
@@ -435,10 +432,8 @@ def test_annotated_effective_compile_options_and_identity(
     monkeypatch.setattr(scalar_kernel, "debug", False)
     monkeypatch.setattr(knobs.runtime, "debug", False)
     monkeypatch.setattr(knobs.compilation, "instrumentation_mode", "")
-    baseline = module_of(make_launcher(scalar_kernel))
-    baseline_key = next(
-        key for key, module in render_module._LOADED.items() if module is baseline
-    )
+    module_of(make_launcher(scalar_kernel))
+    baseline_key = render_keys[-1]
     monkeypatch.setattr(scalar_kernel, "debug", jit_debug)
     monkeypatch.setattr(knobs.runtime, "debug", runtime_debug)
     monkeypatch.setattr(knobs.compilation, "instrumentation_mode", instrumentation)
@@ -471,9 +466,8 @@ def test_annotated_effective_compile_options_and_identity(
         )
         return original_load(key, kernel_module)
 
-    original_state = launcher.Launcher._new_compile_state
+    original_state = launcher.LauncherState._new_compile_state
     original_load = render_module.load
-    monkeypatch.setattr(render_module, "_LOADED", {})
 
     def capture_state(self, b):
         state = original_state(self, b)
@@ -486,7 +480,7 @@ def test_annotated_effective_compile_options_and_identity(
 
     monkeypatch.setattr(triton.compiler, "compile", capture_compile)
     monkeypatch.setattr(render_module, "load", capture_module)
-    monkeypatch.setattr(launcher.Launcher, "_new_compile_state", capture_state)
+    monkeypatch.setattr(launcher.LauncherState, "_new_compile_state", capture_state)
     with pytest.raises(Captured):
         module_of(
             make_launcher(

@@ -15,7 +15,7 @@ from .annotation import canonical_value
 from .compiler import KernelCompiler
 from .compiler import override_compile as override_compile
 from .errors import UnsupportedKernel as UnsupportedKernel
-from .options import OPTION_FIELDS, MakeLauncherKwargs, MakeLauncherOption
+from .options import OPTION_FIELDS, MakeLauncherKwargs, MakeLauncherOptions
 from .plan import BuildPlan, build_plan
 from .render import module as render_module
 from .render.build import compiler_path
@@ -47,7 +47,7 @@ def _delayed_keywords(delayed: Callable[[], Mapping[str, Any]]) -> dict[str, Any
     return cast("dict[str, Any]", dict(values))
 
 
-def _resolved(option: MakeLauncherOption) -> MakeLauncherOption:
+def _resolved(option: MakeLauncherOptions) -> MakeLauncherOptions:
     """Returns `option` with `delayed` called and its keywords replacing the others."""
     if option.delayed is None:
         return option
@@ -69,13 +69,13 @@ def _chained(
     return chained
 
 
-class Launcher:
-    """A launcher's object: `k.__self__` for `k = make_launcher(...)`.
+class LauncherState:
+    """The state bound to a launcher, accessible as `launch.__self__`.
 
-    `k` is a C function whose entry is a build shim until its first call
+    The launcher's entry is a build shim until its first call
     succeeds, then the rendered launch.  This object holds that entry, the
     options and, once built, the module's per-launcher state.  The C base
-    (`_intj_launcher_base._C_Launcher`) defines the `_C_*` attributes and methods,
+    (`_intj_launcher_base._CLauncherState`) defines the `_C_*` attributes and methods,
     and runs `_build_body` on the first call; `check()` and the in-place edits
     run under its build lock through `_C_locked`. Every edit comes in two forms:
     `foo` returns a new, unbuilt launcher and `_foo` changes this one in place
@@ -88,7 +88,7 @@ class Launcher:
         _compile_state: KernelCompiler
 
         @property
-        def _C_options(self) -> MakeLauncherOption: ...
+        def _C_options(self) -> MakeLauncherOptions: ...
         @property
         def _C_module(self) -> types.ModuleType | None: ...
         @property
@@ -96,10 +96,10 @@ class Launcher:
         def _C_build(self) -> types.ModuleType: ...
         def _C_spec_key(self, *args: object) -> tuple[bytes, int]: ...
         def _C_locked(self, fn: Callable[[], object], /) -> object: ...
-        def _C_set_options(self, options: MakeLauncherOption, /) -> None: ...
+        def _C_set_options(self, options: MakeLauncherOptions, /) -> None: ...
 
     @property
-    def options(self) -> MakeLauncherOption:
+    def options(self) -> MakeLauncherOptions:
         """The launcher's options; once built, the resolved ones (`delayed` None)."""
         return self._C_options
 
@@ -138,7 +138,7 @@ class Launcher:
 
     def replace_delayed(
         self, fn: Callable[[], Mapping[str, Any]] | None, /
-    ) -> LaunchFunction:
+    ) -> Launcher:
         """Returns a new launcher whose `delayed` is `fn`; None drops it.
 
         Raises:
@@ -159,7 +159,7 @@ class Launcher:
             lambda o: dataclasses.replace(o, delayed=_chained(o.delayed, fn))
         )
 
-    def chain_delayed(self, fn: Callable[[], Mapping[str, Any]], /) -> LaunchFunction:
+    def chain_delayed(self, fn: Callable[[], Mapping[str, Any]], /) -> Launcher:
         """Returns a new launcher whose `delayed` also runs `fn`, whose keywords win.
 
         Raises:
@@ -175,13 +175,13 @@ class Launcher:
         """
         self._edit_options(lambda o: None if o.delayed is None else _resolved(o))
 
-    def resolve_delayed(self) -> LaunchFunction:
+    def resolve_delayed(self) -> Launcher:
         """Returns a new launcher with `delayed` called now and its keywords applied."""
         return self._copy_with(lambda k: k._resolve_delayed())
 
-    def _copy_with(self, edit: Callable[[Launcher], None]) -> LaunchFunction:
+    def _copy_with(self, edit: Callable[[LauncherState], None]) -> Launcher:
         # the copying edits' body: an unbuilt copy, edited by the in-place form
-        k = _unbuilt_launcher(self._C_options)
+        k = _new_launch_function(self._C_options)
         edit(k.__self__)
         return k
 
@@ -191,11 +191,11 @@ class Launcher:
             build_plan(_resolved(self._C_options))
 
     def _edit_options(
-        self, edit: Callable[[MakeLauncherOption], MakeLauncherOption | None]
+        self, edit: Callable[[MakeLauncherOptions], MakeLauncherOptions | None]
     ) -> None:
         # the `_foo` edits' body, under the build lock: options = edit(options),
         # refused once built; an edit returning None changes nothing, built or not
-        def body() -> MakeLauncherOption | None:
+        def body() -> MakeLauncherOptions | None:
             old = self._C_options
             new = edit(old)
             if new is None:
@@ -211,7 +211,7 @@ class Launcher:
 
         self._C_locked(body)
 
-    def _build_body(self) -> tuple[int, MakeLauncherOption, bytes]:
+    def _build_body(self) -> tuple[int, MakeLauncherOptions, bytes]:
         """Builds this launcher and returns the entry, options and doc to publish.
 
         `_intj_launcher_base` calls it by name, under the build lock.
@@ -259,15 +259,15 @@ class Launcher:
         return self._compile_state.miss(keyblob, nparams, device, *args, ranges=ranges)
 
 
-class LaunchFunction(Protocol):
-    """What `make_launcher` returns: a C function whose `__self__` is its `Launcher`."""
+class Launcher(Protocol):
+    """A C launch function with its state bound as `__self__`."""
 
     @property
-    def __self__(self) -> Launcher: ...
+    def __self__(self) -> LauncherState: ...
     def __call__(self, *args: Any) -> Any: ...
 
 
-def _unbuilt_launcher(options: MakeLauncherOption) -> LaunchFunction:
+def _new_launch_function(options: MakeLauncherOptions) -> Launcher:
     stub, plain = _stub_and_type()
     return stub._C_new_launcher(plain, options)
 
@@ -279,7 +279,7 @@ def make_launcher(
     *,
     delayed: Callable[[], Mapping[str, Any]] | None = None,
     **kwargs: Unpack[MakeLauncherKwargs],
-) -> LaunchFunction: ...
+) -> Launcher: ...
 
 
 @overload
@@ -287,7 +287,7 @@ def make_launcher(
     *,
     delayed: Callable[[], Mapping[str, Any]] | None = None,
     **kwargs: Unpack[MakeLauncherKwargs],
-) -> Callable[[JitFunction], LaunchFunction]: ...
+) -> Callable[[JitFunction], Launcher]: ...
 
 
 #: make_launcher's "no kernel given" default: a positional None is an error, not
@@ -313,9 +313,10 @@ def make_launcher(
         @triton.jit
         def k(...): ...
 
-    Decoration only records a `MakeLauncherOption`: no kernel check, no GPU,
-    no torch import.  Until one succeeds in this process, a call also imports
-    triton and loads `_intj_launcher_base`, the C base every launcher uses,
+    Decoration records a `MakeLauncherOptions` instance and defers kernel
+    checks, GPU access, and the torch import. Until one succeeds in this
+    process, a call also imports triton and loads `_intj_launcher_base`,
+    the C base every launcher uses,
     which can fail (see Raises); only the Triton refusal is remembered, and any
     other failure there is retried on the next call.  `k.__self__.check()`
     runs every other check now; otherwise the first call does, then builds the
@@ -364,7 +365,7 @@ def make_launcher(
             mode.
         assume_constant_globals: Accept a kernel that reads global variables:
             their values when triton first hashed the kernel become part of
-            the module identity, and are never checked again. Changing one
+            the render key, and are never checked again. Changing one
             afterwards is unsupported and not detected.
         ndebug: Compile the module with `NDEBUG` defined, so `assert()` in
             CPython's headers and intj's runtime is compiled out. False keeps
@@ -376,9 +377,9 @@ def make_launcher(
             next call.
 
     Returns:
-        The launcher, a C function whose `__self__` is its `Launcher`
-        (`replace_delayed`, `chain_delayed`, `resolve_delayed`, each with an
-        in-place `_` twin, and `check`). Without `jit_func`, a decorator that makes one.
+        A `Launcher` whose `__self__` is its `LauncherState`, which provides
+        `check` and the delayed option edits. Without `jit_func`, a decorator
+        that makes one.
 
     Raises:
         TypeError: A None kernel, an unknown keyword, or a `delayed` that is
@@ -403,32 +404,34 @@ def make_launcher(
         return functools.partial(make_launcher, delayed=delayed, **kwargs)
     if jit_func is None:
         raise TypeError("intj: make_launcher got None instead of a kernel")
-    option = MakeLauncherOption(jit_func, delayed=delayed, **kwargs)
-    return _unbuilt_launcher(option)
+    option = MakeLauncherOptions(jit_func, delayed=delayed, **kwargs)
+    return _new_launch_function(option)
 
 
-_stub_loaded: tuple[types.ModuleType, type[Launcher]] | None = None
+_stub_loaded: tuple[types.ModuleType, type[LauncherState]] | None = None
 _STUB_LOCK = threading.Lock()
 
 
-def _over_stub(base: type[Launcher], stub: types.ModuleType) -> type[Launcher]:
+def _over_stub(
+    base: type[LauncherState], stub: types.ModuleType
+) -> type[LauncherState]:
     # Only the concrete class adds storage: both bases must remain layout-compatible.
     return cast(
-        "type[Launcher]",
+        "type[LauncherState]",
         type(
             base.__name__,
-            (base, stub._C_Launcher),
+            (base, stub._CLauncherState),
             {"__slots__": ("_compile_state",), "__module__": base.__module__},
         ),
     )
 
 
-def _stub_and_type() -> tuple[types.ModuleType, type[Launcher]]:
-    """Returns the process's C launcher base and the `Launcher` type over it.
+def _stub_and_type() -> tuple[types.ModuleType, type[LauncherState]]:
+    """Returns the C base module and the concrete `LauncherState` type.
 
     Loaded beside the modules intj renders, once, under a lock: a second load
-    has its own `_intj_launcher_base._C_Launcher`, and `_C_new_launcher` refuses a
-    type over another load's.
+    has its own `_CLauncherState`, and `_C_new_launcher` requires a subtype
+    from the same load.
     """
     global _stub_loaded
     loaded = _stub_loaded
@@ -441,7 +444,7 @@ def _stub_and_type() -> tuple[types.ModuleType, type[Launcher]]:
                     Path(_imports.knobs.cache.get_triton_dir("intj")) / "launcher_base",
                     compiler_path("c"),
                 )
-                loaded = _stub_loaded = (stub, _over_stub(Launcher, stub))
+                loaded = _stub_loaded = (stub, _over_stub(LauncherState, stub))
     return loaded
 
 

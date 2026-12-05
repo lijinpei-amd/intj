@@ -33,7 +33,7 @@ from .compile_options import (
     refuse_compile_hooks,
 )
 from .errors import UnsupportedKernel
-from .options import MakeLauncherOption
+from .options import MakeLauncherOptions
 from .render.build import require_cxx_toolchain
 from .render.key import Param
 from .specialization import KeyLayout, call_layout, key_layout
@@ -75,13 +75,13 @@ class Grid:
 
 @dataclasses.dataclass(frozen=True)
 class BuildPlan:
-    """Everything a build needs from a resolved `MakeLauncherOption`.
+    """Everything a build needs from a resolved `MakeLauncherOptions`.
 
     `build_plan` returns it; nothing stores it beyond one build or `check()`.
     The target is not here: reading it is a GPU query, made by the build.
     """
 
-    option: MakeLauncherOption  # `delayed` already called
+    option: MakeLauncherOptions  # `delayed` already called
     jit_func: JitFunction  # checked
     params: tuple[ResolvedParam, ...]  # merged, dynamic ones marked
     layout: KeyLayout  # `params` numbered in the call, key fields placed
@@ -97,7 +97,7 @@ class BuildPlan:
     doc: bytes  # C prepends the callable's name before publishing this
 
 
-def build_plan(option: MakeLauncherOption) -> BuildPlan:
+def build_plan(option: MakeLauncherOptions) -> BuildPlan:
     """Runs every GPU-free check on `option` and returns what the build needs.
 
     In order: the option's own values; `TRITON_INTERPRET=1`, tuner wrappers
@@ -155,7 +155,7 @@ def build_plan(option: MakeLauncherOption) -> BuildPlan:
     )
 
 
-def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
+def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
     """Checks the option's own values, with no imports, and returns `dynamic_options`."""
     dynamic_options = option.dynamic_options
     grid_arg_num, grid_cpp, grid_py = (
@@ -237,7 +237,7 @@ def _check_values(option: MakeLauncherOption) -> tuple[str, ...]:
 _PYTHONS = ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14))
 
 
-def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
+def _checked_kernel(option: MakeLauncherOptions) -> JitFunction:
     """Returns `option.jit_func` unless it is interpreted, a tuner wrapper, or
     annotated by intj in its signature."""
     _imports.ensure_triton_imported()
@@ -274,7 +274,7 @@ def _checked_kernel(option: MakeLauncherOption) -> JitFunction:
 
 
 def _annotate(
-    option: MakeLauncherOption,
+    option: MakeLauncherOptions,
     kernel: JitFunction,
     baked_options: Mapping[str, Any],
 ) -> tuple[ResolvedParam, ...]:
@@ -352,7 +352,7 @@ def _mark_dynamic(
 
 
 def _grid(
-    option: MakeLauncherOption,
+    option: MakeLauncherOptions,
     resolved: tuple[ResolvedParam, ...],
     numbered: tuple[Param, ...],
     dynamic: tuple[str, ...],

@@ -154,7 +154,7 @@ def test_template_backend_branches_compile(
     build(binary, key)  # Build both real-driver branches, but load neither driver.
     assert binary.is_file()
     source = binary.with_suffix(".cpp").read_text()
-    assert f'intj_dlsym(gpu, "{backend.launch_symbol}")' in source
+    assert f'dlsym(st->driver, "{backend.launch_symbol}")' in source
 
 
 def test_first_compile_refuses_a_device_that_is_not_current(device_kernel, monkeypatch):
@@ -246,9 +246,8 @@ def test_signature_control_names_avoid_kernel_names(
     ],
 )
 def test_checked_failures_precede_cold_and_hot_lookup(
-    tmp_path, monkeypatch, signature, annotation, bad, error, constraint
+    tmp_path, signature, annotation, bad, error, constraint
 ):
-    monkeypatch.setattr("intj.render.module._LOADED", {})
     kernel = _kernel_from_source(tmp_path, "scalar_kernel", signature)
     launch = make_launcher(
         kernel, annotations={"x": annotation}, no_gpu=True, verify_annotation=True
@@ -1058,7 +1057,7 @@ def test_checked_source_has_one_predicted_branch_per_argument(scalar_kernel):
     assert unchecked.count("intj_decode_argument(") == 1
 
 
-def test_no_gpu_skips_target_driver_compile_and_launch(monkeypatch):
+def test_no_gpu_skips_target_driver_compile_and_launch(monkeypatch, render_keys):
     import intj.launcher as launcher
 
     launcher._imports.ensure_triton_imported()  # Initialize before patching on-demand imports.
@@ -1077,8 +1076,7 @@ def test_no_gpu_skips_target_driver_compile_and_launch(monkeypatch):
     assert host(0, 0, (1,), x, out, 8, 2.0, 8) is None
     assert torch.count_nonzero(out) == 0
     # launched like any backend, through the fake driver _intj_launcher_base exports
-    module = module_of(host)
-    key = next(key for key, loaded in render_module._LOADED.items() if loaded is module)
+    key = render_keys[-1]
     assert key.driver_path == launcher._stub().__file__
     assert key.launch_symbol == "intj_host_launch"
 

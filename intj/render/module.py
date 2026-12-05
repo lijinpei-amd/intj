@@ -1,6 +1,6 @@
 """Builds a kernel's RenderKey and loads its rendered module.
 
-Owns the process module cache and ABI checks. The launcher supplies its C stub
+Owns module loading and ABI checks. The launcher supplies its C stub
 and keeps Python compile state in its own instance.
 """
 
@@ -115,21 +115,17 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         compiler=compiler_identity(flags["language"]),
         build_flags=tuple(flags["ccflags"]),
     )
-    # Without the lock two threads both compile and load, and the loser's
-    # module is silently dropped. Publish only after initialization succeeds.
+    # Serialize load so a second caller can reuse the .so installed by the first.
     with _LOAD_LOCK:
-        module = _LOADED.get(key)
-        if module is None:
-            module = load(key, b.jit_func.__module__)
-            if module._C_header_size() != stub._C_header_size():
-                raise ImportError(
-                    f"intj: {module.__file__} disagrees with _intj_launcher_base on the launcher "
-                    "header; it was built by another intj -- delete it to rebuild"
-                )
-            module._C_set_launcher_type(stub._C_Launcher)
-            module._C_set_torch_abi(dtype_index_table())
-            _LOADED[key] = module
-        return module
+        module = load(key, b.jit_func.__module__)
+    if module._C_header_size() != stub._C_header_size():
+        raise ImportError(
+            f"intj: {module.__file__} disagrees with _intj_launcher_base on the launcher "
+            "header; it was built by another intj -- delete it to rebuild"
+        )
+    module._C_set_launcher_type(stub._CLauncherState)
+    module._C_set_torch_abi(dtype_index_table())
+    return module
 
 
 #: intj's own package directory, whose Python sources `intj_sources` hashes
@@ -205,5 +201,4 @@ def _triton_identity() -> tuple[Any, ...]:
     return (_imports.triton.__version__, stat.st_size, stat.st_mtime)
 
 
-_LOADED: dict[RenderKey, types.ModuleType] = {}
 _LOAD_LOCK = threading.Lock()

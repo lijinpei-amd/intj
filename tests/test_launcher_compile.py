@@ -320,7 +320,9 @@ def test_one_module_per_key():
     """A repeat `make_launcher` reuses C code with private Python compile state."""
     first = make_launcher(scale, options={"num_stages": 3})
     second = make_launcher(scale, options={"num_stages": 3})
-    assert module_of(first) is module_of(second)
+    first_module, second_module = module_of(first), module_of(second)
+    assert first_module is not second_module
+    assert first_module.__file__ == second_module.__file__
     first_state = first.__self__._compile_state
     second_state = second.__self__._compile_state
     assert isinstance(first_state, compiler.KernelCompiler)
@@ -333,7 +335,7 @@ def test_compile_override_is_private_and_restores_built_launcher(power_kernel):
     first = make_launcher(power_kernel, no_gpu=True, annotations={"N": Arg()})
     second = make_launcher(power_kernel, no_gpu=True, annotations={"N": Arg()})
     module = module_of(first)
-    assert module_of(second) is module
+    assert module_of(second).__file__ == module.__file__
     calls = []
 
     def record(key, nparams, device, value):
@@ -369,11 +371,10 @@ def test_a_compile_hook_set_after_the_build_refuses_the_next_compile(monkeypatch
 
 
 def test_cached_build_is_reused_without_rendering(monkeypatch):
-    """A dict miss with the .so already on disk must not render or compile again."""
+    """A new module from a cached .so skips rendering and compilation."""
     import intj.render.build as render_build
 
     module_of(make_launcher(scale, options={"num_stages": 5}))
-    render_module._LOADED.clear()
 
     def fail(*args, **kwargs):
         raise AssertionError("rebuilt a module that was already on disk")
@@ -383,7 +384,7 @@ def test_cached_build_is_reused_without_rendering(monkeypatch):
 
 
 def test_modules_stay_out_of_the_import_system():
-    """intj's dict owns the module: nothing in sys.modules, nothing interpreter-cached.
+    """Each launcher loads a fresh module outside sys.modules.
 
     Loading through `import_module`, or a single-phase `m_size = -1` template,
     would break both halves and make two launchers share one module's state.
@@ -397,14 +398,12 @@ def test_modules_stay_out_of_the_import_system():
     assert first.__spec__ is not None and first.__spec__.name not in sys.modules
     assert "_intj_launcher_base" not in sys.modules  # the stub every launcher starts as
 
-    render_module._LOADED.clear()
     second = module_of(make_launcher(scale, options={"num_stages": 6}))
     assert second.__file__ == first.__file__  # same .so ...
     assert second is not first  # ... but a module of its own
 
     reference = weakref.ref(second)
     del second
-    render_module._LOADED.clear()
     gc.collect()
     assert reference() is None
 

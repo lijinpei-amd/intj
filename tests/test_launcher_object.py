@@ -15,9 +15,9 @@ import pytest
 import triton
 import triton.language as tl
 
-from intj import MakeLauncherOption, compiler, make_launcher
+from intj import MakeLauncherOptions, compiler, make_launcher
 from intj import Arg
-from intj.launcher import Launcher, UnsupportedKernel
+from intj.launcher import LauncherState, UnsupportedKernel
 from intj.options import OPTION_FIELDS, MakeLauncherKwargs
 
 
@@ -31,8 +31,8 @@ _HOST: "dict[str, Any]" = {"no_gpu": True}
 
 def test_decoration_records_and_check_validates():
     launch = make_launcher(store, no_gpu=1)  # pyright: ignore[reportArgumentType]  # no check at decoration
-    assert launch.__self__.options == MakeLauncherOption(store, no_gpu=1)  # pyright: ignore[reportArgumentType]
-    assert isinstance(launch.__self__, Launcher)
+    assert launch.__self__.options == MakeLauncherOptions(store, no_gpu=1)  # pyright: ignore[reportArgumentType]
+    assert isinstance(launch.__self__, LauncherState)
     with pytest.raises(TypeError, match="no_gpu must be a bool"):
         launch.__self__.check()
     with pytest.raises(TypeError, match="no_gpu must be a bool"):
@@ -48,6 +48,18 @@ def test_unknown_keyword_fails_at_decoration():
         make_launcher(bogus=1)  # pyright: ignore[reportCallIssue]
 
 
+def test_siblings_use_private_modules_from_one_binary():
+    first, second = (make_launcher(store, **_HOST) for _ in range(2))
+    first_module, second_module = first.__self__.build(), second.__self__.build()
+    assert first_module.__file__ == second_module.__file__
+    assert first_module is not second_module
+    second_ref = weakref.ref(second_module)
+    del second, second_module
+    gc.collect()
+    assert second_ref() is None
+    assert first(0, 0, 1, 0, 4) is None
+
+
 def test_compile_state_is_published_only_after_initialization(monkeypatch):
     from intj import _imports
     from intj.render import module as render_module
@@ -59,7 +71,7 @@ def test_compile_state_is_published_only_after_initialization(monkeypatch):
     h = launch.__self__
     assert not hasattr(h, "_compile_state")
     states = []
-    original_state = Launcher._new_compile_state
+    original_state = LauncherState._new_compile_state
 
     def new_state(self, *args):
         state = original_state(self, *args)
@@ -76,7 +88,7 @@ def test_compile_state_is_published_only_after_initialization(monkeypatch):
         monkeypatch.setattr(module, "_C_init", refuse_init)
         return module
 
-    monkeypatch.setattr(Launcher, "_new_compile_state", new_state)
+    monkeypatch.setattr(LauncherState, "_new_compile_state", new_state)
     monkeypatch.setattr(render_module, "_build_module", build_module)
     with pytest.raises(RuntimeError, match="initialization refused"):
         h.build()
@@ -157,7 +169,7 @@ assert _imports.torch is None
 
 def _option(launch):
     option = launch.__self__.options
-    assert isinstance(option, MakeLauncherOption)
+    assert isinstance(option, MakeLauncherOptions)
     return option
 
 
@@ -254,9 +266,9 @@ def test_option_holds_delayed_outside_option_fields():
     def delayed():
         return {}
 
-    option = MakeLauncherOption(store, delayed=delayed)
+    option = MakeLauncherOptions(store, delayed=delayed)
     assert option.delayed is delayed
-    assert MakeLauncherOption(store).delayed is None
+    assert MakeLauncherOptions(store).delayed is None
     assert "delayed" not in OPTION_FIELDS
     assert "delayed" not in MakeLauncherKwargs.__annotations__
 

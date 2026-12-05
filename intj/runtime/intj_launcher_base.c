@@ -2,7 +2,7 @@
  * the shim its PyCFunction starts on. No kernel code or GPU, so a launcher
  * exists before its module is rendered.  The first call builds: the
  * subclass's `_build_body` renders and loads the module, whose `_C_init`
- * allocates and fills the launcher's state block and returns its entry; the
+ * binds the module's C state to the launcher and returns its entry; the
  * shim swaps def.ml_meth to that entry.  The rest of the Python side runs
  * under the same build lock through `_C_locked`.  CPython reads
  * m_ml->ml_meth on every call (tests/test_runtime.py pins it in every CI cell),
@@ -337,7 +337,7 @@ static PyObject *intj_launcher_base_new(PyTypeObject *type, PyObject *args,
 }
 
 /* `_C_` marks every attribute and method this type defines;
- * intj.launcher.Launcher exposes the public ones as `options`, `build()` and
+ * intj.launcher.LauncherState exposes the public ones as `options`, `build()` and
  * `spec_key()`, and runs `check()` and its `_foo` edits under `_C_locked`.  It defines `_build_body`, which the first call runs. */
 static PyGetSetDef intj_launcher_base_getset[] = {
     {(char *)"_C_options", intj_launcher_base_member, NULL, NULL,
@@ -365,7 +365,7 @@ static PyType_Slot intj_launcher_base_slots[] = {
     {0, NULL}};
 
 static PyType_Spec intj_launcher_base_spec = {
-    "_intj_launcher_base._C_Launcher", sizeof(intj_launcher), 0,
+    "_intj_launcher_base._CLauncherState", sizeof(intj_launcher), 0,
     Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_BASETYPE |
         Py_TPFLAGS_IMMUTABLETYPE,
     intj_launcher_base_slots};

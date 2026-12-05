@@ -45,7 +45,6 @@ from intj.render.key import DynamicSlot, Operand, Step
 from intj.scalar_types import NDTYPES, dtype_code, dtype_index_table
 from test_launcher import (
     _OnConstexpr,
-    _launcher_module,
     _make_render_key,
     _unwrap,
     keyed_store,
@@ -63,7 +62,7 @@ from test_launcher import (
 RENDER_DUMP_FILE = "test_launcher.py"
 
 
-def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
+def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
     """Builds a launcher of `kernel` whose cache misses record the compiler input.
 
     `annotation` annotates parameter `x`.  Each miss appends `(key, source)` to
@@ -81,18 +80,14 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
     from triton.backends.compiler import GPUTarget
     from triton.compiler import make_backend
 
-    monkeypatch.setattr("intj.render.module._LOADED", {})
     native = make_launcher(
         kernel,
         annotations={"x": annotation},
         no_gpu=no_gpu,
         verify_annotation=True,
     )
-    module = _launcher_module(native)
-    # Use the placed, resolved annotations.
-    from intj.render.module import _LOADED
-
-    params = next(key.params for key, value in _LOADED.items() if value is module)
+    module_of(native)
+    params = render_keys[-1].params
     backend = make_backend(
         GPUTarget("hip", "gfx942", 64) if no_gpu else current_target()
     )
@@ -163,7 +158,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, monkeypatch):
 def test_runtime_compiler_input_invariant(
     tmp_path,
     scalar_kernel,
-    monkeypatch,
+    render_keys,
     no_gpu,
     annotation,
     groups,
@@ -171,7 +166,7 @@ def test_runtime_compiler_input_invariant(
 ):
     scalar_kernel, annotation = _unwrap(scalar_kernel, annotation, tmp_path)
     native, compiler_input, calls = _recording_input_launcher(
-        scalar_kernel, annotation, no_gpu=no_gpu, monkeypatch=monkeypatch
+        scalar_kernel, annotation, no_gpu=no_gpu, render_keys=render_keys
     )
     controls = (0, 0, 1)
     saved = {}
@@ -206,7 +201,7 @@ def test_runtime_compiler_input_invariant(
     ],
 )
 def test_runtime_pointer_compiler_input_invariant(
-    tmp_path, pointer_kernel, monkeypatch, fact
+    tmp_path, pointer_kernel, monkeypatch, render_keys, fact
 ):
     from triton import knobs
 
@@ -224,7 +219,7 @@ def test_runtime_pointer_compiler_input_invariant(
         groups = ((base, base[4:]), (large[:4], large[4:8]))
         field = "attrs"
     test_runtime_compiler_input_invariant(
-        tmp_path, pointer_kernel, monkeypatch, False, Arg(), groups, field
+        tmp_path, pointer_kernel, render_keys, False, Arg(), groups, field
     )
 
 
@@ -275,7 +270,7 @@ def _attrs_for_backend(attrs, no_gpu):
 def test_device_only_key_compiler_input_invariant(
     tmp_path,
     scalar_kernel,
-    monkeypatch,
+    render_keys,
     no_gpu,
     annotation,
     values,
@@ -288,7 +283,7 @@ def test_device_only_key_compiler_input_invariant(
 
     scalar_kernel, annotation = _unwrap(scalar_kernel, annotation, tmp_path)
     native, compiler_input, calls = _recording_input_launcher(
-        scalar_kernel, annotation, no_gpu=no_gpu, monkeypatch=monkeypatch
+        scalar_kernel, annotation, no_gpu=no_gpu, render_keys=render_keys
     )
     expected = CompilerInput(
         (("x", signature),), constants, _attrs_for_backend(attrs, no_gpu), ()
@@ -369,7 +364,6 @@ def test_render_key_tracks_the_cxx_compiler(scalar_kernel, monkeypatch):
         keys.append(key)
         raise Captured
 
-    monkeypatch.setattr(render_module, "_LOADED", {})
     monkeypatch.setattr(render_module, "load", capture)
     with pytest.raises(Captured):
         module_of(make_launcher(scalar_kernel, no_gpu=True))
@@ -578,7 +572,7 @@ def test_live_dtypes_have_no_holes():
 
 
 @pytest.mark.parametrize("nparams", [3, 7, 8, 15, 16])
-def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams):
+def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, render_keys):
     """The generated decoder writes each width at its globally placed offset."""
     import importlib.util
 
@@ -599,7 +593,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams):
     }
     launch = make_launcher(kernel.k, annotations=annotation)
     module = module_of(launch)
-    key = next(key for key, loaded in render_module._LOADED.items() if loaded is module)
+    key = render_keys[-1]
     source = pathlib.Path(str(module.__file__)).with_name("k.cpp").read_text()
     pack = source[
         source.index("static INTJ_ALWAYS_INLINE int intj_pack") : source.index(

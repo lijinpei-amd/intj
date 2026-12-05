@@ -38,12 +38,12 @@ launcher(device, stream, *dynamic_options, *kernel_args)                  # grid
 It returns None, or with [`return_compiled=True`](#return_compiled) the
 cached Triton `CompiledKernel`.
 
-The launcher is a C function whose `__self__` is an `intj.launcher.Launcher`
-with these members:
+The C function conforms to the `intj.launcher.Launcher` protocol. Its
+`__self__` is an `intj.launcher.LauncherState` with these members.
 
 ```python
 k = launcher.__self__
-k.options                             # the MakeLauncherOption; once built, the resolved one (delayed=None)
+k.options                             # the MakeLauncherOptions; once built, the resolved one (delayed=None)
 k.check()                             # run every check the first call would; builds nothing
 k.build()                             # build now if not yet built; returns the rendered module
 k.replace_delayed(fn)                 # new launcher whose delayed is fn (None drops it)
@@ -89,7 +89,7 @@ specialization key. See
 Compile options reach a compile in three ways:
 
 - `options={"num_warps": 8, ...}`: fixed for the launcher and part of its
-  module identity.
+  extension binary's render key.
 - `dynamic_options=("num_warps", "knobs.runtime.debug", ...)`: one value per
   name in each call, right after the grid controls, keyed. A name is a compile
   option or a Triton knob path.
@@ -103,7 +103,7 @@ Compile options reach a compile in three ways:
 
 `options` refuses `device`, `stream`, `device_type` and `warp_size`, and is
 canonicalized through the backend's `parse_options`, so spellings that mean the
-same (`{}` and `{"num_warps": 4}` on AMD) share one module. An explicit `debug`
+same (`{}` and `{"num_warps": 4}` on AMD) reuse one binary. An explicit `debug`
 option overrides the kernel's debug default; Triton's runtime debug knob can
 still enable it.
 
@@ -146,7 +146,7 @@ def k(...): ...
 It may return any keyword but `jit_func` and `delayed`, `dynamic_options` and
 the grid options included. Each one it returns replaces the explicit one whole
 (a returned `options` dict is not merged into the decorator's), entering
-module identity the same way.
+the render key the same way.
 
 Each launcher calls it on its first call (`check()` calls it too, storing
 nothing); once built, `launcher.__self__.options` holds the result, with
@@ -199,7 +199,7 @@ still compiles or finds the kernel but does not dispatch it. It needs GPU mode.
 which is refused by default. It is a caller promise: **those globals never
 change after the kernel is first hashed** (at `check()`, the first time
 Triton computes its `cache_key`). Their values then become part of the
-module's identity, so two values never share a module, and a launch never
+render key, so different values use different extension binaries. A launch never
 reads them again -- no hit-path cost. Changing one afterwards is unsupported
 and **not detected**: the launcher keeps launching what it built, and a later
 cache miss compiles with the new value under the old identity. Triton raises
@@ -233,18 +233,20 @@ aid, and builds a separate module.
 ### Build on first call
 
 To avoid unnecessary work at module import time, `make_launcher` records its
-keywords, as a `MakeLauncherOption`, and checks nothing about the kernel; it
-touches no GPU and imports no torch. Its first call in a process also imports
+keywords in a `MakeLauncherOptions` instance. Kernel validation, GPU access,
+and importing torch are deferred. Its first call in a process also imports
 triton and loads `_intj_launcher_base`, the kernel-free C base every launcher
 uses, compiling it with the host C compiler unless cached. The launcher is
 only built when first called: it calls `delayed`, validates arguments and
-annotations, lowers `grid_cpp`, renders
-the launcher source code from a Jinja template, and builds it. The module is C++,
+annotations, lowers `grid_cpp`, and loads a fresh extension module for the
+launcher. Launchers with the same render key reuse the compiled binary.
+On a cache miss for the binary, intj renders C++ from a Jinja template and
+builds it. The extension is
 compiled against torch's headers, so a build needs a C++ compiler (`$CXX`, else
 the `g++` or `clang++` Triton finds) and a torch that ships its C++ headers
 (every torch wheel does); without either, `check()` and the first call raise
 `UnsupportedKernel` naming what is missing. A torch upgrade rebuilds every
-module. Then the launcher is used to cache and launch kernels.
+binary. The loaded module's C state holds the launcher's kernel cache.
 
 To run the same checks the launcher build would, without building, call
 `launcher.__self__.check()`.

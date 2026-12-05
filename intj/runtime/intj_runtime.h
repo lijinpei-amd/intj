@@ -129,6 +129,8 @@ typedef struct {
   PyTypeObject *tensor_type; /* torch.Tensor */
   PyTypeObject *param_type;  /* torch.nn.Parameter */
   intj_torch_abi abi;
+  PyObject *ptr_range_name;
+  PyObject *int32_max;
 } intj_torch;
 
 static INTJ_ALWAYS_INLINE int intj_is_tensor(const intj_torch *t, PyObject *o) {
@@ -139,13 +141,6 @@ static INTJ_ALWAYS_INLINE int intj_is_tensor(const intj_torch *t, PyObject *o) {
 #include <c10/core/TensorImpl.h>
 
 #include "intj_thpvariable.h"
-
-/* Interned names: tl.dtype's `name` for the object table, and `ptr_range` for
- * Triton's pointer-range test.  Filled by intj_intern_names; kept for the
- * module's lifetime. */
-static PyObject *intj_str_name; /* tl.dtype's, for the object table */
-static PyObject *intj_str_ptr_range;
-static PyObject *intj_int32_max; /* 2**31 - 1, what ptr_range() compares to */
 
 /* Reads torch's fields directly, with the compiler supplying their offsets.
  *
@@ -246,15 +241,6 @@ static inline void intj_note_param(const char *pname) {
   PyException_SetCause(raised, Py_NewRef(exc));
   PyException_SetContext(raised, exc); /* steals the reference */
   PyErr_SetRaisedException(raised);
-}
-
-/* Intern the names the object table and the pointer-range test look up.
- * Returns -1 with a python error set. */
-static inline int intj_intern_names(void) {
-  intj_str_name = PyUnicode_InternFromString("name");
-  intj_str_ptr_range = PyUnicode_InternFromString("ptr_range");
-  intj_int32_max = PyLong_FromLong(2147483647L);
-  return (intj_str_name && intj_str_ptr_range && intj_int32_max) ? 0 : -1;
 }
 
 /* hipModuleLaunchKernel and cuLaunchKernel take the same arguments in the same
@@ -433,16 +419,17 @@ static INTJ_ALWAYS_INLINE int intj_finish_tensor(const intj_torch_abi *abi,
  * reads ptr_range()'s answer, and returns 1; absent, returns 0.  The
  * comparison is Python's, as Triton's is, and so are its errors: they
  * propagate unwrapped.  Returns -1 with a python error set. */
-static inline int intj_ptr_range(PyObject *o, int64_t *storage_nbytes) {
+static inline int intj_ptr_range(const intj_torch *t, PyObject *o,
+                                 int64_t *storage_nbytes) {
   PyObject *probe;
-  int found = PyObject_GetOptionalAttr(o, intj_str_ptr_range, &probe);
+  int found = PyObject_GetOptionalAttr(o, t->ptr_range_name, &probe);
   if (found <= 0)
     return found;
   Py_DECREF(probe);
-  PyObject *range = PyObject_CallMethodNoArgs(o, intj_str_ptr_range);
+  PyObject *range = PyObject_CallMethodNoArgs(o, t->ptr_range_name);
   if (!range)
     return -1;
-  int within = PyObject_RichCompareBool(range, intj_int32_max, Py_LE);
+  int within = PyObject_RichCompareBool(range, t->int32_max, Py_LE);
   Py_DECREF(range);
   if (within < 0)
     return -1;
@@ -452,12 +439,11 @@ static inline int intj_ptr_range(PyObject *o, int64_t *storage_nbytes) {
 
 /* `o` is an exact torch.Tensor or nn.Parameter. */
 static INTJ_ALWAYS_INLINE int
-intj_decode_tensor_checked(const intj_torch_abi *abi, PyObject *o,
-                           int want_size, const char *pname,
-                           intj_decoded *out) {
+intj_decode_tensor_checked(const intj_torch *t, PyObject *o, int want_size,
+                           const char *pname, intj_decoded *out) {
   memset(out, 0, sizeof(*out));
   if (want_size == INTJ_WANT_PTR_RANGE) {
-    int found = intj_ptr_range(o, &out->storage_nbytes);
+    int found = intj_ptr_range(t, o, &out->storage_nbytes);
     if (INTJ_UNLIKELY(found < 0))
       return -1;
     want_size = !found;
@@ -468,7 +454,7 @@ intj_decode_tensor_checked(const intj_torch_abi *abi, PyObject *o,
     intj_note_param(pname);
     return -1;
   }
-  return intj_finish_tensor(abi, dtype, pname, out);
+  return intj_finish_tensor(&t->abi, dtype, pname, out);
 }
 
 static INTJ_ALWAYS_INLINE int intj_decode_argument(const intj_torch *t,
@@ -477,7 +463,7 @@ static INTJ_ALWAYS_INLINE int intj_decode_argument(const intj_torch *t,
                                                    intj_decoded *out) {
   if (!intj_is_tensor(t, o))
     return intj_decode_constexpr(o, pname, out);
-  return intj_decode_tensor_checked(&t->abi, o, want_size, pname, out);
+  return intj_decode_tensor_checked(t, o, want_size, pname, out);
 }
 
 /* What Triton's launcher refuses as an address, where it extracts a pointer
@@ -508,7 +494,7 @@ static INTJ_ALWAYS_INLINE int
 intj_decode_pointer_argument(const intj_torch *t, PyObject *o, int want_size,
                              const char *pname, intj_decoded *out) {
   if (intj_is_tensor(t, o))
-    return intj_decode_tensor_checked(&t->abi, o, want_size, pname, out);
+    return intj_decode_tensor_checked(t, o, want_size, pname, out);
   if (INTJ_UNLIKELY(intj_decode_constexpr(o, pname, out) != 0))
     return -1;
   return intj_check_address(out, pname);
@@ -610,14 +596,13 @@ typedef struct {
   PyObject *dtype_type; /* the interner's `dtype_type`; NULL: none */
 } intj_objtab;
 
-/* One launcher's state, behind intj_launcher.state: `_C_init` allocates and
- * fills it, ops->release frees it.  Hot fields first. */
+/* Per-launcher storage embedded in its extension module's C state. */
 struct intj_launcher_state {
-  void *st;          /* the module's intj_state */
   uint64_t cache[3]; /* opaque intj_cache storage, only ever accessed as one */
   /* Cold. */
   /* callable(value) -> id or None: this launcher's intern table */
   PyObject *intern;
+  PyObject *dtype_name;
   intj_rwlock lock; /* guards this launcher's cache, memos and intern writes */
   PyObject *grid_py;
   PyObject *grid_hidden;
@@ -789,7 +774,7 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
       goto hit;
     /* dtype_type: set by _C_init, dropped only by release */
     if (t->dtype_type && PyObject_TypeCheck(o, (PyTypeObject *)t->dtype_type)) {
-      key = PyObject_GetAttr(o, intj_str_name);
+      key = PyObject_GetAttr(o, bound->dtype_name);
       if (!key)
         return -1;
       if (PyUnicode_CheckExact(key))
