@@ -37,15 +37,16 @@ def _counting(values):
 
 def test_each_launcher_resolves_its_own_delayed():
     delayed, calls = _counting(_HOST)
-    base = make_launcher(store, delayed=delayed)
-    assert calls == [] and base.__self__.options.delayed is delayed
-    assert base.__self__.options.jit_func is store  # known before any call
-    children = [base.__self__.replace_delayed(delayed) for _ in range(2)]
-    assert all(child(0, 0, 1, 0, 4) is None for child in children)
+    launchers = [make_launcher(store, delayed=delayed) for _ in range(2)]
+    assert calls == []
+    for launch in launchers:
+        assert launch.__self__.options.delayed is delayed
+        assert launch.__self__.options.jit_func is store
+        assert launch(0, 0, 1, 0, 4) is None
+        options = launch.__self__.options
+        assert options.delayed is None
+        assert options.no_gpu is True
     assert calls == [1, 1]
-    options = children[0].__self__.options
-    assert options.delayed is None  # resolved by the build
-    assert options.no_gpu is True
 
 
 def test_decorator_form():
@@ -91,10 +92,10 @@ def test_a_failure_is_not_cached():
 @pytest.mark.parametrize("siblings", [False, True])
 def test_concurrent_first_calls_run_it_once_per_launcher(siblings):
     delayed, calls = _counting(_HOST)
-    base = make_launcher(store, delayed=delayed)
-    launchers = [
-        base.__self__.replace_delayed(delayed) if siblings else base for _ in range(8)
-    ]
+    if siblings:
+        launchers = [make_launcher(store, delayed=delayed) for _ in range(8)]
+    else:
+        launchers = [make_launcher(store, delayed=delayed)] * 8
     barrier, errors = threading.Barrier(8), []
 
     def worker(k):
@@ -139,7 +140,7 @@ def test_calling_itself_or_a_sibling_is_refused():
         return _HOST
 
     box["k"] = make_launcher(store, delayed=delayed)
-    box["sibling"] = box["k"].__self__.replace_delayed(delayed)
+    box["sibling"] = make_launcher(store, delayed=delayed)
     assert box["k"](0, 0, 1, 0, 4) is None
     # k() and k.check() refused; sibling.check() runs delayed again, where all three are refused
     assert len(seen) == 5 and all("while it was being built" in s for s in seen)
@@ -200,7 +201,7 @@ def test_a_cross_first_call_of_siblings_is_refused_not_deadlocked():
         return _HOST
 
     k1 = make_launcher(store, delayed=delayed)
-    k2 = k1.__self__.replace_delayed(delayed)
+    k2 = make_launcher(store, delayed=delayed)
 
     def run(launch, other):
         mine.other = other
@@ -220,7 +221,7 @@ def test_a_cross_first_call_of_siblings_is_refused_not_deadlocked():
     assert not any(t.is_alive() for t in threads), "deadlocked"
     assert errors == []
     assert len(seen) == 1 and "would deadlock" in seen[0]
-    assert k1.__self__._C_built and k2.__self__._C_built
+    assert k1.__self__.c_built and k2.__self__.c_built
 
 
 def test_a_build_checking_another_being_built_waits_for_it():
@@ -247,4 +248,4 @@ def test_a_build_checking_another_being_built_waits_for_it():
     building.wait(10)
     assert first(0, 0, 1, 0, 4) is None
     builder.join()
-    assert checked and other.__self__._C_built
+    assert checked and other.__self__.c_built

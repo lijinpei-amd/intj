@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from intj import DIV16, NEVER, RANGE32, Arg, make_launcher
+from intj import DIV16, NEVER, RANGE32, Param, make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
 
 
@@ -207,7 +207,7 @@ def test_grid_py_receives_baked_values():
         write_programs_baked,
         grid_py=grid,
         no_gpu=True,
-        annotations={"X": Arg(value=3)},
+        annotations={"X": Param(value=3)},
     )
     launch.__self__.build()  # the build sets the signature
     assert tuple(inspect.signature(launch).parameters) == (
@@ -324,10 +324,10 @@ def test_grid_cpp_reuses_baked_value_and_prepends_extra():
         grid_cpp=grid,
         no_gpu=True,
         annotations={
-            "out": Arg(
+            "out": Param(
                 type=tl.pointer_type(tl.int32), spec={DIV16: NEVER, RANGE32: NEVER}
             ),
-            "X": Arg(value=3),
+            "X": Param(value=3),
         },
     )
     launch.__self__.build()  # the build sets the signature

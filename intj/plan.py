@@ -17,11 +17,10 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _imports
 from .annotation import (
-    Arg,
+    Param,
     ResolvedParam,
     Spec,
     canonical_value,
-    check_signature,
     resolve_annotations,
 )
 from .kernel_view import kernel_view
@@ -35,7 +34,7 @@ from .compile_options import (
 from .errors import UnsupportedKernel
 from .options import MakeLauncherOptions
 from .render.build import require_cxx_toolchain
-from .render.key import Param
+from .render.key import Param as RenderParam
 from .specialization import KeyLayout, call_layout, key_layout
 
 if TYPE_CHECKING:
@@ -185,9 +184,9 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
             raise TypeError(f"intj: {name} must be None or a mapping keyed by str")
     if isinstance(option.annotations, Mapping):
         for name, arg in cast("Mapping[str, object]", option.annotations).items():
-            if type(arg) is not Arg:
+            if type(arg) is not Param:
                 raise TypeError(
-                    f"intj: annotations[{name!r}] must be an Arg, got {arg!r}"
+                    f"intj: annotations[{name!r}] must be a Param, got {arg!r}"
                 )
     spec_default: object = option.spec_default
     if type(spec_default) is not Spec:
@@ -264,11 +263,13 @@ def _checked_kernel(option: MakeLauncherOptions) -> JitFunction:
         # `@triton.jit` returned an InterpretedFunction, not a JITFunction,
         # with none of the attributes the analysis below needs
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
-    # before anything reads Triton's constexpr classification of the signature;
-    # a non-JIT callable is refused by `_check_kernel`
     if isinstance(kernel, _imports.JITFunction):
-        check_signature(kernel)
-        # what the dependency walk, the build and the compiler all read
+        for param in kernel.signature.parameters.values():
+            if issubclass(type(param.annotation), Param):
+                raise UnsupportedKernel(
+                    f"intj: parameter {param.name!r} has a Param in the kernel "
+                    f"signature. Use make_launcher(annotations={{{param.name!r}: Param(...)}})"
+                )
         kernel = kernel_view(kernel)
     return kernel
 
@@ -280,13 +281,13 @@ def _annotate(
 ) -> tuple[ResolvedParam, ...]:
     """Returns the kernel's merged annotations.
 
-    `baked_options` bake their parameters as `Arg(value=...)` would.
+    `baked_options` bake their parameters as `Param(value=...)` would.
     """
     annotations = option.annotations
     if baked_options:
         annotations = {
             **(annotations or {}),
-            **{n: Arg(value=v) for n, v in baked_options.items()},
+            **{n: Param(value=v) for n, v in baked_options.items()},
         }
     resolved = resolve_annotations(kernel, annotations, option.spec_default)
     for p in kernel.params:
@@ -354,7 +355,7 @@ def _mark_dynamic(
 def _grid(
     option: MakeLauncherOptions,
     resolved: tuple[ResolvedParam, ...],
-    numbered: tuple[Param, ...],
+    numbered: tuple[RenderParam, ...],
     dynamic: tuple[str, ...],
 ) -> Grid:
     """Returns the launcher's grid, `grid_cpp` compiled."""
@@ -392,7 +393,9 @@ def _warn_unverifiable(
         )
 
 
-def _launch_doc(params: Sequence[Param], grid: Grid, dynamic: Sequence[str]) -> bytes:
+def _launch_doc(
+    params: Sequence[RenderParam], grid: Grid, dynamic: Sequence[str]
+) -> bytes:
     """Returns the arguments and delimiter for the launcher's C doc string.
 
     Its controls (`device`, `stream`, grid) are renamed away from kernel names.

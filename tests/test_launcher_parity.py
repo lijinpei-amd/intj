@@ -20,7 +20,17 @@ import triton
 import triton.language as tl
 
 from intj import compile_options, compiler, launcher, make_launcher
-from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, Arg
+from intj import (
+    ASSUME,
+    DIV16,
+    NEVER,
+    ONE,
+    RANGE32,
+    Param,
+    POWER_OF_TWO_OR_ZERO,
+    PTR_RANGE,
+    RUNTIME,
+)
 from intj.launcher import module_of
 from knob_helpers import (
     needs_pointer_range,
@@ -99,7 +109,7 @@ def test_spec_key_is_never_coarser_than_triton(kernel):
         kernel.split("_")[0]
     ]
     extra = (
-        {"n": Arg(type=(tl.int32, tl.int64, tl.uint64))}
+        {"n": Param(type=(tl.int32, tl.int64, tl.uint64))}
         if kernel.endswith("_generic")
         else None
     )
@@ -232,7 +242,7 @@ def _triton_facts(jit_func, args):
 
 
 def _exactly(jit_func, name, held, **fields):
-    """`Arg` assuming `held` and NEVER for every other fact the parameter's type holds."""
+    """`Param` assuming `held` and NEVER for every other fact the parameter's type holds."""
     from intj.scalar_types import fact_applies, inferred_type
 
     param = jit_func.params[jit_func.arg_names.index(name)]
@@ -242,14 +252,16 @@ def _exactly(jit_func, name, held, **fields):
     holds = [
         f for f in (ONE, DIV16, RANGE32) if ty is None or fact_applies(ty, f.value)
     ]
-    return Arg(spec={f: ASSUME if f in held else NEVER for f in holds}, **fields)
+    return Param(spec={f: ASSUME if f in held else NEVER for f in holds}, **fields)
 
 
 def _parity_annotations(jit_func, facts):
     # RUNTIME, then the facts Triton gives x and s: assumed, assumed with every
     # other fact NEVER, or NEVER where it gives none
     yield None
-    yield {name: Arg(spec=dict.fromkeys(held, ASSUME)) for name, held in facts.items()}
+    yield {
+        name: Param(spec=dict.fromkeys(held, ASSUME)) for name, held in facts.items()
+    }
     yield {
         "f": _exactly(jit_func, "f", ()),
         **{name: _exactly(jit_func, name, held) for name, held in facts.items()},
@@ -311,7 +323,7 @@ def test_compiled_kernel_hash_matches_triton_launch(kernel, tmp_path, monkeypatc
     facts = _triton_facts(jit, args)
     annotated = make_launcher(
         jit,
-        annotations={n: Arg(spec=dict.fromkeys(f, ASSUME)) for n, f in facts.items()},
+        annotations={n: Param(spec=dict.fromkeys(f, ASSUME)) for n, f in facts.items()},
         return_compiled=True,
     )
     assert annotated(*_gpu_controls(), *args).hash == jit[(1,)](*args).hash
@@ -333,8 +345,8 @@ def _baked_annotations(jit_func, args):
     # bake s = args[2]: RUNTIME, then the facts Triton gives it, assumed alone
     # or with every other fact NEVER
     value, facts = args[2], _triton_facts(jit_func, args)["s"]
-    yield Arg(value=value)
-    yield Arg(value=value, spec=dict.fromkeys(facts, ASSUME))
+    yield Param(value=value)
+    yield Param(value=value, spec=dict.fromkeys(facts, ASSUME))
     yield _exactly(jit_func, "s", facts, value=value)
 
 
@@ -376,7 +388,7 @@ def test_baked_int_launches_like_triton(kernel, tmp_path, monkeypatch):
         actual = torch.zeros_like(expected)
         reference = jit[(1,)](expected, x, value, 1.5, 4)
         launch = make_launcher(
-            jit, annotations={"s": Arg(value=value)}, return_compiled=True
+            jit, annotations={"s": Param(value=value)}, return_compiled=True
         )
         compiled = launch(*_gpu_controls(), actual, x, 1.5, 4)
         torch.cuda.synchronize()
@@ -397,7 +409,7 @@ def test_exactly_compiles_only_its_facts(tmp_path, monkeypatch):
     from triton.compiler import ASTSource
 
     x = torch.zeros(4, dtype=torch.int32, device="cuda")
-    extra = {"p": Arg(type=tl.pointer_type(tl.int32))}
+    extra = {"p": Param(type=tl.pointer_type(tl.int32))}
 
     def compiled(spec, tensor):
         annotation = {"p": dataclasses.replace(extra["p"], spec=spec)}
@@ -416,7 +428,7 @@ def test_exactly_compiles_only_its_facts(tmp_path, monkeypatch):
 
 @needs_pointer_range
 def test_ptr_range_annotation_compiles_ptr_range():
-    """`Arg(ptr_range=True)` compiles the range `ptr_range()` reports.
+    """`Param(spec={PTR_RANGE: RUNTIME})` compiles the range `ptr_range()` reports.
 
     Off, the storage size decides, ptr_range() or not.
     """
@@ -431,7 +443,7 @@ def test_ptr_range_annotation_compiles_ptr_range():
     def ranged(on, tensor):
         launch = make_launcher(
             store_one,
-            annotations={"p": Arg(ptr_range=on)},
+            annotations={"p": Param(spec={PTR_RANGE if on else RANGE32: RUNTIME})},
             return_compiled=True,
         )
         attrs = launch(*_gpu_controls(), tensor).src.attrs
@@ -462,7 +474,7 @@ def test_ptr_range_miss_compiles_the_range_its_key_measured():
     x.ptr_range = ptr_range  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as Triton reads it
     launch = make_launcher(
         store_one,
-        annotations={"p": Arg(ptr_range=True)},
+        annotations={"p": Param(spec={PTR_RANGE: RUNTIME})},
         return_compiled=True,
     )
     missed = launch(*_gpu_controls(), x)
@@ -825,10 +837,10 @@ def test_annotated_cuda_compile_only():
     resolved = resolve_annotations(
         annotated_baked,
         {
-            "x": Arg(type=tl.float64, value=2.5),
-            "BLOCK": Arg(type=tl.int16, value=128),
-            "o": Arg(type=tl.pointer_type(tl.float64), spec={DIV16: ASSUME}),
-            "bias": Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            "x": Param(type=tl.float64, value=2.5),
+            "BLOCK": Param(type=tl.int16, value=128),
+            "o": Param(type=tl.pointer_type(tl.float64), spec={DIV16: ASSUME}),
+            "bias": Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
         },
     )
     params = call_layout(resolved)
@@ -847,53 +859,53 @@ def test_annotated_cuda_compile_only():
     "annotation,values,signature,output_dtype",
     [
         (
-            Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
             (1, 17, -31),
             "i32",
             torch.int64,
         ),
-        (Arg(type=tl.float64), (1.0 + 2**-40, -0.5), "fp64", torch.float64),
+        (Param(type=tl.float64), (1.0 + 2**-40, -0.5), "fp64", torch.float64),
         (
-            Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            Param(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
             (1, 17),
             "i32",
             torch.int64,
         ),
-        (Arg(), (1,), "constexpr", torch.int64),
+        (Param(), (1,), "constexpr", torch.int64),
         (
-            Arg(type=tl.int32, spec={ONE: ASSUME}),
+            Param(type=tl.int32, spec={ONE: ASSUME}),
             (1,),
             "constexpr",
             torch.int64,
         ),
         (
-            Arg(type=tl.int32, spec={DIV16: ASSUME}),
+            Param(type=tl.int32, spec={DIV16: ASSUME}),
             (16, 32),
             "i32",
             torch.int64,
         ),
-        (_OnConstexpr(Arg(type=tl.int8)), (-128, 127), "constexpr", torch.int64),
-        (_OnConstexpr(Arg(type=tl.uint16)), (0, 2**16 - 1), "constexpr", torch.int64),
+        (_OnConstexpr(Param(type=tl.int8)), (-128, 127), "constexpr", torch.int64),
+        (_OnConstexpr(Param(type=tl.uint16)), (0, 2**16 - 1), "constexpr", torch.int64),
         (
-            _OnConstexpr(Arg(type=tl.int32)),
+            _OnConstexpr(Param(type=tl.int32)),
             (-(2**31), 2**31 - 1),
             "constexpr",
             torch.int64,
         ),
         (
-            _OnConstexpr(Arg(type=tl.int64)),
+            _OnConstexpr(Param(type=tl.int64)),
             (-(2**63), 2**63 - 1),
             "constexpr",
             torch.int64,
         ),
         (
-            _OnConstexpr(Arg(type=tl.float64)),
+            _OnConstexpr(Param(type=tl.float64)),
             (1.0 + 2**-40, -1.5),
             "constexpr",
             torch.float64,
         ),
         (
-            _OnConstexpr(Arg(type=tl.int64, power_of_two_or_zero=True)),
+            _OnConstexpr(Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME})),
             (0, 1, -1, 2**32, -(2**32), -(2**63)),
             "constexpr",
             torch.int64,
@@ -938,7 +950,7 @@ def test_annotated_null_pointer_matches_triton(null):
     launcher = make_launcher(
         annotated_null,
         annotations={
-            "x": Arg(
+            "x": Param(
                 type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
             ),
         },
@@ -959,9 +971,9 @@ def test_annotated_tensor_matches_triton(specialize):
     launcher = make_launcher(
         scale,
         annotations={
-            "x": Arg(type=tl.pointer_type(tl.float64), spec=specialize),
-            "o": Arg(type=tl.pointer_type(tl.float64), spec=specialize),
-            "s": Arg(type=tl.float64),
+            "x": Param(type=tl.pointer_type(tl.float64), spec=specialize),
+            "o": Param(type=tl.pointer_type(tl.float64), spec=specialize),
+            "s": Param(type=tl.float64),
         },
         verify_annotation=True,
     )
@@ -991,9 +1003,9 @@ def test_annotated_baked_arguments_compile_without_jit_state(monkeypatch):
     launcher = make_launcher(
         annotated_baked,
         annotations={
-            "x": Arg(type=tl.float64, value=2.5),
-            "BLOCK": Arg(type=tl.int16, value=128),
-            "bias": Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            "x": Param(type=tl.float64, value=2.5),
+            "BLOCK": Param(type=tl.int16, value=128),
+            "bias": Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
         },
         verify_annotation=True,
     )
@@ -1005,30 +1017,35 @@ def test_annotated_baked_arguments_compile_without_jit_state(monkeypatch):
 @pytest.mark.parametrize(
     "annotation,values",
     [
-        (Arg(), (None, False, True, 0, 1, 16, 17, 2**31, 2**63, 1.0)),
+        (Param(), (None, False, True, 0, 1, 16, 17, 2**31, 2**63, 1.0)),
         (
-            Arg(type=(tl.int32, tl.int64, tl.uint64), spec={ONE: NEVER, DIV16: NEVER}),
+            Param(
+                type=(tl.int32, tl.int64, tl.uint64), spec={ONE: NEVER, DIV16: NEVER}
+            ),
             (1, 2**31, 2**63),
         ),
-        (Arg(type=tl.int32), (1, 16, 17)),
-        (Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), (1, 16, 17)),
-        (Arg(type=tl.int32, spec={DIV16: ASSUME}), (16, 32)),
-        (Arg(type=tl.int32, spec={ONE: ASSUME}), (1,)),
-        (Arg(type=tl.int32, spec={ONE: NEVER, DIV16: ASSUME}), (16, 32)),
-        (Arg(spec={ONE: ASSUME, DIV16: NEVER, RANGE32: NEVER}), (1, 1.0, None)),
+        (Param(type=tl.int32), (1, 16, 17)),
+        (Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), (1, 16, 17)),
+        (Param(type=tl.int32, spec={DIV16: ASSUME}), (16, 32)),
+        (Param(type=tl.int32, spec={ONE: ASSUME}), (1,)),
+        (Param(type=tl.int32, spec={ONE: NEVER, DIV16: ASSUME}), (16, 32)),
+        (Param(spec={ONE: ASSUME, DIV16: NEVER, RANGE32: NEVER}), (1, 1.0, None)),
         (
-            Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            Param(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
             (None, False, True, 0, 1, 16, 17, 2**63),
         ),
-        (_OnConstexpr(Arg()), (None, False, True, 0, 1, 0.0, -0.0, 1.0, 2**31, 2**63)),
-        (_OnConstexpr(Arg(type=(tl.int8, tl.int64))), (-128, 127, 128, 2**32)),
-        (_OnConstexpr(Arg(type=(tl.int8, tl.uint8))), (-128, 0, 127, 128, 255)),
         (
-            _OnConstexpr(Arg(type=(tl.int1, tl.int32, tl.float64))),
+            _OnConstexpr(Param()),
+            (None, False, True, 0, 1, 0.0, -0.0, 1.0, 2**31, 2**63),
+        ),
+        (_OnConstexpr(Param(type=(tl.int8, tl.int64))), (-128, 127, 128, 2**32)),
+        (_OnConstexpr(Param(type=(tl.int8, tl.uint8))), (-128, 0, 127, 128, 255)),
+        (
+            _OnConstexpr(Param(type=(tl.int1, tl.int32, tl.float64))),
             (False, 0, 0.0, True, 1, 1.0),
         ),
         (
-            _OnConstexpr(Arg(type=tl.int64, power_of_two_or_zero=True)),
+            _OnConstexpr(Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME})),
             (0, 1, -1, 2, -2, 2**32, -(2**32)),
         ),
     ],
@@ -1082,7 +1099,7 @@ def test_annotated_pointer_spec_key_is_never_coarser_than_triton(
 
     base = torch.empty(16, device="cuda")
     large = torch.empty(2**29 + 8, device="cuda")
-    extra = {"x": Arg(type=tl.pointer_type(tl.float32), spec=specialize)}
+    extra = {"x": Param(type=tl.pointer_type(tl.float32), spec=specialize)}
     params = call_layout(resolve_annotations(pointer_kernel, extra))
     backend = make_backend(current_target())
     launch = make_launcher(
@@ -1122,7 +1139,7 @@ def test_annotated_cold_invariant_checks_final_compiler_input(
         return types.SimpleNamespace(metadata=md, src=src, function=0)
 
     monkeypatch.setattr(compiler, "triton_load", fake_load)
-    params = call_layout(resolve_annotations(power_kernel, {"N": Arg()}))
+    params = call_layout(resolve_annotations(power_kernel, {"N": Param()}))
     state = KernelCompiler(
         power_kernel, {}, compile_options.live_knobs(), params=params
     )

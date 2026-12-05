@@ -6,7 +6,7 @@ import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypedDict
 
-from .annotation import Arg, Spec
+from .annotation import Param, Spec
 
 
 @dataclasses.dataclass(frozen=True)
@@ -29,7 +29,7 @@ class MakeLauncherOptions:
     grid_arg_num: int | None = None
     grid_cpp: object | None = None
     grid_py: Callable[[dict[str, object]], object] | None = None
-    annotations: Mapping[str, Arg] | None = None
+    annotations: Mapping[str, Param] | None = None
     spec_default: Spec = Spec.RUNTIME
     no_gpu: bool = False
     verify_annotation: bool = False
@@ -60,7 +60,7 @@ class MakeLauncherKwargs(TypedDict, total=False):
     grid_arg_num: int | None
     grid_cpp: object | None
     grid_py: Callable[[dict[str, object]], object] | None
-    annotations: Mapping[str, Arg] | None
+    annotations: Mapping[str, Param] | None
     spec_default: Spec
     no_gpu: bool
     verify_annotation: bool

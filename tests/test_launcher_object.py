@@ -1,7 +1,6 @@
 # pyright: standard
 """The launcher object: decoration records options; check() and the option edits."""
 
-import dataclasses
 import gc
 import subprocess
 import sys
@@ -17,7 +16,7 @@ import triton
 import triton.language as tl
 
 from intj import MakeLauncherOptions, compiler, make_launcher
-from intj import Arg
+from intj import Param
 from intj.launcher import LauncherState, UnsupportedKernel
 from intj.options import OPTION_FIELDS, MakeLauncherKwargs
 
@@ -97,8 +96,8 @@ def test_compile_state_is_published_only_after_initialization(monkeypatch):
         h.build()
     gc.collect()
     assert states[0]() is None
-    assert not hasattr(h, "_compile_state") and not h._C_built
-    assert h._C_module is None
+    assert not hasattr(h, "_compile_state") and not h.c_built
+    assert h.c_module is None
     monkeypatch.undo()
     h.build()
     assert type(h._compile_state) is compiler.KernelCompiler
@@ -152,7 +151,7 @@ def test_tuner_wrapped_kernels_are_refused_at_check(wrap):
             match="@triton.autotune and @triton.heuristics are not supported",
         ):
             run()
-    assert not launch.__self__._C_built
+    assert not launch.__self__.c_built
 
 
 def test_decoration_imports_no_torch(kern_dir):
@@ -184,9 +183,8 @@ def test_each_launcher_checks_its_own_options(monkeypatch):
     monkeypatch.setattr(
         launcher, "build_plan", lambda o: calls.append(o.ndebug) or real(o)
     )
-    base = make_launcher(store, **_HOST)
-    for k in (base, base.__self__.replace_delayed(_second)):
-        k.__self__.check()
+    make_launcher(store, **_HOST).__self__.check()
+    make_launcher(store, delayed=lambda: {"ndebug": False}, **_HOST).__self__.check()
     assert calls == [True, False]
 
 
@@ -222,12 +220,12 @@ def test_kwargs_typeddict_matches_the_dataclass():
 
 
 def test_decoration_snapshots_mutable_arguments():
-    annotations: dict[str, Arg] = {}
+    annotations: dict[str, Param] = {}
     dynamic = []
     launch = make_launcher(
         store, annotations=annotations, dynamic_options=dynamic, **_HOST
     )
-    annotations["n"] = Arg(value=5)  # would bake n, dropping it from the call
+    annotations["n"] = Param(value=5)  # would bake n, dropping it from the call
     dynamic.append("num_warps")  # would be refused: no_gpu compiles nothing
     assert launch(0, 0, 1, 0, 4) is None
     option = _option(launch)
@@ -276,71 +274,18 @@ def test_option_holds_delayed_outside_option_fields():
     assert "delayed" not in MakeLauncherKwargs.__annotations__
 
 
-def _first():
-    return {"verify_annotation": True}
-
-
-def _second():
-    return {"ndebug": False}
-
-
-_EDITS = [
-    ("replace_delayed", (_second,), {}),
-    ("replace_delayed", (None,), {}),
-    ("chain_delayed", (_second,), {}),
-    ("resolve_delayed", (), {}),
-]
-
-
-def _edit_base():
-    return make_launcher(store, delayed=_first, **_HOST)
-
-
-def _comparable(option):
-    # a chained delayed is a fresh closure each time: compare what it returns
-    delayed = option.delayed
-    return dataclasses.replace(option, delayed=None), (
-        None if delayed is None else delayed()
-    )
-
-
-@pytest.mark.parametrize("name, args, kwargs", _EDITS)
-def test_in_place_and_copying_edits_agree(name, args, kwargs):
-    base = _edit_base()
+def test_resolve_delayed_copies_or_updates_in_place():
+    base = make_launcher(store, delayed=lambda: _HOST)
     before = _option(base)
-    copy = getattr(base.__self__, name)(*args, **kwargs)
-    assert _option(base) == before  # the copying form leaves it alone
-    in_place = _edit_base()
-    assert getattr(in_place.__self__, "_" + name)(*args, **kwargs) is None
-    assert _comparable(_option(copy)) == _comparable(_option(in_place))
+    copy = base.__self__.resolve_delayed()
+    assert _option(base) == before
+    assert copy.__self__.c_module is None
+    resolved = _option(copy)
+    assert resolved.delayed is None and resolved.no_gpu is True
 
-
-@pytest.mark.parametrize("name, args, kwargs", _EDITS)
-def test_in_place_edits_refused_once_built_allowed_after_check(name, args, kwargs):
-    checked = _edit_base()
-    checked.__self__.check()
-    getattr(checked.__self__, "_" + name)(*args, **kwargs)  # check() fixes nothing
-    built = _edit_base()
-    built.__self__.build()
-    if name == "resolve_delayed":
-        built.__self__._resolve_delayed()  # nothing left to resolve: a no-op
-        return
-    with pytest.raises(RuntimeError, match="options are fixed"):
-        getattr(built.__self__, "_" + name)(*args, **kwargs)
-    copy = getattr(built.__self__, name)(*args, **kwargs)
-    assert copy.__self__._C_module is None  # the copy is unbuilt
-
-
-def test_resolve_and_chain_delayed():
-    k = make_launcher(store, delayed=lambda: _HOST)
-    resolved = k.__self__.resolve_delayed()
-    assert _option(resolved).delayed is None and _option(resolved).no_gpu is True
-    assert _option(k).delayed is not None
-    chained = k.__self__.chain_delayed(lambda: {"no_gpu": False, "ndebug": False})
-    assert _option(chained.__self__.resolve_delayed()).no_gpu is False  # later wins
-    plain = make_launcher(store)
-    assert _option(plain.__self__.chain_delayed(_first)).delayed is _first
-    assert _option(k.__self__.replace_delayed(None)).delayed is None
+    base.__self__.check()
+    assert base.__self__._resolve_delayed() is None
+    assert _option(base) == resolved
 
 
 def test_resolve_delayed_racing_the_first_call_does_nothing():
@@ -377,67 +322,6 @@ def test_resolve_delayed_still_raises_when_delayed_does_while_unbuilt():
     with pytest.raises(RuntimeError, match="from delayed"):
         k.__self__._resolve_delayed()
     assert _option(k).delayed is delayed
-
-
-def test_delayed_editors_refuse_non_callables():
-    k = make_launcher(store, **_HOST)
-    with pytest.raises(TypeError, match="callable"):
-        k.__self__.replace_delayed(7)  # pyright: ignore[reportArgumentType]
-    with pytest.raises(TypeError, match="callable"):
-        k.__self__.chain_delayed(None)  # pyright: ignore[reportArgumentType]
-
-
-def test_chain_delayed_validates_each_function():
-    k = make_launcher(store, delayed=lambda: [("no_gpu", True)])  # pyright: ignore[reportArgumentType]
-    chained = k.__self__.chain_delayed(lambda: _HOST)
-    with pytest.raises(TypeError, match="must return a mapping"):
-        chained.__self__.check()
-
-
-def test_concurrent_in_place_edits_both_land():
-    k = make_launcher(store, **_HOST)
-    barrier, ran = threading.Barrier(2), []
-
-    def chain(name):
-        barrier.wait()
-        for i in range(50):
-            k.__self__._chain_delayed(lambda tag=(name, i): ran.append(tag) or {})
-
-    threads = [threading.Thread(target=chain, args=(n,)) for n in ("a", "b")]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    delayed = _option(k).delayed
-    assert delayed is not None
-    delayed()
-    assert len(ran) == 100
-
-
-def test_in_place_edit_racing_the_first_call():
-    started = threading.Event()
-
-    def delayed():
-        started.set()
-        time.sleep(0.2)  # the other thread's edit waits on the build lock
-        return _HOST
-
-    k = make_launcher(store, delayed=delayed)
-    errors = []
-
-    def edit():
-        started.wait()
-        try:
-            k.__self__._chain_delayed(_second)
-        except RuntimeError as error:
-            errors.append(str(error))
-
-    t = threading.Thread(target=edit)
-    t.start()
-    assert k(0, 0, 1, 0, 4) is None
-    t.join()
-    assert len(errors) == 1 and "options are fixed" in errors[0]
-    assert _option(k).ndebug is True  # what the module was built from
 
 
 def test_check_names_a_missing_cxx_compiler(monkeypatch):

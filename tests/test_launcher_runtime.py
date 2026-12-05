@@ -24,7 +24,7 @@ import triton.language as tl
 import intj
 import intj.backend
 from intj import compile_options, compiler, launcher, make_launcher
-from intj import Arg
+from intj import Param
 from intj.launcher import (
     UnsupportedKernel,
     module_of,
@@ -388,7 +388,7 @@ def test_build_refuses_where_cpp_extension_cannot_import(tmp_path, monkeypatch):
     launch.__self__.check()
     with pytest.raises(UnsupportedKernel, match="cpp_extension"):
         launch(0, 0, (1,), 0, 1)
-    assert launch.__self__._C_module is None
+    assert launch.__self__.c_module is None
 
 
 def test_module_on_disk_loads_without_asking_cpp_extension(tmp_path, monkeypatch):
@@ -923,7 +923,7 @@ def test_constexpr_option_parameter_feeds_the_option(declared):
 def test_baked_constexpr_option_parameter_feeds_its_value():
     launch = make_launcher(
         warps_store,
-        annotations={"num_warps": Arg(value=8)},
+        annotations={"num_warps": Param(value=8)},
         return_compiled=True,
     )
     o = torch.zeros(64, device="cuda", dtype=torch.int32)
@@ -964,21 +964,21 @@ def test_constexpr_that_is_no_compile_option_is_refused_as_one(given):
         (
             {
                 "options": {"num_warps": 8},
-                "annotations": {"num_warps": Arg(value=4)},
+                "annotations": {"num_warps": Param(value=4)},
             },
             r"options \['num_warps'\] also named in annotations",
         ),
         (
             {
                 "dynamic_options": ("num_warps",),
-                "annotations": {"num_warps": Arg(value=4)},
+                "annotations": {"num_warps": Param(value=4)},
             },
             "'num_warps' is also baked",
         ),
         (
             {
                 "dynamic_options": ("num_warps",),
-                "annotations": {"num_warps": Arg(type=tl.int32)},
+                "annotations": {"num_warps": Param(type=tl.int32)},
             },
             "'num_warps' takes no annotation",
         ),

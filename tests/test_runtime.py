@@ -509,7 +509,7 @@ def test_spec_key_buckets(built, launch):
     x = torch.zeros(64)
 
     def key(*args):
-        return launch.__self__._C_spec_key(0, *args)[0]
+        return launch.__self__._c_spec_key(0, *args)[0]
 
     ints = [key(x, v, 0, 0.0, False, 64) for v in (17, 16, 2**31, 2**63, 1)]
     assert len(set(ints)) == len(ints)
@@ -918,11 +918,11 @@ def test_first_call_builds_and_swaps_for_old_references(built, stub_module):
     function = ctypes.pythonapi.PyCFunction_GetFunction
     function.argtypes, function.restype = [ctypes.py_object], ctypes.c_void_p
     shim = function(launch)
-    assert launch.__self__._C_module is None and builds == []
+    assert launch.__self__.c_module is None and builds == []
     args = _args()
     assert launch(*args) is None
     assert builds == [1] and function(before) != shim
-    assert launch.__self__._C_module is module and launch.__self__._C_build() is module
+    assert launch.__self__.c_module is module and launch.__self__._c_build() is module
     a, b, c, d, e, f, g, h, i = args
 
     def call():
@@ -1052,10 +1052,10 @@ def test_a_failure_after_init_unpublishes_and_the_next_call_retries(
     with pytest.raises(KeyboardInterrupt if failure == "raises" else TypeError):
         launch(*_args())
     h = launch.__self__
-    assert not h._C_built and h._C_module is None
+    assert not h.c_built and h.c_module is None
     assert interners[0]() is None  # the published state block was released
     assert launch(*_args()) is None and len(interners) == 2
-    assert h._C_module is module
+    assert h.c_module is module
 
 
 def test_a_build_waits_on_another_launchers_lock_outside_a_cycle(stub_module):
@@ -1068,10 +1068,10 @@ def test_a_build_waits_on_another_launchers_lock_outside_a_cycle(stub_module):
         held.set()
         time.sleep(0.1)  # the main thread reaches `second` meanwhile
 
-    holder = threading.Thread(target=second._C_locked, args=(hold_second,))
+    holder = threading.Thread(target=second._c_locked, args=(hold_second,))
     holder.start()
     held.wait()
-    assert first._C_locked(lambda: second._C_locked(lambda: 7)) == 7
+    assert first._c_locked(lambda: second._c_locked(lambda: 7)) == 7
     holder.join()
 
 
@@ -1088,10 +1088,10 @@ def test_a_wait_cycle_between_build_locks_is_refused_once(stub_module):
     def run(mine, other):
         def cross():
             both_hold.wait()
-            return other._C_locked(lambda: mine._C_options)
+            return other._c_locked(lambda: mine.c_options)
 
         try:
-            results.append(mine._C_locked(cross))
+            results.append(mine._c_locked(cross))
         except RuntimeError as error:
             errors.append(str(error))
 
@@ -1129,7 +1129,7 @@ def test_unbuilt_and_built_launchers_are_collected(built, stub_module, subclass)
                     _compile_state(built[2]),
                     _interner(),
                 ),
-                header._C_options,
+                header.c_options,
             )
 
         # The options hold the owner before and after the build, forming a cycle.
@@ -1190,7 +1190,7 @@ def test_str_constexpr_keys_by_value(built, stub_module):
     x = torch.zeros(4)
 
     def key(value):
-        return launch.__self__._C_spec_key(0, x, 5, -7, 1.5, True, value)[0]
+        return launch.__self__._c_spec_key(0, x, 5, -7, 1.5, True, value)[0]
 
     assert key("act") == key("".join(["a", "c", "t"])) != key("other")
     assert key(0) != key("act")  # an int never shares an object's code
@@ -1263,13 +1263,13 @@ def test_launcher_subclass_fields_survive_build_and_are_collected(
     assert launch(*args) is None
     assert driver.calls() == calls + 2 and len(compiles) == misses + 1
     assert launch.__self__.extra is owner
-    assert launch.__self__._C_module is module
+    assert launch.__self__.c_module is module
     with pytest.raises(TypeError, match="unbuilt launcher"):
         module._C_init(launch.__self__, _interner())
     unbuilt = stub_module._C_new_launcher(cls, None)
     with pytest.raises(RuntimeError, match="module already has a launcher"):
         module._C_init(unbuilt.__self__, _interner())
-    assert unbuilt.__self__._C_module is None
+    assert unbuilt.__self__.c_module is None
     del owner, launch
     gc.collect()
     assert ref() is None
@@ -1302,28 +1302,28 @@ def test_init_rejects_a_launcher_from_another_stub(built, tmp_path):
     launch = other._C_new_launcher(cls, None)
     with pytest.raises(TypeError, match="unbuilt launcher"):
         module._C_init(launch.__self__, _interner())
-    assert launch.__self__._C_module is None
+    assert launch.__self__.c_module is None
 
 
 def test_locked_runs_python_under_the_build_lock(stub_module):
     launch = _new_launcher(stub_module, "before", print)
     h = launch.__self__
-    assert (h._C_options, h._C_module, h._C_built, launch.__text_signature__) == (
+    assert (h.c_options, h.c_module, h.c_built, launch.__text_signature__) == (
         "before",
         None,
         False,
         None,
     )
     with pytest.raises(RuntimeError, match="build lock"):
-        h._C_set_options("unlocked")
-    assert h._C_locked(lambda: h._C_set_options(h._C_options + "!")) is None
-    assert h._C_options == "before!"
+        h._c_set_options("unlocked")
+    assert h._c_locked(lambda: h._c_set_options(h.c_options + "!")) is None
+    assert h.c_options == "before!"
     with pytest.raises(KeyError):
-        h._C_locked(lambda: {}["x"])  # fn's error, and the lock released
-    assert h._C_locked(lambda: 7) == 7
+        h._c_locked(lambda: {}["x"])  # fn's error, and the lock released
+    assert h._c_locked(lambda: 7) == 7
     with pytest.raises(RuntimeError, match="while it was being built"):
-        h._C_locked(lambda: h._C_locked(print))  # no re-entry
-    assert h._C_options == "before!"
+        h._c_locked(lambda: h._c_locked(print))  # no re-entry
+    assert h.c_options == "before!"
 
 
 def test_build_body_must_return_entry_options_and_doc(stub_module):
@@ -1336,11 +1336,11 @@ def test_build_body_must_return_entry_options_and_doc(stub_module):
         launch = _new_launcher(stub_module, "before", lambda h, r=result: r)
         with pytest.raises(error):
             launch()
-        assert launch.__self__._C_options == "before"  # nothing published
+        assert launch.__self__.c_options == "before"  # nothing published
     bare = stub_module._C_new_launcher(stub_module._CLauncherState, "before")
     with pytest.raises(AttributeError, match="_build_body"):
         bare()
-    assert not bare.__self__._C_built
+    assert not bare.__self__.c_built
 
 
 def test_build_publishes_options_and_signature_and_refuses_edits(built, stub_module):
@@ -1357,11 +1357,11 @@ def test_build_publishes_options_and_signature_and_refuses_edits(built, stub_mod
     h = launch.__self__
     assert launch.__text_signature__ is None
     launch(*_args())
-    assert h._C_options == "resolved" and launch.__text_signature__ == "(a, /)"
-    assert h._C_built
+    assert h.c_options == "resolved" and launch.__text_signature__ == "(a, /)"
+    assert h.c_built
     with pytest.raises(RuntimeError, match="fixed"):
-        h._C_locked(lambda: h._C_set_options("again"))
-    assert h._C_options == "resolved"
+        h._c_locked(lambda: h._c_set_options("again"))
+    assert h.c_options == "resolved"
 
 
 def test_options_reads_race_edits_safely(stub_module):
@@ -1371,19 +1371,19 @@ def test_options_reads_race_edits_safely(stub_module):
     def read():
         while not stop.is_set():
             for k in launchers:
-                seen.add(k.__self__._C_options)
+                seen.add(k.__self__.c_options)
 
     readers = [threading.Thread(target=read) for _ in range(4)]
     for t in readers:
         t.start()
     for k in launchers:
         h = k.__self__
-        h._C_locked(lambda: h._C_set_options("after"))
+        h._c_locked(lambda: h._c_set_options("after"))
     stop.set()
     for t in readers:
         t.join()
     assert seen <= {"before", "after"}
-    assert all(k.__self__._C_options == "after" for k in launchers)
+    assert all(k.__self__.c_options == "after" for k in launchers)
 
 
 def test_miss_gets_the_device_then_the_arguments(built, stub_module):

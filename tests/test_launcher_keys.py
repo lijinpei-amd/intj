@@ -29,7 +29,15 @@ import triton.language as tl
 import intj
 import intj.backend
 from intj import make_launcher
-from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, Arg
+from intj import (
+    ASSUME,
+    DIV16,
+    NEVER,
+    ONE,
+    RANGE32,
+    Param,
+    POWER_OF_TWO_OR_ZERO,
+)
 from intj.launcher import (
     UnsupportedKernel,
     module_of,
@@ -114,33 +122,35 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
     "annotation,groups,field",
     [
         pytest.param(
-            Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            Param(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
             ((2, 3), (2**31, 2**31 + 1), (2**63, 2**63 + 1)),
             "signature",
             id="ordinary-descriptor",
         ),
-        pytest.param(Arg(type=tl.int32), ((1, 1), (2, 3)), "signature", id="equal-one"),
         pytest.param(
-            Arg(type=tl.int32),
+            Param(type=tl.int32), ((1, 1), (2, 3)), "signature", id="equal-one"
+        ),
+        pytest.param(
+            Param(type=tl.int32),
             ((16, 32), (17, 33)),
             "attrs",
             id="scalar-alignment",
         ),
         pytest.param(
-            _OnConstexpr(Arg()),
+            _OnConstexpr(Param()),
             ((False, False), (0, 0), (0.0, 0.0)),
             "constants",
             id="constexpr-descriptor",
         ),
         pytest.param(
-            _OnConstexpr(Arg(type=tl.float64)),
+            _OnConstexpr(Param(type=tl.float64)),
             ((0.0, 0.0), (-0.0, -0.0)),
             "constants",
             id="float64-sign",
         ),
         *[
             pytest.param(
-                _OnConstexpr(Arg(type=getattr(tl, f"int{width}"))),
+                _OnConstexpr(Param(type=getattr(tl, f"int{width}"))),
                 ((1, 1), (2, 2)),
                 "constants",
                 id=f"payload-{width}",
@@ -148,7 +158,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
             for width in (8, 16, 32, 64)
         ],
         pytest.param(
-            _OnConstexpr(Arg(type=tl.int64, power_of_two_or_zero=True)),
+            _OnConstexpr(Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME})),
             ((0, 0), (1, 1), (-1, -1), (2, 2)),
             "constants",
             id="power-payload",
@@ -219,7 +229,7 @@ def test_runtime_pointer_compiler_input_invariant(
         groups = ((base, base[4:]), (large[:4], large[4:8]))
         field = "attrs"
     test_runtime_compiler_input_invariant(
-        tmp_path, pointer_kernel, render_keys, False, Arg(), groups, field
+        tmp_path, pointer_kernel, render_keys, False, Param(), groups, field
     )
 
 
@@ -247,10 +257,10 @@ def _attrs_for_backend(attrs, no_gpu):
 @pytest.mark.parametrize(
     "annotation,values,signature,constants,attrs",
     [
-        (Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), (7, 9), "i32", (), ()),
-        (Arg(type=tl.float64), (1.25, 2.5), "fp64", (), ()),
+        (Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), (7, 9), "i32", (), ()),
+        (Param(type=tl.float64), (1.25, 2.5), "fp64", (), ()),
         (
-            Arg(
+            Param(
                 type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME, RANGE32: ASSUME}
             ),
             (None, 0),
@@ -259,7 +269,7 @@ def _attrs_for_backend(attrs, no_gpu):
             (((0,), (("tt.divisibility", 16), ("tt.pointer_range", 32))),),
         ),
         (
-            _OnConstexpr(Arg(type=None)),
+            _OnConstexpr(Param(type=None)),
             (None, None),
             "constexpr",
             (((0,), ("none",)),),
@@ -470,7 +480,7 @@ def test_one_word_map_survives_rehash():
     launch = make_launcher(
         keyed_store,
         no_gpu=True,
-        annotations={"K": Arg(type=tl.int8)},
+        annotations={"K": Param(type=tl.int8)},
     )
     so = pathlib.Path(str(module_of(launch).__file__))
     stem = so.name.split(".")[0]
@@ -589,7 +599,8 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
     spec.loader.exec_module(kernel)
 
     annotation = {
-        f"C{bits}": intj.Arg(type=getattr(tl, f"int{bits}")) for bits in (64, 32, 16, 8)
+        f"C{bits}": intj.Param(type=getattr(tl, f"int{bits}"))
+        for bits in (64, 32, 16, 8)
     }
     launch = make_launcher(kernel.k, annotations=annotation)
     module = module_of(launch)

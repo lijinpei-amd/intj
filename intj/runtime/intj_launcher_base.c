@@ -4,7 +4,7 @@
  * subclass's `_build_body` renders and loads the module, whose `_C_init`
  * binds the module's C state to the launcher and returns its entry; the
  * shim swaps def.ml_meth to that entry.  The rest of the Python side runs
- * under the same build lock through `_C_locked`.  CPython reads
+ * under the same build lock through `_c_locked`.  CPython reads
  * m_ml->ml_meth on every call (tests/test_runtime.py pins it in every CI cell),
  * so references taken before the build reach the entry as well. */
 #define PY_SSIZE_T_CLEAN
@@ -196,9 +196,9 @@ static PyObject *intj_launcher_base_call(PyObject *self, PyObject *const *args,
   return ((intj_fast_fn)(void (*)(void))entry)(self, args, nargs);
 }
 
-/* _C_locked(fn): fn() under the build lock, the one a first call builds
+/* _c_locked(fn): fn() under the build lock, the one a first call builds
  * under; fn's result or error.  The lock refuses fn reaching this launcher's
- * own _C_locked or first call.  fn's result is released after the unlock, so
+ * own _c_locked or first call.  fn's result is released after the unlock, so
  * returning what it replaced keeps finalizers outside the lock. */
 static PyObject *intj_launcher_base_locked(PyObject *self, PyObject *fn) {
   intj_launcher *h = (intj_launcher *)self;
@@ -245,7 +245,7 @@ static PyObject *intj_launcher_base_spec_key(PyObject *self,
   return h->ops->spec_key(state, args, nargs);
 }
 
-/* _C_set_options(options): only from inside _C_locked on this thread, so
+/* _c_set_options(options): only from inside _c_locked on this thread, so
  * edits and a first call are ordered; refused once built. */
 static PyObject *intj_launcher_base_set_options(PyObject *self,
                                                 PyObject *options) {
@@ -253,8 +253,8 @@ static PyObject *intj_launcher_base_set_options(PyObject *self,
   if (__atomic_load_n(&h->build_thread, __ATOMIC_RELAXED) !=
       PyThread_get_thread_ident()) {
     PyErr_SetString(PyExc_RuntimeError,
-                    "intj: _C_set_options needs this launcher's build lock "
-                    "(_C_locked)");
+                    "intj: _c_set_options needs this launcher's build lock "
+                    "(_c_locked)");
     return NULL;
   }
   if (__atomic_load_n(&h->def.ml_meth, __ATOMIC_ACQUIRE) != INTJ_SHIM) {
@@ -268,11 +268,11 @@ static PyObject *intj_launcher_base_set_options(PyObject *self,
   old = h->options;
   h->options = options;
   Py_END_CRITICAL_SECTION();
-  Py_XDECREF(old); /* _C_locked's fn holds it, to drop after the unlock */
+  Py_XDECREF(old); /* _c_locked's fn holds it, to drop after the unlock */
   Py_RETURN_NONE;
 }
 
-/* _C_built: whether the first call has swapped the entry in. */
+/* c_built: whether the first call has swapped the entry in. */
 static PyObject *intj_launcher_base_built(PyObject *self, void *closure) {
   (void)closure;
   intj_launcher *h = (intj_launcher *)self;
@@ -336,23 +336,22 @@ static PyObject *intj_launcher_base_new(PyTypeObject *type, PyObject *args,
   return NULL;
 }
 
-/* `_C_` marks every attribute and method this type defines;
- * intj.launcher.LauncherState exposes the public ones as `options`, `build()` and
- * `spec_key()`, and runs `check()` and its `_foo` edits under `_C_locked`.  It defines `_build_body`, which the first call runs. */
+/* The native properties use `c_` and the methods use `_c_`. LauncherState
+ * runs `check()` and `_resolve_delayed()` under `_c_locked`. */
 static PyGetSetDef intj_launcher_base_getset[] = {
-    {(char *)"_C_options", intj_launcher_base_member, NULL, NULL,
+    {(char *)"c_options", intj_launcher_base_member, NULL, NULL,
      INTJ_MEMBER(options)},
-    {(char *)"_C_module", intj_launcher_base_member, NULL, NULL,
+    {(char *)"c_module", intj_launcher_base_member, NULL, NULL,
      INTJ_MEMBER(module)},
-    {(char *)"_C_built", intj_launcher_base_built, NULL, NULL, NULL},
+    {(char *)"c_built", intj_launcher_base_built, NULL, NULL, NULL},
     {NULL, NULL, NULL, NULL, NULL}};
 
 static PyMethodDef intj_launcher_base_type_methods[] = {
-    {"_C_build", intj_launcher_base_build_method, METH_NOARGS, NULL},
-    {"_C_spec_key", (PyCFunction)(void (*)(void))intj_launcher_base_spec_key,
+    {"_c_build", intj_launcher_base_build_method, METH_NOARGS, NULL},
+    {"_c_spec_key", (PyCFunction)(void (*)(void))intj_launcher_base_spec_key,
      METH_FASTCALL, NULL},
-    {"_C_locked", intj_launcher_base_locked, METH_O, NULL},
-    {"_C_set_options", intj_launcher_base_set_options, METH_O, NULL},
+    {"_c_locked", intj_launcher_base_locked, METH_O, NULL},
+    {"_c_set_options", intj_launcher_base_set_options, METH_O, NULL},
     {NULL, NULL, 0, NULL}};
 
 static PyType_Slot intj_launcher_base_slots[] = {

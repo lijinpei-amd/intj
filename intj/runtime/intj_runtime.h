@@ -406,7 +406,7 @@ static INTJ_ALWAYS_INLINE int intj_finish_tensor(const intj_torch_abi *abi,
   return 0;
 }
 
-/* `want_size` for a parameter annotated `Arg(ptr_range=True)`: Triton's
+/* `want_size` for a parameter annotated with PTR_RANGE: Triton's
  * pointer-range test replaces the storage size.  `hasattr(o, "ptr_range")`
  * first; when it holds, `o.ptr_range() <= 2**31 - 1` decides and the storage
  * is never read, else the storage size does. */

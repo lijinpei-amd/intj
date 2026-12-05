@@ -27,7 +27,7 @@ import triton.language as tl
 import tvm_ffi  # pyright: ignore[reportMissingImports]  # optional: apache-tvm-ffi, benchmarks only
 import tvm_ffi.cpp  # pyright: ignore[reportMissingImports]  # optional: apache-tvm-ffi, benchmarks only
 
-from intj import NEVER, Arg, make_launcher
+from intj import NEVER, Param, make_launcher
 from intj.launcher import module_of
 from bench_launch import bench
 
@@ -190,7 +190,7 @@ def sweep(counts: list[int], iters: int, batches: int) -> None:
             spec.loader.exec_module(kernel_module)
             kernel = getattr(kernel_module, f"sweep_kernel_{count}")
             annotation = {
-                f"a{i}": Arg(
+                f"a{i}": Param(
                     type={
                         "tensor": tl.pointer_type(tl.float32),
                         "int": tl.int32,
@@ -278,9 +278,9 @@ def main(iters: int, batches: int) -> None:
     packed_nop = tvm_ffi.get_global_func("testing.nop")
     intj_launch = make_launcher(empty_kernel)
     annotation = {
-        **{name: Arg(type=tl.pointer_type(tl.float32)) for name in ("x", "y", "z")},
-        "n": Arg(type=tl.int32),
-        "a": Arg(type=tl.float32),
+        **{name: Param(type=tl.pointer_type(tl.float32)) for name in ("x", "y", "z")},
+        "n": Param(type=tl.int32),
+        "a": Param(type=tl.float32),
     }
     intj_mixed = make_launcher(mixed_kernel, annotations=annotation, spec_default=NEVER)
     mixed_args = (*tensors, 1, 1.5)

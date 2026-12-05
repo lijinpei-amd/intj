@@ -121,7 +121,7 @@ class ParamView:
     one_tests_value: bool  # ... and only does if it is 1
     align_code: bool  # keys its 16-byte divisibility
     range_code: bool  # keys a tensor's 2 GiB range
-    #: a keyed `ptr_range=True` range: its index in the observations a miss
+    #: a keyed PTR_RANGE: its index in the observations a miss
     #: passes on, so compiling reuses what the key measured
     range_slot: int | None
     descriptor: KeyWrite | None

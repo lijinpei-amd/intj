@@ -34,7 +34,18 @@ from triton.backends.compiler import GPUTarget
 from triton.compiler import make_backend
 from triton.runtime.jit import create_function_from_signature
 
-from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, Arg, make_launcher
+from intj import (
+    ASSUME,
+    DIV16,
+    NEVER,
+    ONE,
+    RANGE32,
+    Param,
+    make_launcher,
+    POWER_OF_TWO_OR_ZERO,
+    PTR_RANGE,
+    RUNTIME,
+)
 from intj import backend as backends
 from intj import specialization
 from intj.annotation import Spec, canonical_value, resolve_annotations
@@ -185,7 +196,7 @@ def test_axpy_keys_as_triton_compiles(kernel, tensors, truth):
         kernel.split("_")[0]
     ]
     extra = (
-        {"n": Arg(type=(tl.int32, tl.int64, tl.uint64))}
+        {"n": Param(type=(tl.int32, tl.int64, tl.uint64))}
         if kernel.endswith("_generic")
         else None
     )
@@ -209,7 +220,9 @@ def ptr_range_cases(tensors):
 def test_ptr_range_keys_as_triton_compiles(on, tensors, truth):
     """Off, intj keys and compiles the storage size; on, Triton's `ptr_range()`."""
     cases = ptr_range_cases(tensors)
-    assert check(axpy, {"x": Arg(ptr_range=on)}, cases, truth) == len(cases)
+    assert check(
+        axpy, {"x": Param(spec={PTR_RANGE if on else RANGE32: RUNTIME})}, cases, truth
+    ) == len(cases)
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -220,10 +233,10 @@ def test_host_invariant_catches_an_ignored_ptr_range(on, monkeypatch, tensors):
     with pytest.raises(AssertionError, match="collides"):
         check(
             axpy,
-            {"x": Arg(ptr_range=on)},
+            {"x": Param(spec={PTR_RANGE if on else RANGE32: RUNTIME})},
             ptr_range_cases(tensors),
             hip,
-            compiled_extra={"x": Arg(ptr_range=not on)},
+            compiled_extra={"x": Param(spec={RANGE32 if on else PTR_RANGE: RUNTIME})},
         )
 
 
@@ -257,7 +270,7 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, monkeypatch):
     monkeypatch.setattr(backends, "HOST", PointerRangeHost())
     monkeypatch.setattr(knobs.amd, "use_buffer_ops", True)
     hip = make_backend(PAIRS["range-hip"][1])
-    annotation = Arg(ptr_range=True)
+    annotation = Param(spec={PTR_RANGE: RUNTIME})
     launch = make_launcher(
         one_pointer,
         annotations={"p": annotation},
@@ -324,13 +337,13 @@ def test_ptr_range_reads_only_what_it_keys(case, monkeypatch):
     hip = make_backend(PAIRS["range-hip"][1])
     x = torch.empty(4)
     if case == "override skips storage":
-        annotation = Arg(ptr_range=True)
+        annotation = Param(spec={PTR_RANGE: RUNTIME})
         x.ptr_range = lambda: 0  # pyright: ignore[reportAttributeAccessIssue]  # an instance attribute, as Triton reads it
     elif case == "off skips ptr_range":
-        annotation = Arg()
+        annotation = Param()
         monkeypatch.setattr(torch.Tensor, "ptr_range", property(_unreadable), False)
     else:
-        annotation = Arg(
+        annotation = Param(
             spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}
             if case == "NEVER skips storage"
             else {RANGE32: ASSUME}
@@ -399,7 +412,7 @@ def _argument(rng):
         fields["spec"] = rng.choice(_SPECS)
     if rng.random() < 0.1:
         fields["value"] = rng.choice((0, 1, 16, 17, -3))
-    return Arg(**fields)
+    return Param(**fields)
 
 
 def _constexpr(rng):
@@ -407,10 +420,10 @@ def _constexpr(rng):
     if rng.random() < 0.6:
         fields["type"] = rng.choice(_CONSTEXPR_TYPES)
     if rng.random() < 0.2:
-        fields["power_of_two_or_zero"] = True
+        fields["spec"] = {POWER_OF_TWO_OR_ZERO: ASSUME}
     if rng.random() < 0.1:
         fields["value"] = rng.choice((0, 4, 16))
-    return Arg(**fields)
+    return Param(**fields)
 
 
 def random_annotations(rng):
@@ -595,11 +608,11 @@ def typed(tmp_path_factory):
 def binder_case(typed, case):
     """Returns the kernel, its annotations, the kernel whose binder is the truth, and spec_default.
 
-    `Arg(type=...)` means what Triton's own annotation of that type does, and
+    `Param(type=...)` means what Triton's own annotation of that type does, and
     `spec_default=NEVER` what `do_not_specialize` of every parameter does.
     """
     if case == "argument_pointer":
-        extra = {"p": Arg(type=tl.pointer_type(tl.float32))}
+        extra = {"p": Param(type=tl.pointer_type(tl.float32))}
         return one_pointer, extra, typed.typed_pointer, Spec.RUNTIME
     if case == "untyped":
         return one_pointer, None, one_pointer, Spec.RUNTIME
@@ -745,7 +758,7 @@ def test_one_assumed_under_do_not_specialize_on_alignment(typed, truth):
     The assumed 1 compiles as a constexpr, so `n` is not launched at all.
     """
     jit = typed.untyped_dnsa
-    annotations = {"n": Arg(spec={ONE: ASSUME})}
+    annotations = {"n": Param(spec={ONE: ASSUME})}
     (n,) = resolve_annotations(jit, annotations)
     assert (n.annotation.equal_to_one, n.annotation.aligned_16) == (ASSUME, NEVER)
     launch = make_launcher(jit, annotations=annotations, no_gpu=True)

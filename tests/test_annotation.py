@@ -10,7 +10,17 @@ import triton
 import triton.language as tl
 
 import intj
-from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, RUNTIME, Arg
+from intj import (
+    ASSUME,
+    DIV16,
+    NEVER,
+    ONE,
+    RANGE32,
+    RUNTIME,
+    Param,
+    POWER_OF_TWO_OR_ZERO,
+    PTR_RANGE,
+)
 from intj.annotation import UNSET, Fact, Spec, resolve_annotations
 from intj.errors import UnsupportedKernel
 from intj.specialization import call_layout
@@ -52,9 +62,20 @@ def large_pointer_offset(base, out, first, second):
 
 
 def test_public_annotation_names():
-    for name in ("Arg", "RUNTIME", "ASSUME", "NEVER", "ONE", "DIV16", "RANGE32"):
+    for name in (
+        "Param",
+        "RUNTIME",
+        "ASSUME",
+        "NEVER",
+        "ONE",
+        "DIV16",
+        "RANGE32",
+        "PTR_RANGE",
+        "POWER_OF_TWO_OR_ZERO",
+    ):
         assert name in intj.__all__
     for name in (
+        "Arg",
         "Argument",
         "Constexpr",
         "Annotation",
@@ -71,41 +92,34 @@ def test_public_annotation_names():
     assert (RUNTIME, ASSUME, NEVER) == tuple(Spec)
     assert [s.value for s in Spec] == ["runtime", "assume", "never"]
     assert all(isinstance(s, str) for s in Spec)
-    assert (ONE, DIV16, RANGE32) == tuple(Fact)
+    assert (ONE, DIV16, RANGE32, PTR_RANGE, POWER_OF_TWO_OR_ZERO) == tuple(Fact)
     assert intj.INT_TYPES == (tl.int32, tl.int64, tl.uint64)
     assert intj.FLOAT_TYPES == (tl.float32,)
     assert "UNSET" not in intj.__all__
-    assert Arg().type is UNSET and Arg(type=None).type is None
+    assert Param().type is UNSET and Param(type=None).type is None
 
 
 def test_arg_is_an_immutable_keyword_only_value():
-    arg = Arg(type=[tl.int64, tl.int32], spec={DIV16: ASSUME, ONE: NEVER})
-    same = Arg(type=(tl.int64, tl.int32), spec={ONE: NEVER, DIV16: ASSUME})
+    arg = Param(type=[tl.int64, tl.int32], spec={DIV16: ASSUME, ONE: NEVER})
+    same = Param(type=(tl.int64, tl.int32), spec={ONE: NEVER, DIV16: ASSUME})
     assert arg.type == (tl.int64, tl.int32)
     assert arg.spec == ((ONE, NEVER), (DIV16, ASSUME))
     assert arg == same and hash(arg) == hash(same)
-    assert dataclasses.replace(arg, ptr_range=True).spec == arg.spec
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(arg, "value", 1)
     with pytest.raises(TypeError):
-        Arg(tl.int32)  # pyright: ignore[reportCallIssue]  # keyword-only
+        Param(tl.int32)  # pyright: ignore[reportCallIssue]  # keyword-only
 
 
 @pytest.mark.parametrize(
     "build,error,match",
     [
-        (lambda: Arg(type=[]), ValueError, "type sequence must not be empty"),
-        (lambda: Arg(value=[1]), TypeError, "unhashable"),
-        (lambda: Arg(ptr_range=cast(Any, 1)), TypeError, "ptr_range must be bool"),
-        (
-            lambda: Arg(power_of_two_or_zero=cast(Any, 1)),
-            TypeError,
-            "power_of_two_or_zero must be bool",
-        ),
-        (lambda: Arg(spec=cast(Any, [DIV16])), TypeError, "spec must map"),
-        (lambda: Arg(spec=cast(Any, None)), TypeError, "spec must map"),
+        (lambda: Param(type=[]), ValueError, "type sequence must not be empty"),
+        (lambda: Param(value=[1]), TypeError, "unhashable"),
+        (lambda: Param(spec=cast(Any, [DIV16])), TypeError, "spec must map"),
+        (lambda: Param(spec=cast(Any, None)), TypeError, "spec must map"),
     ],
-    ids=["empty-type", "unhashable", "ptr-range", "power", "list", "none"],
+    ids=["empty-type", "unhashable", "list", "none"],
 )
 def test_arg_constructor_errors(build, error, match):
     with pytest.raises(error, match=match):
@@ -121,22 +135,22 @@ def test_arg_spec_refuses_plain_strings_equal_to_members(spec):
     """A str-enum member equals its string, and hashes like it, but only members count."""
     assert DIV16 == "aligned_16" and hash(DIV16) == hash("aligned_16")
     assert ASSUME == "assume"
-    with pytest.raises(TypeError, match="spec must map ONE, DIV16 or RANGE32"):
-        Arg(spec=cast(Any, spec))
+    with pytest.raises(TypeError, match="spec must map Fact members"):
+        Param(spec=cast(Any, spec))
 
 
 @pytest.mark.parametrize(
-    "params,arg,field",
+    "params,fact,kind",
     [
-        ("x: tl.constexpr", Arg(spec={DIV16: NEVER}), "spec"),
-        ("x: tl.constexpr", Arg(ptr_range=True), "ptr_range"),
-        ("x", Arg(power_of_two_or_zero=True), "power_of_two_or_zero"),
+        ("x: tl.constexpr", DIV16, "runtime"),
+        ("x: tl.constexpr", PTR_RANGE, "runtime"),
+        ("x", POWER_OF_TWO_OR_ZERO, "tl.constexpr"),
     ],
 )
-def test_a_field_for_the_other_kind_is_refused(tmp_path, params, arg, field):
+def test_a_fact_for_the_other_kind_is_refused(tmp_path, params, fact, kind):
     kernel = kernel_with_params(tmp_path, params)
-    with pytest.raises(ValueError, match=rf"'x' is a .*; Arg\({field}="):
-        _check(kernel, annotations={"x": arg})
+    with pytest.raises(ValueError, match=rf"{fact.name} applies to {kind} parameters"):
+        _check(kernel, annotations={"x": Param(spec={fact: ASSUME})})
 
 
 def test_arg_type_declares_a_runtime_type_or_allowlist(tmp_path):
@@ -146,11 +160,11 @@ def test_arg_type_declares_a_runtime_type_or_allowlist(tmp_path):
         for r in resolve_annotations(
             kernel,
             {
-                "p": Arg(type=tl.pointer_type(tl.float16)),
-                "n": Arg(type=intj.INT_TYPES),
-                "f": Arg(type=intj.FLOAT_TYPES),
-                "z": Arg(type=None),
-                "B": Arg(type=[tl.int32, tl.int16]),
+                "p": Param(type=tl.pointer_type(tl.float16)),
+                "n": Param(type=intj.INT_TYPES),
+                "f": Param(type=intj.FLOAT_TYPES),
+                "z": Param(type=None),
+                "B": Param(type=[tl.int32, tl.int16]),
             },
         )
     )
@@ -174,13 +188,13 @@ def test_the_default_fills_only_facts_the_type_can_hold(tmp_path, default):
         for r in resolve_annotations(
             kernel,
             {
-                "i": Arg(type=intj.INT_TYPES),
-                "p": Arg(type=tl.pointer_type(tl.float16)),
-                "f": Arg(type=tl.float32),
-                "z": Arg(type=None),
-                "m": Arg(type=(tl.int32, tl.pointer_type(tl.float32))),
-                "pn": Arg(type=(tl.pointer_type(tl.float32), None)),
-                "b": Arg(value=16),
+                "i": Param(type=intj.INT_TYPES),
+                "p": Param(type=tl.pointer_type(tl.float16)),
+                "f": Param(type=tl.float32),
+                "z": Param(type=None),
+                "m": Param(type=(tl.int32, tl.pointer_type(tl.float32))),
+                "pn": Param(type=(tl.pointer_type(tl.float32), None)),
+                "b": Param(value=16),
             },
             default,
         )
@@ -208,7 +222,7 @@ def test_spec_entries_set_their_facts_and_the_default_fills_the_rest(tmp_path):
     x, n = (
         r.annotation
         for r in resolve_annotations(
-            kernel, {"x": Arg(spec={DIV16: ASSUME}), "n": Arg(spec={ONE: NEVER})}
+            kernel, {"x": Param(spec={DIV16: ASSUME}), "n": Param(spec={ONE: NEVER})}
         )
     )
     assert _modes(x) == (RUNTIME, ASSUME, RUNTIME)
@@ -218,7 +232,7 @@ def test_spec_entries_set_their_facts_and_the_default_fills_the_rest(tmp_path):
 def test_explicit_runtime_entries_are_the_default(tmp_path):
     kernel = kernel_with_params(tmp_path, "x")
     every = {ONE: RUNTIME, DIV16: RUNTIME, RANGE32: RUNTIME}
-    assert resolve_annotations(kernel, {"x": Arg(spec=every)}) == resolve_annotations(
+    assert resolve_annotations(kernel, {"x": Param(spec=every)}) == resolve_annotations(
         kernel, None
     )
 
@@ -226,7 +240,7 @@ def test_explicit_runtime_entries_are_the_default(tmp_path):
 def test_arg_value_bakes_runtime_and_constexpr_parameters(tmp_path):
     kernel = kernel_with_params(tmp_path, "x, n, BLOCK: tl.constexpr")
     resolved = resolve_annotations(
-        kernel, {"n": Arg(value=16), "BLOCK": Arg(value=128)}
+        kernel, {"n": Param(value=16), "BLOCK": Param(value=128)}
     )
     _, n, block = resolved
     assert (n.baked, n.annotation.types) == (16, ("i32",))
@@ -238,30 +252,39 @@ def test_arg_value_bakes_runtime_and_constexpr_parameters(tmp_path):
     assert [p.call_index for p in call_layout(resolved)] == [0, None, None]
 
 
-def test_ptr_range_is_off_unless_annotated(tmp_path):
-    kernel = kernel_with_params(tmp_path, "x, y")
-    x, y = (
-        r.annotation.ptr_range
-        for r in resolve_annotations(kernel, {"x": Arg(ptr_range=True)})
-    )
-    assert (x, y) == (True, False)
-    # Triton's do_not_specialize leaves no pointer range to measure
-    kernel = kernel_with_params(tmp_path, "x", "@triton.jit(do_not_specialize=['x'])")
-    with pytest.raises(ValueError, match="dead ptr_range"):
-        resolve_annotations(kernel, {"x": Arg(ptr_range=True)})
+@pytest.mark.parametrize(
+    "spec,default,expected",
+    [
+        ({}, RUNTIME, (RUNTIME, False)),
+        ({}, NEVER, (NEVER, False)),
+        ({PTR_RANGE: NEVER}, RUNTIME, (RUNTIME, False)),
+        ({PTR_RANGE: RUNTIME}, NEVER, (RUNTIME, True)),
+        ({RANGE32: NEVER, PTR_RANGE: ASSUME}, RUNTIME, (ASSUME, True)),
+    ],
+)
+def test_range_facts_resolve_one_measurement(tmp_path, spec, default, expected):
+    kernel = kernel_with_params(tmp_path, "x")
+    (x,) = resolve_annotations(kernel, {"x": Param(spec=spec)}, default)
+    assert (x.annotation.pointer_range_32, x.annotation.ptr_range) == expected
 
 
-def test_power_of_two_or_zero_keys_a_constexpr_integer_in_one_byte(tmp_path):
+@pytest.mark.parametrize("mode,width", [(ASSUME, 1), (NEVER, 8)])
+def test_power_of_two_or_zero_selects_the_constexpr_payload_width(
+    tmp_path, mode, width
+):
     from intj.specialization import _cache_key_fields
 
     kernel = kernel_with_params(tmp_path, "N: tl.constexpr")
-    (n,) = resolve_annotations(
-        kernel, {"N": Arg(type=tl.int64, power_of_two_or_zero=True)}
-    )
-    assert n.annotation.power_of_two_or_zero
+    annotations = {"N": Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: mode})}
+    (n,) = resolve_annotations(kernel, annotations)
+    assert n.annotation.power_of_two_or_zero is (mode is ASSUME)
     assert [(f.kind, f.width) for f in _cache_key_fields(n.annotation)] == [
-        ("payload", 1)
+        ("payload", width)
     ]
+    launch = intj.make_launcher(kernel, annotations=annotations, no_gpu=True)
+    key, nparams = launch.__self__.spec_key(0, 128)
+    assert nparams == 0
+    assert int.from_bytes(key[:width], "little") == (8 if mode is ASSUME else 128)
 
 
 def test_spec_default_never_fixes_every_open_fact(tmp_path):
@@ -270,7 +293,7 @@ def test_spec_default_never_fixes_every_open_fact(tmp_path):
         r.annotation
         for r in resolve_annotations(
             kernel,
-            {"n": Arg(spec={DIV16: RUNTIME}), "f": Arg(type=tl.float32)},
+            {"n": Param(spec={DIV16: RUNTIME}), "f": Param(type=tl.float32)},
             Spec.NEVER,
         )
     )
@@ -306,7 +329,7 @@ def test_spec_default_must_be_runtime_or_never(tmp_path):
 )
 def test_a_never_entry_agrees_with_do_not_specialize(tmp_path, decorator, spec):
     kernel = kernel_with_params(tmp_path, "x", f"@triton.jit({decorator})")
-    assert resolve_annotations(kernel, {"x": Arg(spec=spec)}) == resolve_annotations(
+    assert resolve_annotations(kernel, {"x": Param(spec=spec)}) == resolve_annotations(
         kernel, None
     )
 
@@ -318,6 +341,7 @@ def test_a_never_entry_agrees_with_do_not_specialize(tmp_path, decorator, spec):
         ("do_not_specialize=['x']", ONE),
         ("do_not_specialize=['x']", DIV16),
         ("do_not_specialize=['x']", RANGE32),
+        ("do_not_specialize=['x']", PTR_RANGE),
         ("do_not_specialize_on_alignment=['x']", DIV16),
     ],
 )
@@ -327,14 +351,14 @@ def test_do_not_specialize_refuses_a_runtime_or_assume_entry(
     kernel = kernel_with_params(tmp_path, "x", f"@triton.jit({decorator})")
     flag = decorator.split("=")[0]
     with pytest.raises(ValueError, match=rf"{flag} fixes {fact.name} at NEVER"):
-        _check(kernel, annotations={"x": Arg(spec={fact: behavior})})
+        _check(kernel, annotations={"x": Param(spec={fact: behavior})})
 
 
 def test_do_not_specialize_on_alignment_leaves_one_and_range32_open(tmp_path):
     kernel = kernel_with_params(
         tmp_path, "x", "@triton.jit(do_not_specialize_on_alignment=['x'])"
     )
-    (x,) = resolve_annotations(kernel, {"x": Arg(spec={ONE: ASSUME, RANGE32: NEVER})})
+    (x,) = resolve_annotations(kernel, {"x": Param(spec={ONE: ASSUME, RANGE32: NEVER})})
     assert _modes(x.annotation) == (ASSUME, NEVER, NEVER)
 
 
@@ -348,7 +372,7 @@ def test_do_not_specialize_by_index_refuses_as_by_name(tmp_path, names):
         ValueError,
         match=r"parameter 'n': do_not_specialize fixes DIV16 at NEVER; RUNTIME is refused",
     ):
-        _check(kernel, annotations={"n": Arg(spec={DIV16: RUNTIME})})
+        _check(kernel, annotations={"n": Param(spec={DIV16: RUNTIME})})
     x, n = resolve_annotations(kernel, None)
     assert _modes(x.annotation) == (RUNTIME, RUNTIME, RUNTIME)
     assert _modes(n.annotation) == (NEVER, NEVER, NEVER)
@@ -360,8 +384,8 @@ def test_do_not_specialize_by_index_refuses_as_by_name(tmp_path, names):
 )
 def test_arg_type_on_a_triton_typed_parameter_is_refused(tmp_path, params):
     kernel = kernel_with_params(tmp_path, params)
-    with pytest.raises(ValueError, match=r"'x' has the Triton type \S+; Arg\(type="):
-        _check(kernel, annotations={"x": Arg(type=tl.int64)})
+    with pytest.raises(ValueError, match=r"'x' has the Triton type \S+; Param\(type="):
+        _check(kernel, annotations={"x": Param(type=tl.int64)})
 
 
 @pytest.mark.parametrize("behavior", [RUNTIME, ASSUME])
@@ -369,8 +393,8 @@ def test_arg_type_on_a_triton_typed_parameter_is_refused(tmp_path, params):
 def test_triton_typed_integer_refuses_one_other_than_never(tmp_path, params, behavior):
     kernel = kernel_with_params(tmp_path, params)
     with pytest.raises(ValueError, match=r"Triton type \w+ fixes ONE at NEVER"):
-        _check(kernel, annotations={"x": Arg(spec={ONE: behavior})})
-    (x,) = resolve_annotations(kernel, {"x": Arg(spec={ONE: NEVER, DIV16: ASSUME})})
+        _check(kernel, annotations={"x": Param(spec={ONE: behavior})})
+    (x,) = resolve_annotations(kernel, {"x": Param(spec={ONE: NEVER, DIV16: ASSUME})})
     assert _modes(x.annotation) == (NEVER, ASSUME, NEVER)
     assert x.annotation.triton_typed
 
@@ -378,16 +402,16 @@ def test_triton_typed_integer_refuses_one_other_than_never(tmp_path, params, beh
 @pytest.mark.parametrize(
     "params,arg",
     [
-        ("x", Arg(type=tl.float32, spec={DIV16: NEVER})),
-        ("x", Arg(type=tl.int32, spec={RANGE32: NEVER})),
-        ("x", Arg(type=intj.INT_TYPES, spec={RANGE32: ASSUME})),
-        ("x", Arg(type=tl.pointer_type(tl.float32), spec={ONE: NEVER})),
-        ("x", Arg(type=None, spec={ONE: ASSUME})),
-        ("x", Arg(type=tl.int1, spec={DIV16: RUNTIME})),
-        ("x: float", Arg(spec={DIV16: NEVER})),
-        ("x: bool", Arg(spec={ONE: NEVER})),
-        ("x: tl.pointer_type(tl.float32)", Arg(spec={ONE: NEVER})),
-        ("x", Arg(value=1.5, spec={DIV16: NEVER})),
+        ("x", Param(type=tl.float32, spec={DIV16: NEVER})),
+        ("x", Param(type=tl.int32, spec={RANGE32: NEVER})),
+        ("x", Param(type=intj.INT_TYPES, spec={RANGE32: ASSUME})),
+        ("x", Param(type=tl.pointer_type(tl.float32), spec={ONE: NEVER})),
+        ("x", Param(type=None, spec={ONE: ASSUME})),
+        ("x", Param(type=tl.int1, spec={DIV16: RUNTIME})),
+        ("x: float", Param(spec={DIV16: NEVER})),
+        ("x: bool", Param(spec={ONE: NEVER})),
+        ("x: tl.pointer_type(tl.float32)", Param(spec={ONE: NEVER})),
+        ("x", Param(value=1.5, spec={DIV16: NEVER})),
     ],
 )
 def test_a_fact_listed_for_a_type_it_does_not_apply_to_is_refused(
@@ -403,7 +427,7 @@ def test_an_untyped_or_mixed_parameter_may_list_any_fact(tmp_path):
     every = {ONE: NEVER, DIV16: ASSUME, RANGE32: NEVER}
     mixed = (tl.int32, tl.pointer_type(tl.float32))
     x, y = resolve_annotations(
-        kernel, {"x": Arg(spec=every), "y": Arg(type=mixed, spec=every)}
+        kernel, {"x": Param(spec=every), "y": Param(type=mixed, spec=every)}
     )
     assert _modes(x.annotation) == _modes(y.annotation) == (NEVER, ASSUME, NEVER)
 
@@ -433,7 +457,7 @@ def test_tensor_hints_are_ignored(tmp_path, future):
     )
     *hinted, z = (p.annotation for p in resolve_annotations(kernel, None))
     assert hinted == [z] * len(forms)
-    p0 = resolve_annotations(kernel, {"p0": Arg(type=intj.INT_TYPES)})[0]
+    p0 = resolve_annotations(kernel, {"p0": Param(type=intj.INT_TYPES)})[0]
     assert p0.annotation.types == ("i32", "i64", "u64")
     # a call passes what Triton takes there: here ints, and None
     launch = intj.make_launcher(kernel, no_gpu=True)
@@ -442,12 +466,9 @@ def test_tensor_hints_are_ignored(tmp_path, future):
 
 
 _HINT_IMPORTS = (
-    "import typing\nfrom typing import Optional, Union\n"
-    "from typing import Optional as Opt, Union as U\n"
+    "import typing\nfrom typing import Optional\nfrom typing import Optional as Opt\n"
     "import torch\nimport triton\nimport triton.language as tl\n"
-    "from torch import Tensor\n"
-    "from torch import Tensor as constexpr_tensor\n\n"
-    "Hint = Optional[torch.Tensor]\nTensorName = 'torch.Tensor'\nNONE = None\n\n"
+    "from torch import Tensor\n\n"
 )
 
 
@@ -464,11 +485,21 @@ _HINT_IMPORTS = (
         "'Optional[torch.Tensor]'",
         "'typing.Union[None, tl.tensor]'",
         '"torch.Tensor"',
+        '"unrecognized_hint"',
+        "None",
     ],
-    ids=["bar-none", "none-bar", "quoted-optional", "quoted-union", "quoted-tensor"],
+    ids=[
+        "bar-none",
+        "none-bar",
+        "quoted-optional",
+        "quoted-union",
+        "quoted-tensor",
+        "unrecognized-text",
+        "none",
+    ],
 )
-def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
-    """A hint Triton's walk accepts means nothing to intj either.
+def test_untyped_triton_annotations_launch_as_unhinted(tmp_path, future, hint):
+    """Compare host launches and key bytes for annotations Triton leaves untyped.
 
     A quoted typing form is text Triton's walk never reads. A fresh check(),
     the first host call and every key match the unhinted kernel's, for
@@ -496,46 +527,16 @@ def test_tensor_hints_launch_as_the_unhinted_kernel(tmp_path, future, hint):
         )
 
 
-_TYPING_HINTS = pytest.mark.parametrize(
-    "hint",
-    [
-        "Optional[torch.Tensor]",
-        "typing.Optional[tl.tensor]",
-        "Union[torch.Tensor, None]",
-        "typing.Union[None, tl.tensor]",
-        "Opt[torch.Tensor]",
-        "U[None, torch.Tensor]",
-        "Optional['tl.tensor']",
-        "Hint",
-        "Optional[int]",
-    ],
-    ids=[
-        "optional",
-        "typing-optional",
-        "union",
-        "typing-union",
-        "aliased-optional",
-        "aliased-union",
-        "inner-quoted",
-        "whole-alias",
-        "optional-int",
-    ],
-)
-
-
 @pytest.mark.parametrize(
     "future",
     ["", "from __future__ import annotations\n"],
     ids=["evaluated", "postponed"],
 )
-@_TYPING_HINTS
-def test_a_typing_hint_is_refused_before_any_walk(tmp_path, future, hint):
-    """Triton's own walk refuses `typing.Optional` and `typing.Union`; check()
-    refuses them first, every time, even on a kernel reading a global.
-
-    A failed Triton walk would leave a placeholder hash that a later walk
-    accepts with no globals: no walk runs, on the kernel or a copy.
-    """
+@pytest.mark.parametrize("hint", ["typing.Optional[tl.tensor]", "Opt[torch.Tensor]"])
+def test_triton_annotation_errors_keep_the_original_kernel_hash_unset(
+    tmp_path, future, hint
+):
+    """Each check lets Triton walk a fresh copy and report the same error."""
     kernel = kernel_from_source(
         tmp_path,
         future + _HINT_IMPORTS + "G = 3\n\n@triton.jit\n"
@@ -543,8 +544,7 @@ def test_a_typing_hint_is_refused_before_any_walk(tmp_path, future, hint):
     )
     for _ in range(2):
         with pytest.raises(
-            UnsupportedKernel,
-            match=r"kernel has the annotation\(s\) \[.x: .*naming typing\.Optional",
+            RuntimeError, match=r"Unsupported function referenced: typing\.Optional"
         ):
             _check(kernel)
     assert kernel.hash is None  # the original was never walked
@@ -552,7 +552,7 @@ def test_a_typing_hint_is_refused_before_any_walk(tmp_path, future, hint):
 
 @pytest.mark.parametrize("where", ["parameter", "return"])
 def test_a_helper_s_typing_hint_is_refused_at_check(tmp_path, where):
-    """A helper the walk reaches is checked before its own walk runs."""
+    """A dependency walk through a helper reports Triton's annotation error."""
     signature = (
         "(v: Optional[tl.tensor])"
         if where == "parameter"
@@ -565,7 +565,9 @@ def test_a_helper_s_typing_hint_is_refused_at_check(tmp_path, where):
     )
     helper = kernel.fn.__globals__["helper"]
     for _ in range(2):
-        with pytest.raises(UnsupportedKernel, match=r"annotated_kernel\.helper has"):
+        with pytest.raises(
+            RuntimeError, match=r"Unsupported function referenced: typing\.Optional"
+        ):
             _check(kernel)
     assert kernel.hash is None and helper.hash is None
 
@@ -760,111 +762,6 @@ def test_a_module_attribute_a_walked_helper_reads_is_a_global(tmp_path):
             intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
 
 
-_UNRESOLVED = (
-    "import typing\nimport intj\nimport triton\n\n"
-    "fwd_arg = typing.ForwardRef(\"intj.Arg(value='constexpr')\")\n"
-    "fwd_none = typing.ForwardRef('None')\n"
-    + "".join(f"constexpr_chain{i} = 'constexpr_chain{i + 1}'\n" for i in range(12))
-    + "constexpr_chain12 = \"intj.Arg(value='constexpr')\"\n"
-    "constexpr_cycle = 'constexpr_cycle'\n\n"
-)
-
-
-@pytest.mark.parametrize(
-    "future",
-    ["", "from __future__ import annotations\n"],
-    ids=["evaluated", "postponed"],
-)
-@pytest.mark.parametrize(
-    "hint,match",
-    [
-        ("fwd_arg", r"annotations=\{'x': Arg"),
-        ("fwd_none", r"annotations=\{'x': Arg"),
-        ("'constexpr_chain0'", "does not resolve"),
-        ("'constexpr_cycle'", "does not resolve"),
-    ],
-    ids=["forward-ref-arg", "forward-ref-none", "long-chain", "cycle"],
-)
-def test_an_annotation_reference_is_resolved_or_refused(tmp_path, future, hint, match):
-    """A ForwardRef is read like the string it holds; a chain that never ends is refused."""
-    kernel = kernel_from_source(
-        tmp_path,
-        future + _UNRESOLVED + f"@triton.jit\ndef kernel(x: {hint}, y):\n    pass\n",
-    )
-    with pytest.raises(UnsupportedKernel, match=match):
-        _check(kernel)
-    with pytest.raises(UnsupportedKernel, match=match):
-        intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
-
-
-_CLOSURE_HOLDER = """
-import types
-import torch
-import intj
-import triton
-import triton.language as tl
-
-
-def make(value):
-    holder = types.ModuleType("holder")
-    holder.constexpr_value = value
-
-    @triton.jit
-    def kernel(x: 'holder.constexpr_value', y):
-        holder  # a free variable: codegen's capture scope holds it
-
-    return kernel
-
-
-arg_kernel = make(intj.Arg(value="constexpr"))
-none_kernel = make(None)
-tensor_kernel = make(torch.Tensor)
-
-
-@triton.jit
-def plain(x, y):
-    pass
-"""
-
-
-def _closure_holder(tmp_path):
-    path = tmp_path / "closure_holder.py"
-    path.write_text(_CLOSURE_HOLDER)
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize("name", ["arg_kernel", "none_kernel"])
-def test_an_inline_annotation_through_a_closure_is_refused(tmp_path, name):
-    """`'holder.constexpr_value'` names a closure's module: read there, not as text.
-
-    Triton would take the text, which holds "constexpr", for `tl.constexpr`.
-    """
-    kernel = getattr(_closure_holder(tmp_path), name)
-    for _ in range(2):
-        with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
-            _check(kernel)
-        with pytest.raises(UnsupportedKernel, match=r"annotations=\{'x': Arg"):
-            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 1, 2)
-
-
-def test_a_quoted_hint_holding_constexpr_keeps_triton_s_meaning(tmp_path):
-    """`'holder.constexpr_value'` names `torch.Tensor` through a closure, but
-    Triton reads the text, which holds "constexpr": `x` is a constexpr, as in
-    Triton, since intj compiles the kernel as written."""
-    import torch
-
-    module = _closure_holder(tmp_path)
-    assert module.tensor_kernel.params[0].is_constexpr  # Triton's own reading
-    launch = intj.make_launcher(module.tensor_kernel, no_gpu=True)
-    assert launch(0, 0, 1, 7, 16) is None
-    with pytest.raises(TypeError, match="unsupported argument 'x' of type Tensor"):
-        launch(0, 0, 1, torch.empty(4), torch.empty(4))
-
-
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
     """The hint is ignored on every parameter kind; the kind is then refused."""
     kernel = kernel_from_source(
@@ -878,24 +775,14 @@ def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
         _check(kernel)
 
 
-def test_a_union_with_anything_else_is_unsupported(tmp_path):
-    kernel = kernel_from_source(
-        tmp_path,
-        "import typing\nimport torch\nimport triton\n\n"
-        "@triton.jit\ndef kernel(x: typing.Union[torch.Tensor, int]):\n    pass\n",
-    )
-    with pytest.raises(ValueError, match="unsupported annotation"):
-        resolve_annotations(kernel, None)
-
-
 def test_annotations_name_parameters_and_hold_args(tmp_path):
     kernel = kernel_with_params(tmp_path, "x, n")
     with pytest.raises(
         ValueError, match=r"unknown annotations parameter\(s\) \['nn'\]"
     ):
-        _check(kernel, annotations={"nn": Arg()})
+        _check(kernel, annotations={"nn": Param()})
     for value in (tl.int32, None, tl.constexpr):
-        with pytest.raises(TypeError, match=r"annotations\['x'\] must be an Arg"):
+        with pytest.raises(TypeError, match=r"annotations\['x'\] must be a Param"):
             _check(kernel, annotations={"x": cast(Any, value)})
 
 
@@ -921,7 +808,7 @@ def test_verify_annotation_checks_an_assumed_fact(tmp_path):
     kernel = kernel_with_params(tmp_path, "x")
     launch = intj.make_launcher(
         kernel,
-        annotations={"x": Arg(type=tl.int32, spec={DIV16: ASSUME})},
+        annotations={"x": Param(type=tl.int32, spec={DIV16: ASSUME})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -932,7 +819,7 @@ def test_verify_annotation_checks_an_assumed_fact(tmp_path):
 
 def test_none_and_unset_remain_distinct(tmp_path):
     kernel = kernel_with_params(tmp_path, "x, y")
-    params = resolve_annotations(kernel, {"x": Arg(type=None), "y": Arg()})
+    params = resolve_annotations(kernel, {"x": Param(type=None), "y": Param()})
     assert params[0].annotation.types == (None,)
     assert params[1].annotation.types is None
 
@@ -998,7 +885,7 @@ def test_assumptions_and_types_sort(tmp_path):
     kernel = kernel_with_params(tmp_path, "x")
     types = [tl.pointer_type(tl.float32), None, tl.pointer_type(tl.int32)]
     annotation = resolve_annotations(
-        kernel, {"x": Arg(type=types, spec={RANGE32: ASSUME, DIV16: ASSUME})}
+        kernel, {"x": Param(type=types, spec={RANGE32: ASSUME, DIV16: ASSUME})}
     )[0].annotation
     assert annotation.types == (None, "*fp32", "*i32")
     assert _modes(annotation) == (NEVER, ASSUME, ASSUME)  # no type holds ONE
@@ -1009,7 +896,7 @@ def test_equivalent_inputs_have_one_canonical_form(tmp_path):
     one = resolve_annotations(
         kernel,
         {
-            "x": Arg(
+            "x": Param(
                 type=[
                     tl.pointer_type(tl.float64),
                     tl.pointer_type(tl.int32),
@@ -1022,7 +909,7 @@ def test_equivalent_inputs_have_one_canonical_form(tmp_path):
     two = resolve_annotations(
         kernel,
         {
-            "x": Arg(
+            "x": Param(
                 type=[tl.pointer_type(tl.int32), tl.pointer_type(tl.float64)],
                 spec={RANGE32: ASSUME, DIV16: ASSUME},
             )
@@ -1044,7 +931,7 @@ def test_canonical_baked_values_preserve_python_kind_and_bits(tmp_path):
     assert canonical_value(0.0) == ("float64", "0000000000000000")
     kernel = kernel_with_params(tmp_path, "x: tl.constexpr")
     no_value = resolve_annotations(kernel, None)[0].annotation
-    baked_none = resolve_annotations(kernel, {"x": Arg(value=None)})[0]
+    baked_none = resolve_annotations(kernel, {"x": Param(value=None)})[0]
     assert no_value.baked_value == ()
     assert baked_none.annotation.baked_value == ("none",)
     assert baked_none.baked is None
@@ -1053,20 +940,37 @@ def test_canonical_baked_values_preserve_python_kind_and_bits(tmp_path):
 @pytest.mark.parametrize(
     "params,arg,match",
     [
-        ("x", Arg(type=tl.float16), "unsupported"),
-        ("x: tl.constexpr", Arg(type=tl.float32), "unsupported"),
-        ("x", Arg(type=None, spec={ONE: ASSUME}), "ONE does not apply"),
-        ("x", Arg(type=tl.int32, spec={ONE: ASSUME, DIV16: ASSUME}), "impossible i32"),
-        ("x", Arg(value=object()), "baked values"),
-        ("x", Arg(type=tl.pointer_type(tl.int32), value=0), "pointer"),
+        ("x", Param(type=tl.float16), "unsupported"),
+        ("x: tl.constexpr", Param(type=tl.float32), "unsupported"),
+        ("x", Param(type=None, spec={ONE: ASSUME}), "ONE does not apply"),
+        (
+            "x",
+            Param(type=tl.int32, spec={ONE: ASSUME, DIV16: ASSUME}),
+            "impossible i32",
+        ),
+        ("x", Param(value=object()), "baked values"),
+        ("x", Param(type=tl.pointer_type(tl.int32), value=0), "pointer"),
         (
             "x: tl.constexpr",
-            Arg(type=[tl.int32, tl.float64], power_of_two_or_zero=True),
+            Param(type=[tl.int32, tl.float64], spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
             "power_of_two_or_zero",
         ),
-        ("x", Arg(type=tl.int32, ptr_range=True), "dead ptr_range"),
-        ("x", Arg(spec={RANGE32: NEVER}, ptr_range=True), "dead ptr_range"),
-        ("x", Arg(value=16, ptr_range=True), "dead ptr_range"),
+        (
+            "x",
+            Param(type=tl.int32, spec={PTR_RANGE: RUNTIME}),
+            "PTR_RANGE does not apply",
+        ),
+        (
+            "x",
+            Param(spec={RANGE32: RUNTIME, PTR_RANGE: ASSUME}),
+            "choose either RANGE32 or PTR_RANGE",
+        ),
+        ("x", Param(value=16, spec={PTR_RANGE: RUNTIME}), "PTR_RANGE does not apply"),
+        (
+            "x: tl.constexpr",
+            Param(spec={POWER_OF_TWO_OR_ZERO: RUNTIME}),
+            "requires ASSUME or NEVER",
+        ),
     ],
 )
 def test_annotations_reject_invalid_inputs(tmp_path, params, arg, match):
@@ -1080,17 +984,17 @@ def test_baked_values_resolve_exact_types_and_reject_bad_facts(tmp_path):
     x, y = resolve_annotations(
         kernel,
         {
-            "x": Arg(
+            "x": Param(
                 type=[tl.int64, tl.int32], value=17, spec={ONE: NEVER, DIV16: NEVER}
             ),
-            "y": Arg(type=tl.int64, value=17),
+            "y": Param(type=tl.int64, value=17),
         },
     )
     assert (x.annotation.types, x.annotation.baked_value) == (("i32",), ("int", "17"))
     assert (y.annotation.types, y.annotation.baked_value) == (("i64",), ("int", "17"))
     with pytest.raises(ValueError, match="violates aligned_16"):
         resolve_annotations(
-            kernel, {"x": Arg(type=tl.int32, value=17, spec={DIV16: ASSUME})}
+            kernel, {"x": Param(type=tl.int32, value=17, spec={DIV16: ASSUME})}
         )
 
 
@@ -1146,7 +1050,7 @@ def test_baked_ints_resolve_runtime_facts_from_their_value(
     tmp_path, params, decorator, spec, value, expected
 ):
     kernel = kernel_with_params(tmp_path, params, f"@triton.jit({decorator})")
-    annotation = resolve_annotations(kernel, {"x": Arg(value=value, spec=spec)})[
+    annotation = resolve_annotations(kernel, {"x": Param(value=value, spec=spec)})[
         0
     ].annotation
     types, equal_to_one, aligned_16 = expected
@@ -1161,7 +1065,7 @@ def test_baked_ints_resolve_runtime_facts_from_their_value(
 def test_baked_float_takes_what_triton_passes_as_fp32(tmp_path, type_):
     """Inferred, any float is an fp32, as Triton's launcher converts it."""
     kernel = kernel_with_params(tmp_path, "x")
-    baked = Arg(type=type_, value=1e39)
+    baked = Param(type=type_, value=1e39)
     assert resolve_annotations(kernel, {"x": baked})[0].annotation.types == ("fp32",)
 
 
@@ -1169,7 +1073,7 @@ def test_baked_float_beyond_a_declared_fp32_is_refused(tmp_path):
     """One declared type checks its range, as verify_annotation does a passed value."""
     kernel = kernel_with_params(tmp_path, "x")
     with pytest.raises(ValueError, match="does not fit type"):
-        resolve_annotations(kernel, {"x": Arg(type=tl.float32, value=1e39)})
+        resolve_annotations(kernel, {"x": Param(type=tl.float32, value=1e39)})
 
 
 @pytest.mark.parametrize(
@@ -1182,7 +1086,7 @@ def test_baked_float_beyond_a_declared_fp32_is_refused(tmp_path):
 def test_baked_ints_refuse_facts_their_value_breaks(tmp_path, spec, value, match):
     kernel = kernel_with_params(tmp_path, "x")
     with pytest.raises(ValueError, match=match):
-        resolve_annotations(kernel, {"x": Arg(value=value, spec=spec)})
+        resolve_annotations(kernel, {"x": Param(value=value, spec=spec)})
 
 
 @pytest.mark.parametrize(
@@ -1206,7 +1110,7 @@ def test_fixed_facts_add_no_key_bytes(tmp_path, ty, fixed, assumed):
     kernel = kernel_with_params(tmp_path, "x")
 
     def key_fields(spec):
-        resolved = resolve_annotations(kernel, {"x": Arg(type=ty, spec=spec)})
+        resolved = resolve_annotations(kernel, {"x": Param(type=ty, spec=spec)})
         return _cache_key_fields(resolved[0].annotation)
 
     assert key_fields(fixed) == ()
@@ -1216,7 +1120,7 @@ def test_fixed_facts_add_no_key_bytes(tmp_path, ty, fixed, assumed):
 def test_baked_constexpr_chooses_narrowest_matching_type(tmp_path):
     kernel = kernel_with_params(tmp_path, "x: tl.constexpr")
     resolved = resolve_annotations(
-        kernel, {"x": Arg(type=[tl.int64, tl.int32], value=17)}
+        kernel, {"x": Param(type=[tl.int64, tl.int32], value=17)}
     )[0]
     assert resolved.annotation.types == ("i32",)
     assert resolved.annotation.baked_value == ("int", "17")
@@ -1229,7 +1133,7 @@ def test_make_launcher_resolves_before_target_discovery(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="unsupported"):
         intj.make_launcher(
-            kernel, annotations={"x": Arg(type=tl.float16)}
+            kernel, annotations={"x": Param(type=tl.float16)}
         ).__self__.check()
 
 
@@ -1270,11 +1174,11 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
     resolved = resolve_annotations(
         kernel,
         {
-            "typed": Arg(type=[tl.int16, tl.int32]),
-            "power": Arg(type=tl.int64, power_of_two_or_zero=True),
-            "nothing": Arg(type=None),
-            "fixed": Arg(spec={DIV16: NEVER}),
-            "baked": Arg(type=tl.int32, value=4, spec={ONE: NEVER, DIV16: NEVER}),
+            "typed": Param(type=[tl.int16, tl.int32]),
+            "power": Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+            "nothing": Param(type=None),
+            "fixed": Param(spec={DIV16: NEVER}),
+            "baked": Param(type=tl.int32, value=4, spec={ONE: NEVER, DIV16: NEVER}),
         },
     )
     layout = key_layout(call_layout(resolved))
@@ -1317,11 +1221,11 @@ def test_compiler_input_applies_fixed_and_automatic_fields(monkeypatch, tmp_path
     resolved = resolve_annotations(
         kernel,
         {
-            "x": Arg(
+            "x": Param(
                 type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME, RANGE32: ASSUME}
             ),
-            "n": Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
-            "BLOCK": Arg(type=tl.int32),
+            "n": Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            "BLOCK": Param(type=tl.int32),
         },
     )
     params = call_layout(resolved)
@@ -1350,10 +1254,10 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
 @pytest.mark.parametrize(
     "params,annotation,value,inferred,signature,constant,attrs",
     [
-        ("x", Arg(), 1, ("constexpr", 1), "constexpr", ("int", "1"), ()),
+        ("x", Param(), 1, ("constexpr", 1), "constexpr", ("int", "1"), ()),
         (
             "x",
-            Arg(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            Param(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
             1,
             ("i32", None),
             "i32",
@@ -1362,7 +1266,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
             1,
             None,
             "i32",
@@ -1371,7 +1275,9 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Arg(type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}),
+            Param(
+                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+            ),
             None,
             None,
             "*fp32",
@@ -1380,17 +1286,19 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Arg(type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}),
+            Param(
+                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+            ),
             0,
             None,
             "*fp32",
             (),
             (),
         ),
-        ("x", Arg(type=tl.float64), 1.25, None, "fp64", (), ()),
+        ("x", Param(type=tl.float64), 1.25, None, "fp64", (), ()),
         (
             "x",
-            Arg(type=(tl.int32, tl.int64), spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=(tl.int32, tl.int64), spec={ONE: NEVER, DIV16: NEVER}),
             2**31,
             ("i64", None),
             "i64",
@@ -1399,7 +1307,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Arg(type=(tl.int32, tl.int64)),
+            Param(type=(tl.int32, tl.int64)),
             1,
             ("constexpr", 1),
             "constexpr",
@@ -1408,7 +1316,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Arg(type=tl.int32, spec={ONE: ASSUME}),
+            Param(type=tl.int32, spec={ONE: ASSUME}),
             7,
             None,
             "constexpr",
@@ -1417,7 +1325,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Arg(type=tl.int32, spec={DIV16: ASSUME}),
+            Param(type=tl.int32, spec={DIV16: ASSUME}),
             16,
             ("i32", "D"),
             "i32",
@@ -1426,17 +1334,17 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Arg(type=tl.int32),
+            Param(type=tl.int32),
             16,
             ("i32", "D"),
             "i32",
             (),
             (("tt.divisibility", 16),),
         ),
-        ("x", Arg(type=None), None, None, "constexpr", ("none",), ()),
+        ("x", Param(type=None), None, None, "constexpr", ("none",), ()),
         (
             "x: tl.constexpr",
-            Arg(type=tl.int8),
+            Param(type=tl.int8),
             -128,
             None,
             "constexpr",
@@ -1445,7 +1353,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x: tl.constexpr",
-            Arg(type=tl.int64, power_of_two_or_zero=True),
+            Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
             -(2**32),
             None,
             "constexpr",
@@ -1454,7 +1362,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x: tl.constexpr",
-            Arg(),
+            Param(),
             -0.0,
             None,
             "constexpr",
@@ -1488,7 +1396,7 @@ def test_compiler_input_canonical_overrides(
     assert source.signature == (("x", signature),)
     assert source.constants == ((((0,), constant),) if constant else ())
     assert source.attrs == ((((0,), attrs),) if attrs else ())
-    if annotation != Arg(type=tl.int32, spec={ONE: ASSUME}) and constant:
+    if annotation != Param(type=tl.int32, spec={ONE: ASSUME}) and constant:
         assert source.ast_source(kernel).constants[(0,)] is value
 
 
@@ -1500,10 +1408,10 @@ def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_p
     resolved = resolve_annotations(
         kernel,
         {
-            "a": Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
-            "b": Arg(value=original),
-            "c": Arg(type=tl.float64, value=2.5),
-            "d": Arg(type=tl.int16),
+            "a": Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            "b": Param(value=original),
+            "c": Param(type=tl.float64, value=2.5),
+            "d": Param(type=tl.int16),
         },
     )
     params = call_layout(resolved)

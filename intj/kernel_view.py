@@ -11,9 +11,8 @@ kernel, and of each JIT function the kernel reaches: a copy with its own hash
 and globals, whose `cache_key` is Triton's own code. The walk looks names up as
 the compiler does (a closure shadows the module), records a `module.attr` read
 as a global of that module, and walks each callee through its view, the
-callee's key before its globals. A view's signature is checked first for the
-`typing.Optional` and `typing.Union` hints Triton's walk refuses
-(`annotation.typing_union_hints`).
+callee's key before its globals. Triton's signature handling runs on those
+same views.
 
 The globals this walk records are all intj's global policy covers. A compile is
 Triton's own, on the kernel's view, under Triton's identity: what codegen reads
@@ -23,13 +22,13 @@ beyond the walk is neither refused nor keyed, as in native Triton.
 from __future__ import annotations
 
 import ast
+import inspect
 import threading
 import types
 from collections.abc import Mapping
 from typing import Any, cast
 
 from . import _imports
-from .annotation import resolve_dotted, typing_union_hints
 from .errors import UnsupportedKernel
 
 
@@ -51,13 +50,6 @@ class _Views:
         made = self._made.get(id(func))
         if made is not None:
             return made[1]
-        hints = typing_union_hints(func)
-        if hints:
-            raise UnsupportedKernel(
-                f"intj: {func.__module__}.{func.__qualname__} has the annotation(s) "
-                f"{hints}, naming typing.Optional or typing.Union, which Triton's "
-                "dependency walk refuses; write `torch.Tensor | None` instead"
-            )
         view = object.__new__(_view_class(type(func)))
         view.__dict__.update(func.__dict__)
         view.hash = None
@@ -148,6 +140,22 @@ class _Lexical:
         return self._nonlocals if name in self._nonlocals else self._scope
 
 
+def _resolve_dotted(node: ast.expr, scope: Mapping[str, object] | _Lexical) -> object:
+    """Finds the owner of a dotted reference without invoking attribute hooks again."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    found = scope.get(node.id)
+    for attr in reversed(parts):
+        if found is None:
+            break
+        found = inspect.getattr_static(found, attr, None)
+    return found
+
+
 def _view_finder() -> type:
     """Returns Triton's `DependenciesFinder`, walking each callee through its view.
 
@@ -181,9 +189,8 @@ def _view_finder() -> type:
                 # `module.attr`, which Triton records under no dict: a global
                 # of that module, for the refusal and the hash alike
                 node = self.attributes[-1]
-                # `resolve_dotted` reads only `.get`, which `_Lexical` has
-                scope = cast("Mapping[str, object]", self.globals)
-                owner = resolve_dotted(node.value, scope)
+                scope = cast("Mapping[str, object] | _Lexical", self.globals)
+                owner = _resolve_dotted(node.value, scope)
                 if issubclass(type(owner), types.ModuleType):
                     var_dict, name = vars(owner), node.attr
                     # one classification with codegen's (`_kind`): a class

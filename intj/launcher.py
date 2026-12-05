@@ -56,30 +56,15 @@ def _resolved(option: MakeLauncherOptions) -> MakeLauncherOptions:
     )
 
 
-def _chained(
-    first: Callable[[], Mapping[str, Any]] | None,
-    then: Callable[[], Mapping[str, Any]],
-) -> Callable[[], Mapping[str, Any]]:
-    if first is None:
-        return then
-
-    def chained() -> Mapping[str, Any]:
-        return {**_delayed_keywords(first), **_delayed_keywords(then)}
-
-    return chained
-
-
 class LauncherState:
     """The state bound to a launcher, accessible as `launch.__self__`.
 
     The launcher's entry is a build shim until its first call
     succeeds, then the rendered launch.  This object holds that entry, the
-    options and, once built, the module's per-launcher state.  The C base
-    (`_intj_launcher_base._CLauncherState`) defines the `_C_*` attributes and methods,
-    and runs `_build_body` on the first call; `check()` and the in-place edits
-    run under its build lock through `_C_locked`. Every edit comes in two forms:
-    `foo` returns a new, unbuilt launcher and `_foo` changes this one in place
-    until it is built.
+    options and, once built, the module's per-launcher state. The C base
+    (`_intj_launcher_base._CLauncherState`) defines the `c_*` properties and
+    `_c_*` methods. It runs `_build_body` on the first call. `check()` and
+    `_resolve_delayed()` run under its build lock through `_c_locked`.
     """
 
     __slots__ = ()
@@ -88,20 +73,20 @@ class LauncherState:
         _compile_state: KernelCompiler
 
         @property
-        def _C_options(self) -> MakeLauncherOptions: ...
+        def c_options(self) -> MakeLauncherOptions: ...
         @property
-        def _C_module(self) -> types.ModuleType | None: ...
+        def c_module(self) -> types.ModuleType | None: ...
         @property
-        def _C_built(self) -> bool: ...
-        def _C_build(self) -> types.ModuleType: ...
-        def _C_spec_key(self, *args: object) -> tuple[bytes, int]: ...
-        def _C_locked(self, fn: Callable[[], object], /) -> object: ...
-        def _C_set_options(self, options: MakeLauncherOptions, /) -> None: ...
+        def c_built(self) -> bool: ...
+        def _c_build(self) -> types.ModuleType: ...
+        def _c_spec_key(self, *args: object) -> tuple[bytes, int]: ...
+        def _c_locked(self, fn: Callable[[], object], /) -> object: ...
+        def _c_set_options(self, options: MakeLauncherOptions, /) -> None: ...
 
     @property
     def options(self) -> MakeLauncherOptions:
         """The launcher's options; once built, the resolved ones (`delayed` None)."""
-        return self._C_options
+        return self.c_options
 
     def check(self) -> None:
         """Runs every check the first call would, without building or storing anything.
@@ -109,107 +94,47 @@ class LauncherState:
         Calls `options.delayed` if set; the first call calls it again.  Does
         nothing once built.
         """
-        if not self._C_built:
-            self._C_locked(self._dry_run)
+        if not self.c_built:
+            self._c_locked(self._dry_run)
 
     def build(self) -> types.ModuleType:
         """Builds now if the first call has not, and returns the rendered module."""
-        return self._C_build()
+        return self._c_build()
 
     def spec_key(self, *args: object) -> tuple[bytes, int]:
         """Returns `(key bytes, nparams)` for `(device, *dynamic, *public_args)`.
 
         Builds first.
         """
-        return self._C_spec_key(*args)
-
-    def _replace_delayed(self, fn: Callable[[], Mapping[str, Any]] | None, /) -> None:
-        """Sets this launcher's `delayed` to `fn` (None drops it); `replace_delayed` copies instead.
-
-        Raises:
-            TypeError: `fn` is neither None nor callable.
-            RuntimeError: The launcher is built.
-        """
-        if fn is not None and not callable(fn):
-            raise TypeError(
-                "intj: delayed must be None or a callable taking no arguments"
-            )
-        self._edit_options(lambda o: dataclasses.replace(o, delayed=fn))
-
-    def replace_delayed(
-        self, fn: Callable[[], Mapping[str, Any]] | None, /
-    ) -> Launcher:
-        """Returns a new launcher whose `delayed` is `fn`; None drops it.
-
-        Raises:
-            TypeError: `fn` is neither None nor callable.
-        """
-        return self._copy_with(lambda k: k._replace_delayed(fn))
-
-    def _chain_delayed(self, fn: Callable[[], Mapping[str, Any]], /) -> None:
-        """Chains `fn` after this launcher's `delayed`; `chain_delayed` copies instead.
-
-        Raises:
-            TypeError: `fn` is not callable.
-            RuntimeError: The launcher is built.
-        """
-        if not callable(fn):
-            raise TypeError("intj: chain_delayed takes a callable taking no arguments")
-        self._edit_options(
-            lambda o: dataclasses.replace(o, delayed=_chained(o.delayed, fn))
-        )
-
-    def chain_delayed(self, fn: Callable[[], Mapping[str, Any]], /) -> Launcher:
-        """Returns a new launcher whose `delayed` also runs `fn`, whose keywords win.
-
-        Raises:
-            TypeError: `fn` is not callable.
-        """
-        return self._copy_with(lambda k: k._chain_delayed(fn))
+        return self._c_spec_key(*args)
 
     def _resolve_delayed(self) -> None:
-        """Calls `delayed` now and applies its keywords in place; `resolve_delayed` copies instead.
+        """Calls `delayed` now and applies its keywords in place.
 
-        Does nothing when there is no `delayed`, built or not: a built
-        launcher's options are already resolved.
+        Does nothing when there is no `delayed`. A built launcher's options
+        are already resolved.
         """
-        self._edit_options(lambda o: None if o.delayed is None else _resolved(o))
+
+        def resolve() -> MakeLauncherOptions | None:
+            old = self.c_options
+            if old.delayed is None:
+                return None
+            self._c_set_options(_resolved(old))
+            # Keep the old options alive until _c_locked releases the lock.
+            return old
+
+        self._c_locked(resolve)
 
     def resolve_delayed(self) -> Launcher:
-        """Returns a new launcher with `delayed` called now and its keywords applied."""
-        return self._copy_with(lambda k: k._resolve_delayed())
-
-    def _copy_with(self, edit: Callable[[LauncherState], None]) -> Launcher:
-        # the copying edits' body: an unbuilt copy, edited by the in-place form
-        k = _new_launch_function(self._C_options)
-        edit(k.__self__)
-        return k
+        """Returns a new unbuilt launcher with `delayed` resolved."""
+        launcher = _new_launch_function(self.c_options)
+        launcher.__self__._resolve_delayed()
+        return launcher
 
     def _dry_run(self) -> None:
         # check()'s body, under the build lock: a first call may have built it since
-        if not self._C_built:
-            build_plan(_resolved(self._C_options))
-
-    def _edit_options(
-        self, edit: Callable[[MakeLauncherOptions], MakeLauncherOptions | None]
-    ) -> None:
-        # the `_foo` edits' body, under the build lock: options = edit(options),
-        # refused once built; an edit returning None changes nothing, built or not
-        def body() -> MakeLauncherOptions | None:
-            old = self._C_options
-            new = edit(old)
-            if new is None:
-                return None
-            if self._C_built:
-                raise RuntimeError(
-                    "intj: a built launcher's options are fixed; the method "
-                    "without the leading underscore returns an edited copy"
-                )
-            self._C_set_options(new)
-            # dropped by _C_locked's caller, after the unlock: finalizers run Python
-            return old
-
-        self._C_locked(body)
+        if not self.c_built:
+            build_plan(_resolved(self.c_options))
 
     def _build_body(self) -> tuple[int, MakeLauncherOptions, bytes]:
         """Builds this launcher and returns the entry, options and doc to publish.
@@ -228,7 +153,7 @@ class LauncherState:
         swapped-in entry never reads the knob again, so a launcher built with
         the interpreter off keeps launching if it is turned on later.
         """
-        option = _resolved(self._C_options)
+        option = _resolved(self.c_options)
         b = build_plan(option)
         module = render_module._build_module(b, _stub())  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
         grid_py = (b.grid.fn, b.grid.hidden) if b.grid.mode == "py" else ()
@@ -253,7 +178,7 @@ class LauncherState:
         """Returns the record for C to launch on a cache miss.
 
         `args` are the dynamic values, then the public kernel arguments.
-        `ranges`, passed when a `ptr_range=True` range is keyed, are the
+        `ranges`, passed when `PTR_RANGE` is keyed, are the
         pointer ranges the key measured, by parameter index.
         """
         return self._compile_state.miss(keyblob, nparams, device, *args, ranges=ranges)
@@ -331,7 +256,7 @@ def make_launcher(
     is an int or a tuple/list of up to 3 ints. Declared `dynamic_options`
     values follow the grid controls. The remaining call arguments are the
     kernel's public parameters, positionally, in declaration order.
-    Parameters baked with `Arg(value=...)` are omitted.
+    Parameters baked with `Param(value=...)` are omitted.
 
     Args:
         jit_func: A `@triton.jit` kernel; `check()` refuses one wrapped in
@@ -351,10 +276,10 @@ def make_launcher(
         grid_py: A callable given a fresh dict of JIT inputs on every launch,
             returning the grid. `grid_arg_num`, `grid_cpp` and `grid_py` are
             mutually exclusive.
-        annotations: Parameter name -> `Arg`: types, specialization facts
-            (`spec`), baked values, `ptr_range` and `power_of_two_or_zero`.
+        annotations: Parameter name -> `Param`: types, specialization facts
+            (`spec`), and baked values.
         spec_default: The behavior of every fact that neither Triton's
-            `do_not_specialize*`, a Triton type nor an `Arg.spec` entry
+            `do_not_specialize*`, a Triton type nor a `Param.spec` entry
             decides: `RUNTIME` (the default) or `NEVER`.
         no_gpu: Decode and cache on the host without compiling or launching a
             GPU kernel.
@@ -378,7 +303,7 @@ def make_launcher(
 
     Returns:
         A `Launcher` whose `__self__` is its `LauncherState`, which provides
-        `check` and the delayed option edits. Without `jit_func`, a decorator
+        `check()` and `resolve_delayed()`. Without `jit_func`, a decorator
         that makes one.
 
     Raises:

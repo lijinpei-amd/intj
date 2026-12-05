@@ -13,7 +13,7 @@ launcher = make_launcher(
     grid_arg_num=None,     # 1, 2, or 3 separate grid dimensions
     grid_cpp=None,         # annotated def compiled into the extension
     grid_py=None,          # Python callback evaluated on each launch
-    annotations=None,      # parameter name -> Arg
+    annotations=None,      # parameter name -> Param
     spec_default=RUNTIME,  # a fact's behavior when nothing else decides it: RUNTIME or NEVER
     no_gpu=False,          # host decode/cache path, without GPU work
     verify_annotation=False,
@@ -46,19 +46,13 @@ k = launcher.__self__
 k.options                             # the MakeLauncherOptions; once built, the resolved one (delayed=None)
 k.check()                             # run every check the first call would; builds nothing
 k.build()                             # build now if not yet built; returns the rendered module
-k.replace_delayed(fn)                 # new launcher whose delayed is fn (None drops it)
-k.chain_delayed(fn)                   # new launcher running fn after delayed; fn's keywords win
-k.resolve_delayed()                   # new launcher with delayed called now and applied
+k.resolve_delayed()                   # new unbuilt launcher with delayed resolved
+k._resolve_delayed()                  # resolve delayed in place
 k.spec_key(device, *dynamic_options, *kernel_args)  # debug: (key bytes, nparams); builds first
 ```
 
-The methods returning a new launcher return it unbuilt. They raise
-`TypeError` only for a `replace_delayed` or `chain_delayed` argument that is
-not callable; the new launcher's `check()` or first call validates the rest.
-Each has an in-place twin with a leading underscore (`_replace_delayed()`, ...)
-that edits this launcher instead and raises `RuntimeError` once it is built,
-except `_resolve_delayed()`, which then does nothing: a built launcher has no
-`delayed` left. Call `make_launcher` once, outside any hot loop.
+`_resolve_delayed()` is a no-op when `delayed` is `None`, including after
+build. Call `make_launcher` once, outside any hot loop.
 
 ### Device and stream
 
@@ -120,7 +114,7 @@ order, constexprs included. Keywords and parameter defaults are not supported:
 pass a defaulted parameter too, or bake it. A parameter leaves the call when it
 is:
 
-- baked: `annotations={"BLOCK": Arg(value=128)}` fixes the value in the
+- baked: `annotations={"BLOCK": Param(value=128)}` fixes the value in the
   module, as does `options=` for a `tl.constexpr` parameter named like a
   compile option.
 - a dynamic option: a `tl.constexpr` parameter named like a compile option and
@@ -156,15 +150,11 @@ thread is building that one; calling or checking the launcher being built, or
 a wait that would deadlock (two builds each waiting on the other), raises
 `RuntimeError`.
 
-`replace_delayed(fn)` swaps it, `chain_delayed(fn)` runs `fn` after it with
-`fn`'s keywords winning, and `resolve_delayed()` calls it now; each returns a
-new, unbuilt launcher.
-
 ### Other keywords
 
 #### `annotations` and `spec_default`
 
-`annotations` maps parameter names to `Arg`s: types, specialization facts and
+`annotations` maps parameter names to `Param`s: types, specialization facts and
 baked values. `spec_default` is the behavior of every fact nothing else
 decides: `RUNTIME` (the default) or `NEVER`. See
 [Argument annotations](#argument-annotations).
@@ -331,43 +321,34 @@ launcher(device, stream, out, n, BLOCK)
 ## Argument annotations
 
 ```python
-from intj import Arg, RUNTIME, ASSUME, NEVER, ONE, DIV16, RANGE32
+from intj import Param, RUNTIME, ASSUME, NEVER, ONE, DIV16, PTR_RANGE
 
 make_launcher(
     kernel,
     spec_default=RUNTIME,
     annotations={
-        "x": Arg(type=tl.pointer_type(tl.float16), spec={DIV16: ASSUME}, ptr_range=True),
-        "n": Arg(spec={ONE: NEVER}),
-        "BLOCK": Arg(value=128),
+        "x": Param(type=tl.pointer_type(tl.float16), spec={DIV16: ASSUME, PTR_RANGE: RUNTIME}),
+        "n": Param(spec={ONE: NEVER}),
+        "BLOCK": Param(value=128),
     },
 )
 ```
 
 ### Where they go
 
-intj annotations go only in `annotations=`, one `Arg` per parameter name. An
-`Arg`, or `None`, written in the kernel signature raises `UnsupportedKernel`
-at `check()`. The signature keeps Triton's meaning:
+Pass one `Param` per parameter name in `annotations=`. A `Param` object in
+the kernel signature raises `UnsupportedKernel` at `check()`.
 
-| written | means |
-|---|---|
-| `tl.constexpr` | a constexpr parameter |
-| a type Triton recognizes (`n: int`, `tl.int64`, `"tl.int64"`, `x: tl.pointer_type(...)`, ...) | a Triton-typed parameter: see [Triton-typed parameters](#triton-typed-parameters) |
-| `torch.Tensor`, `tl.tensor`, `... \| None`, quoted or not | nothing: ignored, as Triton ignores them |
-| `typing.Optional[...]`, `typing.Union[...]`, unquoted, directly or through an alias (`Hint = Optional[torch.Tensor]`) | `UnsupportedKernel` at `check()`: Triton's own walk refuses them; write `torch.Tensor \| None` |
-| anything else | `ValueError` at `check()` |
+INTJ uses the types and constexpr flags that Triton derives from the
+signature. A parameter that Triton leaves untyped uses ordinary runtime
+inference. See [Triton-typed parameters](#triton-typed-parameters) for the
+signature types INTJ supports.
 
-intj compiles each function as written, so a hint means to intj what it means
-to Triton. A hint written through a global name (`from torch import Tensor`,
-then `x: Tensor`) is a global Triton's code generator cannot read: it is refused
-as above, like any other global. The typing forms are refused on the kernel and
-on each `@triton.jit` function it calls by name, module attribute or closure:
-`check()` walks those. A function reached any other way (`getattr(...)`, a
-local alias, a JIT function passed as an argument) is compiled as Triton
-compiles it, and an `Optional[...]` or `Union[...]` hint on it fails there, as
-in Triton: the first time, since Triton's failed walk leaves a placeholder hash
-on the function that later compiles accept.
+`check()` runs Triton's dependency walk on private copies of the kernel and
+its callees. A signature that the walk rejects, such as one with an
+unquoted `typing.Optional[...]`, raises Triton's error. A reference such as
+`x: Tensor` with `from torch import Tensor` is subject to the same global
+checks as other references the walk records.
 
 #### Globals
 
@@ -396,18 +377,16 @@ Known limitations, as in native Triton:
 A `@triton.jit` function passed as a `tl.constexpr` keys the launcher as Triton
 keys its specialization: by its source (`cache_key`).
 
-### `Arg`
+### `Param`
 
-Every field is optional and keyword-only. The signature decides the kind; a
-field given for the other kind raises `ValueError` at `check()`:
+Every field is optional and keyword-only. The signature determines the parameter
+kind. A fact that applies to the other kind raises `ValueError` at `check()`.
 
 | field | of | meaning |
 |---|---|---|
 | `type` | both | one dtype, or a tuple allowlist such as `INT_TYPES` (`tl.int32`, `tl.int64`, `tl.uint64`) or `FLOAT_TYPES` (`tl.float32`). Omitted keeps Triton's inference. On a runtime parameter it checks the inferred type; on a constexpr it picks the narrowest type that fits, then the name. Neither converts the value. Refused on a Triton-typed parameter. |
-| `spec` | runtime | a mapping of fact to behavior: see [Specialization facts](#specialization-facts) |
+| `spec` | both | a mapping from [specialization facts](#specialization-facts) to their modes |
 | `value` | both | bakes the value into the module and removes the parameter from the call |
-| `ptr_range` | runtime pointer | reads a tensor's `ptr_range()` as Triton does: see [Pointer range](#pointer-range-ptr_rangetrue) |
-| `power_of_two_or_zero` | constexpr | keys an integer in one byte: 0 is 0, `2**k` is `k+1`, `-2**k` is `0x80 \| (k+1)`. Other values are refused under `verify_annotation`, else may share a binary. |
 
 ### Types
 
@@ -432,10 +411,10 @@ its storage under 2 GiB, an int address can only be aligned, and `None` or a
 bool has neither. What Triton's launcher refuses as an address is refused
 whether or not `verify_annotation` is on: a float raises `TypeError` and a
 negative int `OverflowError`. Under `verify_annotation=True`,
-`Arg(type=tl.pointer_type(...))` also refuses a nonzero int and a tensor
+`Param(type=tl.pointer_type(...))` also refuses a nonzero int and a tensor
 of another dtype; a Triton annotation does not (see below).
 
-A baked `Arg(value=...)` is checked as `verify_annotation` checks a
+A baked `Param(value=...)` is checked as `verify_annotation` checks a
 passed value: against one declared type, range included, so
 `type=tl.float32, value=1e39` is refused; else against the type Triton infers,
 which a union must list, and where any float is an fp32.
@@ -451,7 +430,7 @@ dtype, `None` or a non-negative int address; a signed integer takes what has
 `__index__`. `verify_annotation` adds no check. The type decides what the
 kernel computes, so:
 
-- `Arg(type=...)` raises `ValueError` at `check()`.
+- `Param(type=...)` raises `ValueError` at `check()`.
 - `ONE` is `NEVER`; a `spec` entry setting it to `RUNTIME` or `ASSUME`
   raises `ValueError`. Triton never folds a typed 1: folded, `n` would become
   a constant Triton types as `int32`, so `tl.program_id(0) * n` would compute
@@ -461,17 +440,17 @@ kernel computes, so:
 
 ### Specialization facts
 
-A **fact** is one property Triton compiles differently; no other value can
-be one:
+A **fact** is a property used for specialization or key encoding.
 
-| fact | holds when | applies to | compiles as |
+| fact | holds when | applies to | effect |
 |---|---|---|---|
 | `ONE` | the value is 1 | integers | a constexpr 1 |
 | `DIV16` | the value or data pointer is a multiple of 16 | integers, pointers | `tt.divisibility = 16` |
-| `RANGE32` | the tensor's storage is under 2 GiB | pointers (keyed on AMD) | `tt.pointer_range = 32` |
+| `RANGE32` | the tensor's storage is at most `2**31 - 1` bytes | pointers (keyed on AMD) | `tt.pointer_range = 32` |
+| `PTR_RANGE` | Triton's method-first range measurement is at most `2**31 - 1` bytes | pointers (keyed on AMD) | `tt.pointer_range = 32` |
+| `POWER_OF_TWO_OR_ZERO` | the integer is zero or `±2**k` | constexpr | one-byte exact key encoding with `ASSUME` |
 
-Each (argument, fact) has one behavior, an `intj.annotation.Spec` exported
-as three constants:
+Runtime facts take an `intj.annotation.Spec` mode.
 
 | behavior | compiled in | keyed |
 |---|---|---|
@@ -479,25 +458,24 @@ as three constants:
 | `ASSUME` | always; a promise unless `verify_annotation=True` | no |
 | `NEVER` | never | no |
 
-Each fact of a runtime parameter resolves on its own:
+The resolver applies the runtime modes in this order:
 
-1. Triton's `do_not_specialize` fixes all three facts at `NEVER`,
+1. Triton's `do_not_specialize` fixes all runtime facts at `NEVER`,
    `do_not_specialize_on_alignment` fixes `DIV16`, and a Triton type fixes
    `ONE`. A `spec` entry setting a fixed fact to `RUNTIME` or `ASSUME` raises
    `ValueError` at `check()`; `NEVER` agrees.
 2. Otherwise, the fact's `spec` entry.
-3. Otherwise, `spec_default`: `RUNTIME`, the default, or `NEVER`. `ASSUME`
+3. Otherwise, `ONE`, `DIV16`, and `RANGE32` use `spec_default`, which is
+   `RUNTIME` by default and also accepts `NEVER`. `ASSUME`
    raises `ValueError` at `check()`: it would compile every integer as the
    constant 1.
 
-`spec_default` fills only facts the type can hold. A fact the declared,
-baked or Triton type cannot hold is `NEVER` whatever `spec_default` is:
-`ONE` on a pointer, `RANGE32` on an integer, any fact on a float, a bool,
-`None` or a constexpr. A `spec` entry naming such a fact raises `ValueError`
-at `check()`.
+`spec_default` fills only facts the type can hold. For example, `ONE` on a
+pointer and `RANGE32` on an integer resolve to `NEVER`. An explicit entry
+for an inapplicable fact raises `ValueError` at `check()`.
 
 Without a declared or Triton type, a parameter may be an integer or a
-pointer, so it holds all three facts. An allowlist holds a fact if one of its
+pointer, so all runtime facts apply. An allowlist holds a fact if one of its
 types does. Assuming both `ONE` and `DIV16` on an integer is refused. A baked
 integer's `RUNTIME` facts resolve from its value, as Triton specializes a
 passed one.
@@ -506,9 +484,9 @@ passed one.
 @triton.jit(do_not_specialize_on_alignment=["x"])
 def k(x, n): ...
 
-make_launcher(k, annotations={"x": Arg(spec={RANGE32: ASSUME})})  # DIV16 stays NEVER
-make_launcher(k, annotations={"x": Arg(spec={DIV16: NEVER})})     # fine: agrees
-make_launcher(k, annotations={"x": Arg(spec={DIV16: ASSUME})})    # ValueError at check()
+make_launcher(k, annotations={"x": Param(spec={RANGE32: ASSUME})})  # DIV16 stays NEVER
+make_launcher(k, annotations={"x": Param(spec={DIV16: NEVER})})     # fine: agrees
+make_launcher(k, annotations={"x": Param(spec={DIV16: ASSUME})})    # ValueError at check()
 make_launcher(k, spec_default=NEVER)                              # nothing keyed, nothing compiled in
 ```
 
@@ -517,19 +495,31 @@ On an aligned typed pointer, `spec={RANGE32: ASSUME}` still compiles
 to get what a hand-written `ASTSource` attrs entry states; the pointer's
 `ONE` is `NEVER` already.
 
-### Pointer range: `ptr_range=True`
+### Pointer range
 
-Triton decides a tensor's pointer range by `ptr_range() <= 2**31 - 1` when the
-tensor has a `ptr_range` attribute, else by its storage size. intj reads the
-storage size alone unless the parameter is annotated `Arg(ptr_range=True)`.
-Then, on every call, it does what Triton does: `hasattr(x, "ptr_range")`, and if
-that holds, a second lookup and `x.ptr_range()`. Only the first lookup's
-`AttributeError` is swallowed. That costs one or two attribute lookups per
-tensor per call, so it is off by default. A miss compiles the range its key
-measured. It applies wherever intj measures the range (a `RUNTIME` `RANGE32`
-on AMD, or an `ASSUME`d one under `verify_annotation=True`); on a parameter whose range is
-never measured (a non-pointer, `NEVER`, `do_not_specialize`, a baked value)
-it raises at `check()`.
+`Param(spec={RANGE32: RUNTIME})` measures the tensor's storage size directly.
+`Param(spec={PTR_RANGE: RUNTIME})` checks for `ptr_range()` and uses its
+result when available. Storage size is the fallback. The method path uses
+one or two Python attribute lookups per tensor, so `PTR_RANGE` is opt-in.
+
+An active `PTR_RANGE` takes precedence over the `RANGE32` default. Explicit
+`RUNTIME` or `ASSUME` entries for both facts are rejected because they set
+the same Triton attribute. `PTR_RANGE: NEVER` leaves the storage rule in
+effect. To disable range specialization entirely, use `RANGE32: NEVER`
+and leave `PTR_RANGE` inactive.
+
+On AMD, a miss compiles the range measured for its key. With `ASSUME` and
+`verify_annotation=True`, the chosen rule also supplies the measurement
+for verifying the assumption.
+
+### Compact integer constexpr keys
+
+`Param(spec={POWER_OF_TWO_OR_ZERO: ASSUME})` promises an integer constexpr
+whose value is zero or `±2**k`. A passed value uses one key byte. Zero is `0`,
+`2**k` is `k+1`, and `-2**k` is `0x80 | (k+1)`. INTJ checks baked values at
+build time and checks passed values with `verify_annotation=True`.
+`NEVER` selects the regular encoding. `RUNTIME` is refused and
+`spec_default` does not activate this fact.
 
 ## Not supported
 
@@ -552,8 +542,8 @@ first launch that hits it:
   path reads CPython's int and float objects directly (`runtime/cpython_abi.h`),
   so a version it was not tested on is refused rather than read with a
   neighbour's layout.
-- Unsupported parameter annotations (an `Arg` in the kernel signature
-  included), `*args`/`**kwargs`, keyword-only parameters.
+- A `Param` object in the kernel signature, `*args`/`**kwargs`, and
+  keyword-only parameters.
 - `@triton.autotune` and `@triton.heuristics` wrappers. Make the launcher for
   the `@triton.jit` function inside, and give it the values they would choose:
   compile options through `options=` or `dynamic_options`, a `tl.constexpr`

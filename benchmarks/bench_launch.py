@@ -16,7 +16,7 @@ The `--readme` rows report host time per launch for a trivial kernel:
   `cuLaunchKernel` on CUDA).
 - `grid=(0,)` skips the driver call. intj also returns before decoding arguments,
   so this row measures its early-out path, not its full host cost.
-- `decode ns` times the warm `_C_spec_key`: intj's argument decoding plus key
+- `decode ns` times the warm `_c_spec_key`: intj's argument decoding plus key
   computation, the work the zero-volume row skips, without the Python frame
   the public `spec_key` adds.
 - `build s` is a separate, one-shot timer: the first build, from
@@ -34,7 +34,7 @@ import torch
 import triton
 import triton.language as tl
 
-from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, Arg, make_launcher
+from intj import ASSUME, DIV16, NEVER, ONE, RANGE32, Param, make_launcher
 from intj.launcher import module_of
 
 
@@ -122,7 +122,7 @@ def bench_readme(iters, batches):
 
     Checks both launchers' `grid=(1,)` output first (`check_outputs`), then
     times `grid=(1,)` and `grid=(0,)` launches through both and intj's warm
-    `_C_spec_key` (decode and key), and once, its first build from
+    `_c_spec_key` (decode and key), and once, its first build from
     `make_launcher` through `module_of`.
     """
     n = 4096
@@ -136,8 +136,8 @@ def bench_readme(iters, batches):
     launcher = make_launcher(noop)
     module_of(launcher)  # builds: make_launcher alone no longer does
     build_s = (time.perf_counter_ns() - start) / 1e9
-    # _C_spec_key: the public spec_key adds a Python frame (~140 ns)
-    decode_ns = bench(launcher.__self__._C_spec_key, (0, *args), iters, batches, sync)
+    # _c_spec_key: the public spec_key adds a Python frame (~140 ns)
+    decode_ns = bench(launcher.__self__._c_spec_key, (0, *args), iters, batches, sync)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
     check_outputs(launcher, device, stream, x, y, n, 1.5, 128)
@@ -224,17 +224,17 @@ def main(iters=20000, batches=7, no_gpu=False):
     stream = 0 if no_gpu else torch.cuda.current_stream().cuda_stream
     sync = (lambda: None) if no_gpu else torch.cuda.synchronize
     pointer = tl.pointer_type(tl.float32)
-    fixed: dict[str, Arg] = {
-        name: Arg(type=pointer, spec={DIV16: ASSUME, RANGE32: ASSUME})
+    fixed: dict[str, Param] = {
+        name: Param(type=pointer, spec={DIV16: ASSUME, RANGE32: ASSUME})
         for name in ("x", "y", "o")
     }
     fixed.update(
-        n=Arg(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
-        a=Arg(type=tl.float32),  # a float holds no fact: NEVER already
-        BLOCK=Arg(type=tl.int32),
+        n=Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+        a=Param(type=tl.float32),  # a float holds no fact: NEVER already
+        BLOCK=Param(type=tl.int32),
     )
-    reduced: dict[str, Arg] = {
-        name: Arg(type=pointer, spec={DIV16: NEVER, RANGE32: NEVER})
+    reduced: dict[str, Param] = {
+        name: Param(type=pointer, spec={DIV16: NEVER, RANGE32: NEVER})
         for name in ("x", "y", "o")
     }
     reduced.update(n=fixed["n"], a=fixed["a"], BLOCK=fixed["BLOCK"])
@@ -272,7 +272,7 @@ def main(iters=20000, batches=7, no_gpu=False):
         return elapsed
 
     auto_ns = row("auto map")
-    typed_n = {"n": Arg(type=tl.int32)}  # the generic path
+    typed_n = {"n": Param(type=tl.int32)}  # the generic path
     row("generic", typed_n)
     row("reduced key", reduced)
     row("verify off", fixed)
@@ -281,8 +281,8 @@ def main(iters=20000, batches=7, no_gpu=False):
         "baked",
         {
             **fixed,
-            "n": Arg(type=tl.int32, value=n, spec={ONE: NEVER, DIV16: NEVER}),
-            "BLOCK": Arg(type=tl.int32, value=128),
+            "n": Param(type=tl.int32, value=n, spec={ONE: NEVER, DIV16: NEVER}),
+            "BLOCK": Param(type=tl.int32, value=128),
         },
         baked_n=True,
         baked_block=True,
@@ -320,7 +320,7 @@ def bench_dynamic(iters, batches):
             fn, (device, stream, (1,), *dyn, *public), iters, batches, sync
         )
         key_ns = bench(
-            fn.__self__._C_spec_key, (device, *dyn, *public), iters, batches, sync
+            fn.__self__._c_spec_key, (device, *dyn, *public), iters, batches, sync
         )
         print(f"{label:>19} {launch_ns:10.1f} {key_ns:10.1f}")
 

@@ -13,7 +13,7 @@ import torch
 import triton
 
 from intj import compile_options, compiler, make_launcher
-from intj import Arg
+from intj import Param
 from intj.launcher import (
     UnsupportedKernel,
     module_of,
@@ -332,8 +332,8 @@ def test_one_module_per_key():
 
 
 def test_compile_override_is_private_and_restores_built_launcher(power_kernel):
-    first = make_launcher(power_kernel, no_gpu=True, annotations={"N": Arg()})
-    second = make_launcher(power_kernel, no_gpu=True, annotations={"N": Arg()})
+    first = make_launcher(power_kernel, no_gpu=True, annotations={"N": Param()})
+    second = make_launcher(power_kernel, no_gpu=True, annotations={"N": Param()})
     module = module_of(first)
     assert module_of(second).__file__ == module.__file__
     calls = []

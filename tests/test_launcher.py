@@ -28,7 +28,7 @@ from triton.experimental.gluon import language as gl
 import intj
 import intj.backend
 from intj import compiler, make_launcher
-from intj import NEVER, RUNTIME, Arg
+from intj import NEVER, RUNTIME, Param
 from intj.annotation import CanonicalAnnotation
 from intj.launcher import module_of
 from knob_helpers import triton_specialization
@@ -202,13 +202,13 @@ def _kernel_from_source(tmp_path, name, signature):
 
 @dataclasses.dataclass(frozen=True)
 class _OnConstexpr:
-    """A table row's `Arg` for a kernel whose `x` is declared `tl.constexpr`.
+    """A table row's `Param` for a kernel whose `x` is declared `tl.constexpr`.
 
     The kind now comes only from the signature: a row that annotated a runtime
     `x` with the old `Constexpr` takes its kernel through `_with_constexpr`.
     """
 
-    arg: Arg
+    arg: Param
 
 
 def _with_constexpr(jit_func, tmp_path, name="x"):
@@ -241,7 +241,7 @@ def _with_constexpr(jit_func, tmp_path, name="x"):
 
 
 def _unwrap(kernel, annotation, tmp_path):
-    """Returns the kernel and `Arg` a table row means."""
+    """Returns the kernel and `Param` a table row means."""
     if isinstance(annotation, _OnConstexpr):
         return _with_constexpr(kernel, tmp_path), annotation.arg
     return kernel, annotation

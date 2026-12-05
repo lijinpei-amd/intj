@@ -48,7 +48,7 @@ def _cache_key_fields(
     descriptor = (
         types is None
         or len(types) > 1
-        # a RUNTIME fact is one the type holds (`_resolve_modes`)
+        # A RUNTIME fact applies to at least one allowed type.
         or any(mode is Spec.RUNTIME for _, mode in annotation.fact_modes())
     )
     return (CacheKeyField("descriptor", 1),) if descriptor else ()
@@ -250,7 +250,7 @@ class _TensorRange:
     `ptr_range()` reads only what the C launcher reads for the same tensor:
     nothing unless the parameter's pointer-range fact is `RUNTIME` (any other
     behavior discards Triton's answer), and then the tensor's own `ptr_range()`
-    under `Arg(ptr_range=True)` when it has one, else the storage size.
+    under `PTR_RANGE` when it has one, else the storage size.
     Off, the tensor's `ptr_range` attribute is never looked up.
     """
 
@@ -326,7 +326,6 @@ def compiler_input(
         if annotation.kind == "argument":
             fixed_type = annotation.types is not None and len(annotation.types) == 1
             effective = annotation.types[0] if fixed_type and annotation.types else None
-            # a fact not NEVER is one the types hold (`_resolve_modes`)
             modes = annotation.fact_modes()
             runtime = any(mode is Spec.RUNTIME for _, mode in modes)
             if annotation.triton_typed and is_integer(effective):

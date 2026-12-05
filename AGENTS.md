@@ -108,12 +108,10 @@ Python instance storage while preserving the C base layout. The first call runs
 `_build_body`, called by name, and swaps its `ml_meth` from the build shim to
 the rendered entry. C keeps only the build
 lock and that swap: everything else Python does under the lock goes through
-`_C_locked(fn)`, and `_C_set_options` refuses outside it or once built. Every
-attribute and method the C type defines is `_C_*`; a public one in the
-Python subclass backed by C wraps its `_C_foo`. Each option edit comes in two
-forms: `foo` returns a new, unbuilt launcher, and the public `_foo` edits this
-one in place (through `_C_locked`, under the build lock) until it is
-built. No other private helper is named `_` + a public name. The launcher holds
+`_c_locked(fn)`, and `_c_set_options` refuses outside it or once built. The C
+launcher state defines read-only `c_*` properties and `_c_*` methods.
+`resolve_delayed()` returns a new unbuilt launcher with `delayed` resolved.
+`_resolve_delayed()` resolves it in place under the build lock. The launcher holds
 one `MakeLauncherOptions`, `delayed` included, and nothing derived from it: the
 build resolves `delayed`, checks (`build_plan` -> `BuildPlan`, a
 return value only), renders, and returns `(entry, resolved options, signature)`.
@@ -129,7 +127,7 @@ base type so `_C_init` can validate the subtype before reading its fields.
 The rendered C miss path calls `LauncherState._compile_miss(keyblob, nparams,
 device, *dynamic, *args)` by name through the Python C API, the same call from
 every module, and reads back `(function, block_dim, shared, nparams[,
-compiled])`. When a `ptr_range=True` range is keyed, C also passes `ranges=`,
+compiled])`. When `PTR_RANGE` is keyed, C also passes `ranges=`,
 a dict of the pointer ranges the key measured, by parameter index. `_build_body` stores the Python compile state in the launcher's
 `_compile_state` slot after `_C_init` succeeds, before C publishes the rendered
 entry: a `KernelCompiler` (the private compiled-kernel cache, specialization
