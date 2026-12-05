@@ -9,6 +9,7 @@ import textwrap
 import threading
 import time
 import weakref
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -53,6 +54,8 @@ def test_siblings_use_private_modules_from_one_binary():
     first_module, second_module = first.__self__.build(), second.__self__.build()
     assert first_module.__file__ == second_module.__file__
     assert first_module is not second_module
+    assert type(first_module).__basicsize__ > ModuleType.__basicsize__
+    assert gc.get_referents(first_module).count(type(first_module)) == 1
     second_ref = weakref.ref(second_module)
     del second, second_module
     gc.collect()

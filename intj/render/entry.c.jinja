@@ -73,6 +73,10 @@ typedef struct {
 {% endif %}
 } intj_state;
 
+static inline intj_state *intj_module_state(PyObject *module) {
+  return (intj_state *)((char *)module + intj_module_state_offset(alignof(intj_state)));
+}
+
 static const char *const intj_param_names[] = {
 {% for p in params %}    "{{ p.name }}",
 {% endfor %}    NULL};
@@ -844,7 +848,7 @@ static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, in
  * `interner` is the launcher's own intern table: object value -> id, or None
  * if unsupported. */
 static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
-  intj_state *st = (intj_state *)PyModule_GetState(self);
+  intj_state *st = intj_module_state(self);
   intj_bound_launcher *bound = &st->bound;
   PyObject *entry = NULL;
   if (nargs != 2 + {{ grid_py_offset }}) {
@@ -933,7 +937,7 @@ static PyObject *header_size(PyObject *self, PyObject *unused) {
 
 /* Install this load's C launcher base before _C_init can read its fields. */
 static PyObject *intj_set_launcher_type(PyObject *self, PyObject *value) {
-  intj_state *st = (intj_state *)PyModule_GetState(self);
+  intj_state *st = intj_module_state(self);
   if (!PyType_Check(value) ||
       ((PyTypeObject *)value)->tp_basicsize < (Py_ssize_t)sizeof(intj_launcher) ||
       ((PyTypeObject *)value)->tp_itemsize != 0) {
@@ -982,7 +986,7 @@ static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t na
  */
 static PyObject *intj_set_torch_abi(PyObject *self, PyObject *const *args,
                                    Py_ssize_t nargs) {
-  intj_state *st = (intj_state *)PyModule_GetState(self);
+  intj_state *st = intj_module_state(self);
   if (nargs != 1) {
     PyErr_SetString(PyExc_TypeError, "intj: _C_set_torch_abi takes (dtype_index)");
     return NULL;
@@ -1019,8 +1023,27 @@ static PyObject *intj_set_torch_abi(PyObject *self, PyObject *const *args,
   Py_RETURN_NONE;
 }
 
+static PyObject *intj_create(PyObject *spec, PyModuleDef *def) {
+  (void)def;
+  PyObject *name = PyObject_GetAttrString(spec, "name");
+  if (!name)
+    return NULL;
+  PyType_Slot type_slots[] = {
+      {Py_tp_base, &PyModule_Type},
+      {0, NULL}};
+  PyType_Spec type_spec = {
+      "{{ module_name }}._CKernelModule",
+      (int)(intj_module_state_offset(alignof(intj_state)) + sizeof(intj_state)),
+      0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE, type_slots};
+  PyObject *type = PyType_FromSpec(&type_spec);
+  PyObject *module = type ? PyObject_CallOneArg(type, name) : NULL;
+  Py_XDECREF(type);
+  Py_DECREF(name);
+  return module;
+}
+
 static int intj_exec(PyObject *m) {
-  intj_state *st = (intj_state *)PyModule_GetState(m);
+  intj_state *st = intj_module_state(m);
 
   PyObject *torch = PyImport_ImportModule("torch");
   if (!torch)
@@ -1063,7 +1086,9 @@ static int intj_exec(PyObject *m) {
 }
 
 static int intj_traverse(PyObject *m, visitproc visit, void *arg) {
-  intj_state *st = (intj_state *)PyModule_GetState(m);
+  intj_state *st = intj_module_state(m);
+  /* ModuleType's traversal leaves the heap type to the module hook. */
+  Py_VISIT(Py_TYPE(m));
   Py_VISIT(st->launcher_type);
   Py_VISIT(st->torch.tensor_type);
   Py_VISIT(st->torch.param_type);
@@ -1074,7 +1099,7 @@ static int intj_traverse(PyObject *m, visitproc visit, void *arg) {
 }
 
 static int intj_clear(PyObject *m) {
-  intj_state *st = (intj_state *)PyModule_GetState(m);
+  intj_state *st = intj_module_state(m);
   Py_CLEAR(st->launcher_type);
   Py_CLEAR(st->torch.tensor_type);
   Py_CLEAR(st->torch.param_type);
@@ -1085,8 +1110,8 @@ static int intj_clear(PyObject *m) {
 }
 
 static void intj_free(void *m) {
-  intj_state *st = (intj_state *)PyModule_GetState((PyObject *)m);
-  if (st && st->driver)
+  intj_state *st = intj_module_state((PyObject *)m);
+  if (st->driver)
     dlclose(st->driver);
 }
 
@@ -1099,6 +1124,7 @@ static PyMethodDef intj_methods[] = {
     {NULL, NULL, 0, NULL}};
 
 static PyModuleDef_Slot intj_slots[] = {
+    {Py_mod_create, (void *)intj_create},
     {Py_mod_exec, (void *)intj_exec},
 #ifdef Py_mod_multiple_interpreters /* 3.12+; older CPython has no such slot */
     {Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED},
@@ -1108,8 +1134,9 @@ static PyModuleDef_Slot intj_slots[] = {
 #endif
     {0, NULL}};
 
+/* The subtype stores intj_state inline, leaving md_state to the loader. */
 static struct PyModuleDef intj_module = {
-    PyModuleDef_HEAD_INIT, "{{ module_name }}", NULL, sizeof(intj_state),
+    PyModuleDef_HEAD_INIT, "{{ module_name }}", NULL, 0,
     intj_methods,          intj_slots,          intj_traverse, intj_clear,
     intj_free};
 
