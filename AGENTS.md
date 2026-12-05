@@ -2,6 +2,8 @@
 
 Terminology is defined in [CONCETPS.md](CONCETPS.md).
 
+Archtecture of source repo is defined in [ARCH.md](ARCH.md)
+
 Coding style of this repo is defined in [CODING_STYLE.md](CODING_STYLE.md)
 
 ## Shared C/C++ and python definitions
