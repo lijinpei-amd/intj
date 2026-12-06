@@ -523,11 +523,11 @@ def test_random_annotations_key_as_triton_compiles(seed, tensors, truth):
 
 
 def test_host_invariant_catches_overlapping_key_fields(monkeypatch, tensors, truth):
-    original = plan._layout_fields
+    original = plan._spec_key
 
-    def overlapping(fields):
+    def overlapping(variable_args, dynamic_options=()):
         # every descriptor on the first one's byte: the last write wins
-        placed = original(fields)
+        placed = original(variable_args, dynamic_options)
         first = next(f.offset for _, f in placed.fields if f.kind == "descriptor")
         return dataclasses.replace(
             placed,
@@ -539,7 +539,7 @@ def test_host_invariant_catches_overlapping_key_fields(monkeypatch, tensors, tru
             ),
         )
 
-    monkeypatch.setattr(plan, "_layout_fields", overlapping)
+    monkeypatch.setattr(plan, "_spec_key", overlapping)
     with pytest.raises(AssertionError, match="collides"):
         check(axpy, None, axpy_cases(tensors, optional=False), truth)
 

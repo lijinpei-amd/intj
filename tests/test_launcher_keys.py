@@ -62,7 +62,6 @@ from test_launcher import (
     _unwrap,
     keyed_store,
     scale,
-    uses_global,
 )
 
 # the fixtures this file's tests take as parameters
@@ -559,11 +558,6 @@ def test_launcher_requires_triton_extra(monkeypatch, version):
         f"intj: Triton >=3.7 is required; install `intj[launcher]`{found}"
     )
     assert isinstance(excinfo.value.__cause__, ModuleNotFoundError) == (version is None)
-
-
-def test_refuses_kernel_reading_globals():
-    with pytest.raises(UnsupportedKernel, match="global variable"):
-        make_launcher(uses_global).__self__.check()
 
 
 @pytest.mark.parametrize(

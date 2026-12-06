@@ -18,7 +18,6 @@ launcher = make_launcher(
     no_gpu=False,          # host decode/cache path, without GPU work
     verify_annotation=False,
     return_compiled=False, # return the cached Triton CompiledKernel
-    assume_constant_globals=False, # accept kernels reading globals
     ndebug=True,           # compile the module with NDEBUG (asserts off)
     delayed=None,          # () -> more of these keywords, replacing them, run on first use
 )
@@ -182,34 +181,6 @@ bytes, not just a tensor view.
 the same object for every call of one specialization. A zero-volume grid then
 still compiles or finds the kernel but does not dispatch it. It needs GPU mode.
 
-#### `assume_constant_globals`
-
-`assume_constant_globals=True` accepts a kernel that reads global variables
-(`X = tl.constexpr(...)`, or a plain value a `constexpr_function` reads),
-which is refused by default. The caller promises **those globals stay constant
-after Triton hashes the kernel**. `check()` and first build compare the live
-values with the original JIT function's saved snapshot. A change raises
-`RuntimeError`, including when building a second launcher from that function.
-Launches skip revalidation under the caller's promise.
-A hit after a global changes still uses the cached GPU kernel, and a later miss
-can compile with the new value under the previously computed identity. The
-launcher extension can be reused across different global values when the other
-render inputs match. Values must be `tl.constexpr` wrappers, `int`,
-`float`, `bool`, `str`, `None`, `tl.dtype`, enum members (Gluon's
-`PropagateNan.ALL`), classes, or tuples of these; anything else raises
-`UnsupportedKernel` naming the global and its type. Only the globals `check()`'s
-walk records are covered: see [Globals](#globals).
-
-A class global, such as a `NamedTuple` the kernel constructs or a Gluon layout
-class like `AMDWMMALayout`, is subject to the same promise. Each launcher emits
-an `intj.ClassGlobalWarning` (a `RuntimeWarning`) on every `check()` and at its
-build, naming the classes.
-Silence it with
-`warnings.filterwarnings("ignore", category=intj.ClassGlobalWarning)` or
-`-W ignore::intj.ClassGlobalWarning`. Two kernels that differ only in a plain
-global can receive the same GPU binary from Triton's compile cache. INTJ uses
-that cache for kernel compilation. See [Globals](#globals).
-
 #### `ndebug`
 
 `ndebug=True`, the default, defines `NDEBUG` at the top of the rendered source,
@@ -346,31 +317,25 @@ signature types INTJ supports.
 that Triton's dependency walk rejects, such as one with an unquoted
 `typing.Optional[...]`, raises Triton's error. If a failed walk leaves a
 recursion placeholder in the function's cache, subsequent checks refuse it.
-A reference such as `x: Tensor` with `from torch import Tensor` is subject to
-the same global checks as other references the walk records.
 
 #### Globals
 
-The installed Triton version supplies the dependency walk and its recorded
-globals. INTJ applies [`assume_constant_globals`](#assume_constant_globals) to
-that record. Defaults such as `n=cfg.G` and `n=getattr(cfg, "G")` follow
-Triton's handling of values evaluated at function definition time.
-
-Known limitations, as in native Triton:
-- **Reads the walk does not see** are neither refused nor keyed: the value at
-  the first compile is baked into the binary. These can include direct reads
-  such as `cfg.G`, reads through a shadowed closure name, and globals of a cold
-  callee on Triton 3.7. They also include `getattr` and `hasattr` on a module,
-  a module alias (`local: tl.constexpr = cfg`), a function reached
-  through `getattr`, a local alias or an argument (with its globals), and a
-  dynamic read in a `triton.constexpr_function` (`getattr(cfg, "G")`,
-  `vars(...)`). Keep such state in arguments.
-- **Triton's disk cache key.** intj compiles under Triton's own key, which does
-  not tell some inputs apart: the reads above, a plain global's value, a
-  `tl.constexpr` JIT function's `noinline` or bound defaults, and constexprs
-  such as `7` and `"7"`. A compile can then load the binary another compile
-  stored under the same key. A private `TRITON_CACHE_DIR` per configuration
-  avoids it.
+**Known defect:** INTJ does not track, validate, or revalidate Python global
+variables read by a kernel. Callers must keep globals constant after Triton
+hashes the kernel:
+- Changing a global after a kernel is compiled is **not detected**: cache hits
+  keep launching the previously compiled binary, and later cache misses can
+  compile with the new value under Triton's stale `cache_key` (unlike native
+  Triton, which revalidates `used_global_vals` on every launch and raises
+  `RuntimeError`).
+- **Triton's disk cache key:** intj compiles under Triton's own key, which does
+  not tell some inputs apart: reads the walk misses (such as `cfg.G`, shadowed
+  closure names, `getattr`/`hasattr` on a module, or dynamic reads inside a
+  `triton.constexpr_function`), a plain global's value, a `tl.constexpr` JIT
+  function's `noinline` or bound defaults, and constexprs such as `7` and `"7"`.
+  A compile can then load the binary another compile stored under the same key.
+  A private `TRITON_CACHE_DIR` per configuration avoids it. Keep changing state
+  in kernel arguments.
 
 A `@triton.jit` function passed as a `tl.constexpr` keys the launcher as Triton
 keys its specialization: by its source (`cache_key`).
@@ -550,9 +515,6 @@ first launch that hits it:
   `tl.dtype` / JIT-function values for anything but an untyped `tl.constexpr`.
 - Tensor subclasses other than `torch.nn.Parameter` — the fast path gates on exact
   type, because a subclass can redefine what `data_ptr()` means.
-- Kernels that read global variables (triton revalidates those on every launch;
-  intj does not, so it refuses instead of silently launching a stale kernel),
-  unless `assume_constant_globals=True` promises they never change.
 - Triton's compile hooks `knobs.runtime.add_stages_inspection_hook`,
   `jit_cache_hook` and `jit_post_compile_hook`: intj neither keys its kernels
   on them nor calls them. Refused at `check()` and before every compile; a
@@ -562,13 +524,17 @@ first launch that hits it:
 - Kernels with pre-run hooks, `num_ctas > 1`, cooperative launches, or non-zero
   global/profile scratch.
 
-Not refused, and **not detected**: a tensor whose `TensorImpl` overrides `numel()` or
-`storage_offset()` rather than storing them, i.e. one with a custom sizes/strides
-policy. `torch.nested.nested_tensor(...)` is the case that exists today, and it is
-*exact-type* `torch.Tensor`, so the type gate above does not catch it. Its stored
-`numel_` is 0 while `numel()` reports the real count, so intj reads it as empty and
-passes a null pointer to the kernel; the launch then faults on the GPU rather than
-raising. `.to_mkldnn()` has no storage at all and is refused cleanly.
+Not refused, and **not detected**:
+- **Mutated Python globals** (known defect): intj does not revalidate globals
+  read by a kernel; mutating one after Triton hashes/compiles the kernel
+  silently launches the cached binary on hits (see [Globals](#globals)).
+- A tensor whose `TensorImpl` overrides `numel()` or
+  `storage_offset()` rather than storing them, i.e. one with a custom sizes/strides
+  policy. `torch.nested.nested_tensor(...)` is the case that exists today, and it is
+  *exact-type* `torch.Tensor`, so the type gate above does not catch it. Its stored
+  `numel_` is 0 while `numel()` reports the real count, so intj reads it as empty and
+  passes a null pointer to the kernel; the launch then faults on the GPU rather than
+  raising. `.to_mkldnn()` has no storage at all and is refused cleanly.
 
 This is a deliberate limitation of reading the fields rather than calling the
 accessors, which can throw. Neither kind of tensor is a usable triton kernel

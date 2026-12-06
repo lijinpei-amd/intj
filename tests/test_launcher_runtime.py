@@ -7,13 +7,13 @@ Kernels and shared helpers live in `test_launcher.py`.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import inspect
 import itertools
 import pathlib
 import subprocess
 import sys
-import warnings
 
 import pytest
 import torch
@@ -64,18 +64,12 @@ from test_launcher import (
 RENDER_DUMP_FILE = "test_launcher.py"
 
 
-def test_constant_globals_are_a_caller_promise():
-    """A kernel reading a constexpr global is refused unless the caller promises.
-
-    With `assume_constant_globals=True` it launches with the value triton saw
-    when it hashed the kernel, in both call forms.
-    """
-    with pytest.raises(UnsupportedKernel, match="assume_constant_globals"):
-        make_launcher(reads_constexpr_global).__self__.check()
+def test_constexpr_global_launches():
+    """A kernel reading a constexpr global launches with Triton's value."""
     x = torch.randn(64, device="cuda")
     for launch in (
-        make_launcher(reads_constexpr_global, assume_constant_globals=True),
-        make_launcher(assume_constant_globals=True)(reads_constexpr_global),
+        make_launcher(reads_constexpr_global),
+        make_launcher()(reads_constexpr_global),
     ):
         o = torch.empty(64, device="cuda")
         launch(0, 0, 1, x, o, 64, 64)
@@ -85,9 +79,9 @@ def test_constant_globals_are_a_caller_promise():
 def test_constant_globals_are_not_rechecked_on_a_hit(monkeypatch):
     """No per-launch read: changing the global after the build is not seen.
 
-    Unsupported and undetected (docs/Usage.md); Triton raises instead.
+    Known defect (docs/Usage.md); Triton raises instead.
     """
-    launch = make_launcher(reads_constexpr_global, assume_constant_globals=True)
+    launch = make_launcher(reads_constexpr_global)
     x = torch.randn(64, device="cuda")
     o = torch.empty(64, device="cuda")
     launch(0, 0, 1, x, o, 64, 64)
@@ -149,7 +143,7 @@ def test_different_global_values_reuse_launcher_binary(tmp_path, kind):
         path = tmp_path / str(i) / f"globals_{kind}.py"
         kernels.append(_module_kernel(path, template.format(tiles=tiles)))
     assert (kernels[0].cache_key == kernels[1].cache_key) == (kind == "plain")
-    launches = [make_launcher(k, assume_constant_globals=True) for k in kernels]
+    launches = [make_launcher(k) for k in kernels]
     out = []
     for launch in launches:
         o = torch.zeros(1, device="cuda", dtype=torch.int32)
@@ -160,53 +154,6 @@ def test_different_global_values_reuse_launcher_binary(tmp_path, kind):
     assert first is not second
     if kind == "constexpr":
         assert out == [1, 2]
-
-
-def test_global_values_canonicalize_or_refuse(tmp_path):
-    from triton._C.libtriton import ir
-
-    from intj.render.plan import _canonical_global
-
-    assert _canonical_global(tl.constexpr(ir.PROPAGATE_NAN.ALL)) == (
-        "constexpr",
-        ("enum", "triton._C.libtriton.ir", "PROPAGATE_NAN", "ALL"),
-    )
-    assert _canonical_global(((1, 2), tl.constexpr(True))) == (
-        "tuple",
-        ("tuple", ("int", "1"), ("int", "2")),
-        ("constexpr", ("bool", True)),
-    )
-    # Triton's `used_global_vals` holds a `deepcopy` of the global (jit.py's
-    # `record_reference`), and a pybind11 enum member does not deepcopy to
-    # itself, unlike a Python `enum.Enum` member. Canonicalization must not
-    # rely on identity with the live member.
-    import copy
-    import enum
-
-    deepcopied = copy.deepcopy(ir.PROPAGATE_NAN.ALL)
-    assert deepcopied is not ir.PROPAGATE_NAN.ALL
-    assert _canonical_global(tl.constexpr(deepcopied)) == (
-        "constexpr",
-        ("enum", "triton._C.libtriton.ir", "PROPAGATE_NAN", "ALL"),
-    )
-
-    class _PyEnum(enum.Enum):
-        ALL = 1
-
-    py_deepcopied = copy.deepcopy(_PyEnum.ALL)
-    assert py_deepcopied is _PyEnum.ALL  # Python enums are singletons
-    assert _canonical_global(py_deepcopied) == (
-        "enum",
-        __name__,
-        "test_global_values_canonicalize_or_refuse.<locals>._PyEnum",
-        "ALL",
-    )
-    opaque = _module_kernel(
-        tmp_path / "opaque_global.py", _TILES_KERNEL.format(tiles="object()")
-    )
-    with pytest.raises(UnsupportedKernel, match="'TILES' holds a object") as info:
-        make_launcher(opaque, assume_constant_globals=True).__self__.check()
-    assert "as an argument" not in str(info.value)
 
 
 _CLASS_KERNEL = """
@@ -229,35 +176,15 @@ def kernel(o):
 """
 
 
-def test_class_global_is_keyed_by_name_and_warns_once_per_build(tmp_path):
-    """A class global (the NamedTuple repro) needs the constant globals promise.
-
-    It is refused by default, and launched under `assume_constant_globals=True`
-    with one ClassGlobalWarning per check and per build, and none on a launch.
-    """
-    from intj import ClassGlobalWarning
-
+def test_class_global_launches(tmp_path):
+    """A class global (the NamedTuple repro) launches directly."""
     kernel = _module_kernel(tmp_path / "class_global.py", _CLASS_KERNEL.format(cls="A"))
-    with pytest.raises(UnsupportedKernel, match="assume_constant_globals"):
-        make_launcher(kernel).__self__.check()
-    with pytest.warns(ClassGlobalWarning, match=r"\['class_global\.A'\]") as record:
-        launch = make_launcher(kernel, assume_constant_globals=True)
-        launch.__self__.check()
-    assert len(record) == 1
-    assert record[0].filename == __file__  # stacklevel points at the caller
+    launch = make_launcher(kernel)
+    launch.__self__.check()
     o = torch.zeros(1, device="cuda", dtype=torch.int32)
-    with pytest.warns(ClassGlobalWarning):
-        launch(0, 0, 1, o)  # the build checks again, and the miss
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        launch(0, 0, 1, o)  # a hit
+    launch(0, 0, 1, o)
+    launch(0, 0, 1, o)
     assert o.item() == 3
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        warnings.filterwarnings("ignore", category=ClassGlobalWarning)
-        make_launcher(
-            kernel, assume_constant_globals=True
-        ).__self__.check()  # filterable
 
 
 def test_different_class_globals_reuse_launcher_binary(tmp_path):
@@ -268,11 +195,9 @@ def test_different_class_globals_reuse_launcher_binary(tmp_path):
         path = tmp_path / cls / "class_global.py"
         kernels.append(_module_kernel(path, _CLASS_KERNEL.format(cls=cls)))
     assert kernels[0].cache_key == kernels[1].cache_key
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", intj.ClassGlobalWarning)
-        launches = [make_launcher(k, assume_constant_globals=True) for k in kernels]
-        for launch in launches:
-            launch.__self__.check()  # the check and the build both warn
+    launches = [make_launcher(k) for k in kernels]
+    for launch in launches:
+        launch.__self__.check()
     first, second = (module_of(launch) for launch in launches)
     assert first.__file__ == second.__file__
     assert first is not second
@@ -283,12 +208,10 @@ def test_gluon_layout_class_global_launches():
     target = triton.runtime.driver.active.get_current_target()
     assert target is not None
     warp = target.warp_size
-    with pytest.warns(intj.ClassGlobalWarning, match="BlockedLayout"):
-        launch = make_launcher(gluon_class_global, assume_constant_globals=True)
-        launch.__self__.check()
+    launch = make_launcher(gluon_class_global)
+    launch.__self__.check()
     o = torch.full((256,), -1, device="cuda", dtype=torch.int32)
-    with pytest.warns(intj.ClassGlobalWarning, match="BlockedLayout"):
-        launch(0, 0, 1, o, 256, warp)  # the build checks again
+    launch(0, 0, 1, o, 256, warp)
     torch.testing.assert_close(o, torch.arange(256, device="cuda", dtype=torch.int32))
 
 
@@ -855,14 +778,29 @@ def test_dynamic_values_are_never_coarser_than_triton():
     check_dynamic_invariant()
 
 
+def _drop_dynamic_field(monkeypatch, dropped):
+    original = plan._spec_key
+
+    def without_dropped(variable_args, dynamic_options=()):
+        key = original(variable_args, dynamic_options)
+        dropped_owners = {
+            -1 - j for j, opt in enumerate(dynamic_options) if opt.name == dropped
+        }
+        return dataclasses.replace(
+            key,
+            fields=tuple(
+                (owner, field)
+                for owner, field in key.fields
+                if owner not in dropped_owners
+            ),
+        )
+
+    monkeypatch.setattr(plan, "_spec_key", without_dropped)
+
+
 @pytest.mark.parametrize("dropped", _DYNAMIC)
 def test_dynamic_invariant_catches_a_dropped_value(monkeypatch, dropped):
-    original = plan._dynamic_key_fields
-    monkeypatch.setattr(
-        plan,
-        "_dynamic_key_fields",
-        lambda name: () if name == dropped else original(name),
-    )
+    _drop_dynamic_field(monkeypatch, dropped)
     with pytest.raises(AssertionError, match="collides"):
         check_dynamic_invariant()
 
@@ -1054,12 +992,7 @@ def test_option_parameters_are_never_coarser_than_triton(dynamic):
 
 
 def test_option_parameter_invariant_catches_a_dropped_dynamic_value(monkeypatch):
-    original = plan._dynamic_key_fields
-    monkeypatch.setattr(
-        plan,
-        "_dynamic_key_fields",
-        lambda name: () if name == "num_warps" else original(name),
-    )
+    _drop_dynamic_field(monkeypatch, "num_warps")
     with pytest.raises(AssertionError, match="collides"):
         check_option_parameter_invariant(("num_warps",))
 

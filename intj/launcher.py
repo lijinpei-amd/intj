@@ -296,9 +296,6 @@ def make_launcher(
         return_compiled: Return the cached Triton CompiledKernel after a
             successful launch, including on a zero-volume grid. Requires GPU
             mode.
-        assume_constant_globals: Accept a kernel that reads global variables.
-            Checks and builds compare recorded values with Triton's snapshot.
-            The caller promises those values stay constant during launches.
         ndebug: Compile the module with `NDEBUG` defined, so `assert()` in
             CPython's headers and intj's runtime is compiled out. False keeps
             them live, for debugging; it builds a separate module.

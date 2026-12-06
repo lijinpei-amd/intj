@@ -34,7 +34,6 @@ class MakeLauncherOptions:
     no_gpu: bool = False
     verify_annotation: bool = False
     return_compiled: bool = False
-    assume_constant_globals: bool = False
     ndebug: bool = True
     delayed: Callable[[], Mapping[str, Any]] | None = None
 
@@ -65,7 +64,6 @@ class MakeLauncherKwargs(TypedDict, total=False):
     no_gpu: bool
     verify_annotation: bool
     return_compiled: bool
-    assume_constant_globals: bool
     ndebug: bool
 
 

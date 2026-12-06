@@ -55,7 +55,6 @@ def test_none_kernel_is_rejected_not_a_decorator_factory():
     "kwargs,match",
     [
         ({"no_gpu": 1}, "no_gpu must be a bool"),
-        ({"assume_constant_globals": None}, "assume_constant_globals must be a bool"),
         ({"ndebug": 0}, "ndebug must be a bool"),
         ({"options": [("num_warps", 4)]}, "options must be None or a mapping"),
         ({"annotations": {0: int}}, "annotations must be None or a mapping"),

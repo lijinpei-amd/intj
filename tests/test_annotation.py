@@ -282,15 +282,16 @@ def test_range_facts_resolve_one_measurement(tmp_path, spec, default, expected):
 def test_power_of_two_or_zero_selects_the_constexpr_payload_width(
     tmp_path, mode, width
 ):
-    from intj.render.plan import _cache_key_fields
+    from intj.render.plan import _spec_key
 
     kernel = kernel_with_params(tmp_path, "N: tl.constexpr")
     annotations = {"N": Param(type=tl.int64, param_spec={POWER_OF_TWO_OR_ZERO: mode})}
     (n,) = resolve_annotations(kernel, annotations)
     assert n.annotation.power_of_two_or_zero is (mode is ASSUME)
-    assert [(f.kind, f.width) for f in _cache_key_fields(n.annotation)] == [
-        ("payload", width)
-    ]
+    assert [
+        (f.kind, f.width)
+        for f in _spec_key(_launcher_params((n,))[0]).fields_of(n.index)
+    ] == [("payload", width)]
     launch = intj.make_launcher(kernel, annotations=annotations, no_gpu=True)
     key, nparams = launch.__self__.spec_key(0, 128)
     assert nparams == 0
@@ -589,59 +590,10 @@ def test_a_helper_s_typing_hint_is_refused_at_check(tmp_path, where):
         _check(kernel)
 
 
-def test_a_hint_written_through_a_global_name_is_a_global(tmp_path):
-    """Triton's walk records `Tensor`, and its code generator cannot read it."""
-    kernel = kernel_from_source(
-        tmp_path, _HINT_IMPORTS + "@triton.jit\ndef kernel(x: Tensor, n):\n    pass\n"
-    )
-    with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['Tensor'\]"):
-        _check(kernel)
-
-
-def test_second_launcher_rejects_a_changed_global(tmp_path, monkeypatch):
-    kernel = kernel_from_source(
-        tmp_path,
-        _HINT_IMPORTS + "G = tl.constexpr(7)\n\n"
-        "@triton.jit\ndef kernel(out):\n    tl.store(out, G)\n",
-    )
-    first = intj.make_launcher(kernel, no_gpu=True, assume_constant_globals=True)
-    first.__self__.build()
-    monkeypatch.setitem(kernel.fn.__globals__, "G", tl.constexpr(9))
-    second = intj.make_launcher(kernel, no_gpu=True, assume_constant_globals=True)
-
-    for check in (second.__self__.check, second.__self__.build):
-        with pytest.raises(RuntimeError, match=r"Global variable G has changed"):
-            check()
-
-
 _HELPER = (
     "G = 3\n\n@triton.jit\ndef helper(v{hint}):\n    return v + {value}\n\n"
     "@triton.jit\ndef kernel(x{root}, o):\n    tl.store(o, helper(tl.load(x)))\n"
 )
-
-
-@pytest.mark.parametrize(
-    "future",
-    ["", "from __future__ import annotations\n"],
-    ids=["evaluated", "postponed"],
-)
-@pytest.mark.parametrize(
-    "hint", [": tl.tensor | None", ""], ids=["hinted-helper", "plain-helper"]
-)
-def test_a_helper_reading_a_global_is_refused_every_time(tmp_path, future, hint):
-    """A recorded global in a callee requires the constant globals promise."""
-    root = ": torch.Tensor | None"
-    kernel = kernel_from_source(
-        tmp_path,
-        future + _HINT_IMPORTS + _HELPER.format(hint=hint, value="G", root=root),
-    )
-    helper = kernel.fn.__globals__["helper"]
-    helper.cache_key  # Triton 3.7 merges the callee's snapshot before hashing it.
-    for _ in range(2):
-        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
-            _check(kernel)
-        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
-            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
 
 
 @pytest.mark.parametrize(
@@ -676,74 +628,6 @@ def test_a_hinted_helper_launches_as_the_unhinted_one(tmp_path, future):
         assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(
             0, *args
         )
-
-
-_CLOSURE = """
-import triton
-import triton.language as tl
-
-G = 3
-
-@triton.jit
-def helper(v):
-    return v
-
-
-def make():
-    @triton.jit
-    def helper(v):
-        return v + G
-
-    @triton.jit
-    def kernel(x, o):
-        tl.store(o, helper(tl.load(x)))
-
-    return kernel
-
-
-kernel = make()
-"""
-
-_QUALIFIED_READER = """
-import types
-import triton
-import triton.language as tl
-
-G = 3
-
-@triton.jit
-def _helper(v):
-    return v + G
-
-cfg = types.ModuleType("cfg")
-cfg.helper = _helper
-
-@triton.jit
-def kernel(x, o):
-    tl.store(o, cfg.helper(tl.load(x)))
-"""
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        _CLOSURE,
-        _QUALIFIED_READER,
-        _HINT_IMPORTS
-        + "import types\ncfg = types.ModuleType('cfg')\ncfg.G = tl.constexpr(7)\n\n"
-        "@triton.jit\ndef helper(v: tl.tensor | None):\n    return v + cfg.G\n\n"
-        "@triton.jit\ndef kernel(x, o):\n    tl.store(o, helper(tl.load(x)))\n",
-    ],
-    ids=["closure-shadows-global", "module-member", "module-attribute"],
-)
-def test_check_uses_tritons_global_discovery(tmp_path, source):
-    kernel = kernel_from_source(tmp_path, source)
-    kernel.cache_key  # Populates the snapshot this Triton version discovers.
-    if kernel.used_global_vals:
-        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
-            _check(kernel)
-    else:
-        _check(kernel)
 
 
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
@@ -1103,13 +987,13 @@ def test_fixed_facts_add_no_key_bytes(tmp_path, ty, fixed, assumed):
 
     Assuming the same fact alone measures the others, in one descriptor byte.
     """
-    from intj.render.plan import _cache_key_fields
+    from intj.render.plan import _spec_key
 
     kernel = kernel_with_params(tmp_path, "x")
 
     def key_fields(spec):
         resolved = resolve_annotations(kernel, {"x": Param(type=ty, param_spec=spec)})
-        return _cache_key_fields(resolved[0].annotation)
+        return _spec_key(_launcher_params(resolved)[0]).fields_of(0)
 
     assert key_fields(fixed) == ()
     assert [field.kind for field in key_fields(assumed)] == ["descriptor"]
@@ -1147,12 +1031,27 @@ def test_make_launcher_resolves_before_target_discovery(tmp_path, monkeypatch):
 def test_layout_key_fields_are_grouped_by_descending_alignment(
     widths, expected_offsets, device_offset, nwords
 ):
-    from intj.render.key import CacheKeyField
-    from intj.render.plan import _layout_fields
+    from intj.annotation import CanonicalAnnotation
+    from intj.render.key import LauncherParamVariableArgument
+    from intj.render.plan import _spec_key
 
-    layout = _layout_fields(
+    type_for_width = {8: "i64", 4: "i32", 2: "i16", 1: "i8"}
+    layout = _spec_key(
         tuple(
-            (index, CacheKeyField("payload", width))
+            LauncherParamVariableArgument(
+                f"p{index}",
+                index,
+                index,
+                CanonicalAnnotation(
+                    "constexpr",
+                    (type_for_width[width],),
+                    NEVER,
+                    NEVER,
+                    NEVER,
+                    False,
+                    (),
+                ),
+            )
             for index, width in enumerate(widths)
         )
     )
