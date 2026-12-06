@@ -1,5 +1,3 @@
-"""`MakeLauncherOptions`: every `make_launcher` keyword, as one value."""
-
 from __future__ import annotations
 
 import dataclasses
@@ -11,18 +9,6 @@ from .annotation import Param, Spec
 
 @dataclasses.dataclass(frozen=True)
 class MakeLauncherOptions:
-    """Every `make_launcher` keyword, stored as given.
-
-    Nothing is validated here: `k.__self__.check()`, at the latest the first
-    call, checks the values with the errors `make_launcher` used to raise.
-    Mappings and the `dynamic_options` sequence are copied, so a caller
-    changing its dict or list afterwards does not change the launcher.
-    `k.__self__.options` is a launcher's; `dataclasses.replace` makes variants.
-
-    `delayed`, if set, is called at the first `check()` or call; its keywords
-    replace these.  Once a launcher is built its `options` has `delayed=None`.
-    """
-
     jit_func: Any
     options: Mapping[str, Any] | None = None
     dynamic_options: Sequence[str] = ()
@@ -38,8 +24,6 @@ class MakeLauncherOptions:
     delayed: Callable[[], Mapping[str, Any]] | None = None
 
     def __post_init__(self) -> None:
-        # a snapshot: check() reads these later; anything else stays as given
-        # for check() to report
         for name in ("options", "annotations"):
             value: object = getattr(self, name)
             if isinstance(value, Mapping):
@@ -48,12 +32,10 @@ class MakeLauncherOptions:
             try:
                 object.__setattr__(self, "dynamic_options", tuple(self.dynamic_options))
             except TypeError:
-                pass  # not iterable
+                pass
 
 
 class MakeLauncherKwargs(TypedDict, total=False):
-    """`make_launcher`'s `**kwargs`: `MakeLauncherOptions`'s fields but `jit_func` and `delayed`."""
-
     options: Mapping[str, Any] | None
     dynamic_options: Sequence[str]
     grid_arg_num: int | None
@@ -67,7 +49,6 @@ class MakeLauncherKwargs(TypedDict, total=False):
     ndebug: bool
 
 
-#: the keywords `make_launcher` passes through `**kwargs` and `delayed` may return
 OPTION_FIELDS: frozenset[str] = frozenset(
     f.name for f in dataclasses.fields(MakeLauncherOptions)
 ) - {"jit_func", "delayed"}

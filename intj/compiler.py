@@ -1,10 +1,3 @@
-"""Compiles a launcher's kernel on cache misses and returns the record C launches.
-
-`KernelCompiler` turns a miss into a record. Triton reaches it through one
-port, `triton_load`: tests replace it to count or fake compiles, and intj's own
-refusals still apply to whatever it returns.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -34,7 +27,6 @@ if TYPE_CHECKING:
     from .options import MakeLauncherOptions
     from .render.plan import RenderPlan
 
-# triton ships no type information
 JitFunction = Any
 CompiledKernel = Any
 
@@ -45,9 +37,7 @@ def triton_load(
     target: Any,
     canonical_options: Any,
 ) -> CompiledKernel:
-    """Compiles with Triton and loads the binary on the current device."""
     _imports.ensure_triton_imported()
-    # through the module, so a patched `triton.compiler.compile` is the one called
     kernel = _imports.triton.compiler.compile(
         source.ast_source(jit_func),
         target=target,
@@ -59,11 +49,6 @@ def triton_load(
 
 @dataclasses.dataclass(frozen=True)
 class _Identity:
-    """What one compile is cached and self-checked by.
-
-    Knobs change the binary even where they feed no option.
-    """
-
     compiler_input: CompilerInput
     options_hash: str
     knobs: tuple[tuple[str, object], ...]
@@ -73,13 +58,6 @@ _AUTO: Any = object()
 
 
 class KernelCompiler:
-    """Compiles `jit_func` for cache misses, once per identity and device.
-
-    A launcher stores one in `_compile_state` (`for_build`). It holds the
-    compiled kernels, their lock, the identity each key compiled, and the
-    launcher's compile override.
-    """
-
     def __init__(
         self,
         jit_func: JitFunction,
@@ -102,13 +80,9 @@ class KernelCompiler:
         self.target = backends.current_target() if target is _AUTO else target
         self.backend = _imports.make_backend(self.target)
         self._compile_options = compile_options_plan or CompileOptionsPlan({}, {})
-        # weak where the records own their CompiledKernel (return_compiled):
-        # the cache must not keep it alive past them
         self._compiled: MutableMapping[tuple[object, ...], CompiledKernel] = (
             weakref.WeakValueDictionary() if return_compiled else {}
         )
-        # Reentrant: a compile can launch this kernel again (a nested miss on
-        # the same thread).
         self._lock = threading.RLock()
         self._variable_args = variable_args
         self._baked_params = baked_params
@@ -119,7 +93,6 @@ class KernelCompiler:
                 self.backend, (*variable_args, *baked_params)
             )
         )
-        # a dynamic option parameter's value comes with each miss's dynamic values
         self._dynamic_params = {
             opt.name: opt.kernel_param_index
             for opt in dynamic_options
@@ -127,7 +100,6 @@ class KernelCompiler:
         }
         self._fixed = {p.name: p.value for p in baked_params if p.name in fed}
         self._per_call = {p.name: p.call_index for p in variable_args if p.name in fed}
-        # Without per-call values every record has the same options.
         self._fixed_options = (
             self._compile_options.resolve_miss(
                 self.target, self.jit_func, self._fixed, {}
@@ -149,12 +121,10 @@ class KernelCompiler:
 
     @classmethod
     def host(cls) -> KernelCompiler:
-        """Returns a compiler that compiles nothing: a host build's."""
         return cls(None)
 
     @classmethod
     def for_build(cls, option: MakeLauncherOptions, b: RenderPlan) -> KernelCompiler:
-        """Returns the compiler of a launcher's misses, for its checked build."""
         backend, target = backends.select(option.no_gpu)
         if target is None:
             return cls.host()
@@ -170,13 +140,11 @@ class KernelCompiler:
         )
 
     def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel:
-        """Returns the kernel for `identity` on the current device, compiled once."""
         key = (identity, backends.current_device())
         with self._lock:
             kernel = self._compiled.get(key)
             if kernel is None:
-                compile_options.refuse_compile_hooks()  # set since the build
-                # looked up on each compile, so a test can replace it
+                compile_options.refuse_compile_hooks()
                 fresh = triton_load(
                     self.jit_func, identity.compiler_input, self.target, canonical
                 )
@@ -187,14 +155,12 @@ class KernelCompiler:
                     raise UnsupportedKernel(
                         "intj: launch_cooperative_grid is not supported"
                     )
-                if getattr(md, "launch_pdl", False):  # NVIDIA only
+                if getattr(md, "launch_pdl", False):
                     raise UnsupportedKernel("intj: launch_pdl is not supported")
                 if getattr(md, "global_scratch_size", 0) or md.profile_scratch_size:
                     raise UnsupportedKernel(
                         "intj: kernels requiring scratch memory are not supported"
                     )
-                # a nested miss may have stored one meanwhile; its record may
-                # already be cached, so its kernel is the one that must stay
                 kernel = self._compiled.setdefault(key, fresh)
         return kernel
 
@@ -205,10 +171,6 @@ class KernelCompiler:
         device: int,
         *args: Any,
     ) -> Any:
-        """Returns the record for one miss: the override's, else `compile_miss`'s.
-
-        An override may call `compile_miss` itself.
-        """
         override = self.override
         if override is not None:
             return override(keyblob, nparams, device, *args)
@@ -221,20 +183,9 @@ class KernelCompiler:
         device: int,
         *args: Any,
     ) -> Any:
-        """Compiles or reuses the kernel for one miss and returns its record.
-
-        `args` are the dynamic values, then the public kernel arguments.
-
-        Raises:
-            UnsupportedKernel: `device` is not the current device.
-            ValueError: A declared knob was passed other than its live value.
-            RuntimeError: The spec key maps to two inputs or the argument count
-                Triton compiled differs from the one C packed.
-        """
         if self.target is None:
             return 0, 1, 0, nparams
 
-        # _init_handles() loads the binary in the current device's context.
         current = backends.current_device()
         if device != current:
             raise UnsupportedKernel(
@@ -247,7 +198,6 @@ class KernelCompiler:
         dyn_knobs: dict[str, object] = {}
         for name, value in zip(dynamic, args):
             (dyn_knobs if name.startswith("knobs.") else dyn_options)[name] = value
-        # The keyed values must agree with the live knobs used by the compile.
         _imports.ensure_triton_imported()
         for path, passed in dyn_knobs.items():
             _, group, name = path.split(".")
@@ -292,7 +242,6 @@ class KernelCompiler:
             ranges=ranges,
         )
         identity = _Identity(source, canonical.hash(), tuple(sorted(dyn_knobs.items())))
-        # seen is per launcher.
         if self.seen.setdefault(keyblob, identity) != identity:
             raise RuntimeError(
                 "intj: one spec key maps to two annotated ASTSource inputs; this is an intj bug"
@@ -310,19 +259,9 @@ class KernelCompiler:
 
 
 def override_compile(launcher: Launcher, fn: Callable[..., Any]) -> Callable[[], None]:
-    """Overrides one launcher's misses and returns a restore function.
-
-    For tests and benchmarks. Builds `launcher` if needed. `fn` is called as
-    `fn(keyblob, nparams, device, *args)` on subsequent cache misses. Sibling
-    launchers are unaffected. The original compiler remains alive so its
-    cached kernels' function handles stay valid.
-
-    Returns:
-        A function taking no arguments that restores the previous override.
-    """
     holder = launcher.__self__
     holder.build()
-    state = holder._compile_state  # pyright: ignore[reportPrivateUsage]  # launcher internals
+    state = holder._compile_state  # pyright: ignore[reportPrivateUsage]
     previous = state.override
     state.override = fn
 
@@ -334,15 +273,6 @@ def override_compile(launcher: Launcher, fn: Callable[..., Any]) -> Callable[[],
 
 @dataclasses.dataclass(frozen=True)
 class CompilerInput:
-    """The final annotated ASTSource identity, with its original Python constants.
-
-    `attrs` holds each parameter's facts; `bare` the parameters Triton's launch
-    lists in its attrs with no facts (`(i,): []`). Both enter
-    `ASTSource.hash()`, so the source hashes as Triton's own does, but an empty
-    entry never changes the binary: only `attrs` is compared. A Triton-typed
-    integer is listed for 3 and not for 1, under one intj key.
-    """
-
     signature: tuple[tuple[str, str], ...]
     constants: tuple[tuple[tuple[int, ...], tuple[object, ...]], ...]
     attrs: tuple[tuple[tuple[int, ...], tuple[tuple[str, int], ...]], ...]
@@ -354,14 +284,9 @@ class CompilerInput:
     )
 
     def ast_source(self, jit_func: JitFunction) -> Any:
-        """Returns the triton `ASTSource` (`GluonASTSource` for Gluon) to compile.
-
-        Its attrs list parameters in Triton's order, empty entries included.
-        """
         _imports.ensure_triton_imported()
         source_type = _imports.ASTSource
         if jit_func.is_gluon():
-            # not cached with the rest: importing gluon costs ~35 ms
             from triton.experimental.gluon._runtime import GluonASTSource
 
             source_type = GluonASTSource
@@ -378,15 +303,6 @@ class CompilerInput:
 
 
 class _TensorRange:
-    """An exact tensor as Triton sees it, but with the range intj measures.
-
-    `ptr_range()` reads only what the C launcher reads for the same tensor:
-    nothing unless the parameter's pointer-range fact is `RUNTIME` (any other
-    behavior discards Triton's answer), and then the tensor's own `ptr_range()`
-    under `PTR_RANGE` when it has one, else the storage size.
-    Off, the tensor's `ptr_range` attribute is never looked up.
-    """
-
     def __init__(
         self, tensor: Any, annotation: CanonicalAnnotation, observed: bool | None
     ) -> None:
@@ -406,7 +322,7 @@ class _TensorRange:
         if self._observed is not None:
             return 0 if self._observed else 2**31
         if self._override and hasattr(self._tensor, "ptr_range"):
-            return self._tensor.ptr_range()  # looked up again, as Triton does
+            return self._tensor.ptr_range()
         return self._tensor.untyped_storage().nbytes()
 
 
@@ -427,15 +343,6 @@ def compiler_input(
     dynamic_params: Mapping[int, object] | None = None,
     ranges: Mapping[int, bool] | None = None,
 ) -> CompilerInput:
-    """Returns the annotated compiler input triton would build for one call.
-
-    `public_args` are the call's variable arguments; baked ones come from
-    `baked_params` and dynamic `tl.constexpr` parameters from `dynamic_params`.
-    Annotated facts apply as declared; `RUNTIME` ones are specialized the way
-    triton does. `ranges` holds, by parameter index, whether a tensor's range
-    is within 2 GiB as the spec key already measured it; Triton is told that
-    rather than measuring again.
-    """
     signature: list[tuple[str, str]] = []
     constants: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
     attrs: list[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = []
@@ -463,12 +370,7 @@ def compiler_input(
             assumed_one = fixed_type and annotation.equal_to_one is Spec.ASSUME
             inferred_desc = None
             if not assumed_one and (not fixed_type or runtime):
-                # A typed value keeps the facts Triton gives the value itself, as
-                # its binder does: `("*fp32",) + specialize_impl(value)[1:]`. An
-                # int address is divisible or not but has no pointer range; None
-                # and a bool have neither.
                 inference_value = value
-                # The C launcher decodes only exact Tensor and Parameter types.
                 torch = sys.modules.get("torch")
                 if torch is not None and type(value) in (
                     torch.Tensor,
@@ -487,7 +389,6 @@ def compiler_input(
                     align=annotation.aligned_16 is Spec.RUNTIME,
                 )
                 if not fixed_type:
-                    # The native primitive folds only None and integer 1.
                     effective = (
                         (None if value is None else "i32")
                         if inferred == "constexpr"
@@ -505,7 +406,6 @@ def compiler_input(
             if ty != "constexpr":
                 desc = "".join(
                     char
-                    # aligned_16 and pointer_range_32
                     for (field, mode), char in zip(modes[1:], "DS")
                     if fact_applies(effective, field)
                     and (
@@ -532,8 +432,6 @@ def compiler_input(
             and not jit_func.params[index].do_not_specialize
             and fact_applies(ty, "aligned_16")
         ):
-            # Triton lists runtime parameters whose specialization key is a str.
-            # Typed parameters keep the key of the value itself.
             if not annotation.triton_typed or (
                 value is not None
                 and type(value) not in (bool, float)
@@ -546,10 +444,6 @@ def compiler_input(
 
 
 def _launched_int(value: object) -> object:
-    # What a Triton-typed integer launches, which its C decode converts with
-    # PyLong_AsLongLong (or PyLong_AsUnsignedLongLong, which takes ints only):
-    # an int's own value, else `__index__`'s. A bool stays a bool: neither
-    # Triton nor the key derives a fact from it.
     if value is None or type(value) is bool or type(value) is int:
         return value
     if isinstance(value, int):

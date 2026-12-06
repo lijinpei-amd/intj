@@ -1,15 +1,10 @@
-/* CPython internals for the verified 3.10 to 3.14 layouts.  PY_VERSION_HEX
- * selects the int layout at compile time.  The free-threaded lock is
- * intj_rwlock, in intj_launcher_base.h.
- * Needs INTJ_ALWAYS_INLINE / INTJ_LIKELY / INTJ_UNLIKELY defined first.
- */
 #pragma once
 
 #include <Python.h>
 #include <stdint.h>
 
 #if PY_VERSION_HEX < 0x030B0000
-#include <longintrepr.h> /* Python.h includes it itself from 3.11 */
+#include <longintrepr.h>
 #endif
 
 #if PY_VERSION_HEX < 0x030C0000
@@ -17,7 +12,7 @@ static INTJ_ALWAYS_INLINE int intj_long_compact(PyLongObject *v, int64_t *out) {
   Py_ssize_t size = Py_SIZE(v);
   if (size < -1 || size > 1)
     return 0;
-  /* zero may have no digit allocated at all, so it is not read */
+
   *out = size == 0 ? 0 : (int64_t)size * (int64_t)v->ob_digit[0];
   return 1;
 }
@@ -30,8 +25,7 @@ intj_long_digits(PyLongObject *v, size_t *nd, int *negative) {
   return v->ob_digit;
 }
 #else
-/* The compact case has a public reader.  Larger ints use CPython's own
- * lv_tag and digit macros from cpython/longintrepr.h. */
+
 static INTJ_ALWAYS_INLINE int intj_long_compact(PyLongObject *v, int64_t *out) {
   if (!PyUnstable_Long_IsCompact(v))
     return 0;
@@ -50,12 +44,11 @@ intj_long_digits(PyLongObject *v, size_t *nd, int *negative) {
 
 static_assert(PyLong_SHIFT == 30, "intj's int decoder assumes 30-bit digits");
 
-/* The magnitude, if it fits 90 bits: 0 = ok, -1 = larger. */
 static INTJ_ALWAYS_INLINE int
 intj_long_magnitude(PyLongObject *v, __uint128_t *acc, int *negative) {
   size_t nd;
   const digit *d = intj_long_digits(v, &nd, negative);
-  if (INTJ_UNLIKELY(nd > 3)) /* > 90 bits */
+  if (INTJ_UNLIKELY(nd > 3))
     return -1;
   __uint128_t a = 0;
   for (size_t i = nd; i-- > 0;)
@@ -64,9 +57,6 @@ intj_long_magnitude(PyLongObject *v, __uint128_t *acc, int *negative) {
   return 0;
 }
 
-/* 0 = ok, -1 = does not fit.  Its own digit walk rather than a call to
- * `intj_as_int`: that measured ~8 ns slower per call with 32 int arguments
- * (`bench_launch.py --last-key`, 2026-12-02). */
 static INTJ_ALWAYS_INLINE int intj_as_i64(PyObject *o, int64_t *out) {
   PyLongObject *v = (PyLongObject *)o;
   if (INTJ_LIKELY(intj_long_compact(v, out)))
@@ -87,13 +77,9 @@ static INTJ_ALWAYS_INLINE int intj_as_i64(PyObject *o, int64_t *out) {
   return 0;
 }
 
-/* Which of the two integer widths a python int lands in, if either.  Triton
- * buckets an int by what it fits (i32/i64, else u64), so a caller wants both
- * answers from one decode -- asking `intj_as_i64` and then `intj_as_u64` walks
- * the digits twice for every value above INT64_MAX. */
-#define INTJ_INT_TOO_BIG 0 /* fits neither: |value| is over 64 bits */
-#define INTJ_INT_I64 1     /* *out is the int64, cast back from the bits */
-#define INTJ_INT_U64 2     /* *out is the uint64: above INT64_MAX */
+#define INTJ_INT_TOO_BIG 0
+#define INTJ_INT_I64 1
+#define INTJ_INT_U64 2
 
 static INTJ_ALWAYS_INLINE int intj_as_int(PyObject *o, uint64_t *out) {
   PyLongObject *v = (PyLongObject *)o;
@@ -106,7 +92,7 @@ static INTJ_ALWAYS_INLINE int intj_as_int(PyObject *o, uint64_t *out) {
   int negative;
   if (INTJ_UNLIKELY(intj_long_magnitude(v, &acc, &negative) != 0))
     return INTJ_INT_TOO_BIG;
-  if (negative) { /* int64 or nothing */
+  if (negative) {
     if (acc > ((__uint128_t)1 << 63))
       return INTJ_INT_TOO_BIG;
     *out = (uint64_t)(int64_t)(-(__int128_t)acc);
@@ -118,13 +104,8 @@ static INTJ_ALWAYS_INLINE int intj_as_int(PyObject *o, uint64_t *out) {
   return acc > (__uint128_t)INT64_MAX ? INTJ_INT_U64 : INTJ_INT_I64;
 }
 
-/* Reads `ob_fval` rather than calling `PyFloat_AS_DOUBLE`: that is a static
- * inline in CPython's headers, and in a module's much larger C++ translation
- * unit g++ leaves it out of line -- a real call per float argument.  The two
- * are the same field read, in every CPython. */
 #define INTJ_FLOAT_VALUE(o) (((PyFloatObject *)(o))->ob_fval)
 
-/* Public call 3.10-3.12 predate. */
 #if PY_VERSION_HEX < 0x030D0000
 #define PyObject_GetOptionalAttr _PyObject_LookupAttr
 #endif

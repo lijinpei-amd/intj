@@ -1,8 +1,3 @@
-/* INTJ launcher runtime: helpers shared by every rendered entry module.
- *
- * The rendered module defines INTJ_NWORDS, its record types and its cache
- * (`INTJ_DEFINE_CACHE`, from intj_map.h) before including this header.
- */
 #pragma once
 
 #include <Python.h>
@@ -15,17 +10,15 @@
 
 #include "intj_map.h"
 
-#include "cpython_abi.h" /* selects the int layout by PY_VERSION_HEX */
+#include "cpython_abi.h"
 #include "intj_launcher_base.h"
 
-/* One compiled kernel's record, stored by value in the kernel cache. */
 INTJ_DEFINE_CACHE(intj_kernel)
-/* the key, the hash above two words, and the record with no padding */
+
 static_assert(sizeof(intj_cache_slot) ==
                   8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
               "kernel-cache slot layout");
 
-/* The compiled grid subset uses checked Python-style signed integer arithmetic. */
 static INTJ_ALWAYS_INLINE int intj_grid_overflow(void) {
   PyErr_SetString(PyExc_OverflowError, "intj: grid integer overflow");
   return -1;
@@ -64,7 +57,6 @@ INTJ_GRID_OP(sub, __builtin_sub_overflow)
 INTJ_GRID_OP(mul, __builtin_mul_overflow)
 #undef INTJ_GRID_OP
 
-/* `n` is wide so that cdiv's `a + b - 1` cannot overflow. */
 static INTJ_ALWAYS_INLINE int intj_grid_floor(__int128 n, int64_t d,
                                               int64_t *out) {
   if (INTJ_UNLIKELY(d == 0)) {
@@ -96,20 +88,11 @@ static INTJ_ALWAYS_INLINE int intj_grid_output(int64_t value, uint32_t *out) {
   return 0;
 }
 
-/* intj reads three things off a tensor: the data pointer, the dtype (as an
- * opaque int32 discriminator) and, where the backend specializes on pointer
- * range, the storage size.  The module is C++, compiled against torch's own
- * headers, and reads them from TensorImpl and StorageImpl fields.  It calls
- * no aoti_torch_* shim and never dlopens libtorch.
- */
-
 #define INTJ_NDTYPES 64
 
-/* What reading a tensor argument needs: the two exact types one may have,
- * and the 5-bit triton dtype index table (0xFF where unsupported). */
 typedef struct {
-  PyTypeObject *tensor_type; /* torch.Tensor */
-  PyTypeObject *param_type;  /* torch.nn.Parameter */
+  PyTypeObject *tensor_type;
+  PyTypeObject *param_type;
   uint8_t dtype_index[INTJ_NDTYPES];
   PyObject *ptr_range_name;
   PyObject *int32_max;
@@ -124,32 +107,6 @@ static INTJ_ALWAYS_INLINE int intj_is_tensor(const intj_torch *t, PyObject *o) {
 
 #include "intj_thpvariable.h"
 
-/* Reads torch's fields directly, with the compiler supplying their offsets.
- *
- * The fields are private, so they are reached through the
- * explicit-instantiation trick: [temp.spec]/6 says access checking does not
- * apply to names in an explicit instantiation, so a pointer-to-private-member
- * is legal there,
- * and the friend injected by `Rob` hands it back.  (Johannes Schaub, 2010:
- * bloglitb.blogspot.com/2010/07/access-to-private-members-thats-easy.html)
- *
- * This is deliberate, and it buys two things the public accessors cannot:
- *
- *  - No throw sites at all.  `t.data_ptr()`, `t.storage()`, `storage.nbytes()`
- *    and even `numel()` each hide a TORCH_CHECK, and an exception crossing
- *    into CPython's C frames is `std::terminate` -- measured, a core dump on a
- *    sparse tensor.  Reading the fields makes every failure intj can reach an
- *    explicit branch below, so this path needs no try/catch, which is worth
- *    ~4 ns per decode in inlining and block layout alone.
- *
- *  - No accessor torch declines to inline.  `StorageImpl::nbytes()` is defined
- *    in-class but goes through the PLT in a module this size, and
- *    `sym_nbytes()` materialises a `SymInt` whose refcounting copy and destroy
- *    cost ~129 instructions for a value never heap-allocated here.
- *
- * The cost is that a torch release renaming any of these fields breaks the
- * build.  That is the right failure: a compile error, not a wrong pointer.
- */
 namespace intj_rob {
 template <typename Tag, typename Tag::type M> struct Rob {
   friend typename Tag::type get(Tag) { return M; }
@@ -176,8 +133,6 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, const char *pname,
   using namespace intj_rob;
   c10::TensorImpl *ti = intj_cdata(o).unsafeGetTensorImpl();
 
-  /* No storage means no dense data pointer -- sparse, mkldnn.  torch raises
-   * here and so does intj, rather than handing the kernel a null. */
   const c10::Storage &storage = ti->*get(ti_storage());
   if (INTJ_UNLIKELY(!storage)) {
     PyErr_Format(PyExc_RuntimeError,
@@ -189,8 +144,7 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, const char *pname,
   c10::StorageImpl *si = storage.unsafeGetStorageImpl();
 
   caffe2::TypeMeta meta = ti->*get(ti_data_type());
-  if (INTJ_UNLIKELY(
-          !meta.isScalarType())) { /* also stops toScalarType() throwing */
+  if (INTJ_UNLIKELY(!meta.isScalarType())) {
     PyErr_Format(PyExc_RuntimeError,
                  "intj: cannot read tensor argument '%s': tensor has no "
                  "scalar dtype",
@@ -202,12 +156,6 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, const char *pname,
   if (want_size)
     *sz = (si->*get(si_size_bytes())).as_int_unchecked();
 
-  /* torch returns null for every zero-element tensor, even one whose storage
-   * is live and whose storage_offset is not zero (an empty slice at the end of
-   * a buffer); so does this, since the pointer feeds the key's alignment bit.
-   * Reading `numel_` rather than calling `numel()` keeps this throw-free; a
-   * tensor whose impl overrides `numel()` is a known limitation -- see
-   * docs/Usage.md. */
   const int64_t itemsize = (int64_t)meta.itemsize();
   *p = (ti->*get(ti_numel())) == 0
            ? NULL
@@ -216,8 +164,6 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, const char *pname,
   return 0;
 }
 
-/* hipModuleLaunchKernel and cuLaunchKernel take the same arguments in the same
- * order.  Their error-string calls do not, hence the two typedefs. */
 typedef int32_t (*intj_launch_t)(void *f, uint32_t gx, uint32_t gy, uint32_t gz,
                                  uint32_t bx, uint32_t by, uint32_t bz,
                                  uint32_t shared, void *stream, void **params,
@@ -225,21 +171,15 @@ typedef int32_t (*intj_launch_t)(void *f, uint32_t gx, uint32_t gy, uint32_t gz,
 typedef const char *(*intj_error_string_ret_t)(int32_t);
 typedef int32_t (*intj_error_string_out_t)(int32_t, const char **);
 
-/* One byte per declared parameter.  The pointer range partitions the space, so
- * "is a pointer" needs no flag of its own, and `S` -- the one bit that is only
- * ever set for a pointer -- fits inside the byte rather than a section beside
- * it.  That is what the 5-bit compact dtype index buys: at torch's raw 6-bit
- * code the pointer codes alone would be all 256, leaving the scalars nowhere.
- */
 #define INTJ_B_PTR(idx, d, s)                                                  \
   (((uint32_t)(idx) << 2) | ((uint32_t)(d) << 1) | (uint32_t)(s))
-#define INTJ_B_I32 128u /* +1 when tt.divisibility = 16 */
-#define INTJ_B_I64 130u /* +1 likewise */
-#define INTJ_B_U64 132u /* +1 likewise */
+#define INTJ_B_I32 128u
+#define INTJ_B_I64 130u
+#define INTJ_B_U64 132u
 #define INTJ_B_FP32 134u
 #define INTJ_B_U1 135u
 #define INTJ_B_NONE 136u
-#define INTJ_B_ONE 137u /* int 1 folded to ("constexpr", 1) */
+#define INTJ_B_ONE 137u
 #define INTJ_B_CX_NONE 138u
 #define INTJ_B_CX_BOOL 139u
 #define INTJ_B_CX_INT 140u
@@ -251,15 +191,8 @@ typedef int32_t (*intj_error_string_out_t)(int32_t, const char **);
 #define INTJ_B_I16 148u
 #define INTJ_B_U16 150u
 #define INTJ_B_U32 152u
-#define INTJ_B_CX_OBJECT 154u /* id of a str / tl.dtype / JIT function */
-/* 155..255 unused. Integer codes reserve their low bit for alignment.
- * The constexpr codes are disjoint from the rest even though
- * a byte position is always known at render time to be one or the other: it
- * costs nothing out of the spare codes, and it turns a wrong render-time offset
- * into a nonsense code rather than a silent alias. */
+#define INTJ_B_CX_OBJECT 154u
 
-/* Structural decoding is independent of template-local state.  It reads each
- * Python object once; rendering owns semantic promises and GPU packing. */
 typedef enum {
   INTJ_VALUE_TENSOR,
   INTJ_VALUE_BOOL,
@@ -267,7 +200,7 @@ typedef enum {
   INTJ_VALUE_U64,
   INTJ_VALUE_FP64,
   INTJ_VALUE_NONE,
-  INTJ_VALUE_OBJECT /* bits: the launcher's id; constexprs only */
+  INTJ_VALUE_OBJECT
 } intj_value_kind;
 
 typedef struct {
@@ -281,57 +214,31 @@ typedef struct {
 
 typedef struct intj_launcher_state intj_bound_launcher;
 
-/* An object-valued slot's last object and its interned id. */
 typedef struct {
   PyObject *obj;
   uint64_t id;
 } intj_memo;
 
-/* The launcher's second tier, behind the memos: values the interner has
- * already answered, in an open-addressing table.  An exact str is keyed by
- * content (cached hash, then kind, length and bytes); a tl.dtype by its
- * `name`'s content, read when that object is first seen, under a tag of its
- * own; every non-str the interner answered also by identity, so a known
- * dtype object skips reading `name`.  Every key is held by a strong
- * reference, so an address cannot come back as another value.  Ids still
- * come only from the Python interner.
- * ponytail: no cap.  Anything keyed by identity only (a JIT function) adds an
- * entry per distinct object, so a site building a JIT function per call grows
- * the table for the launcher's life, as it grows triton's own registry. */
 enum { INTJ_OBJ_EMPTY, INTJ_OBJ_SAME, INTJ_OBJ_STR, INTJ_OBJ_DTYPE };
 typedef struct {
-  PyObject *ref; /* SAME: the object; STR / DTYPE: the str keyed by content */
+  PyObject *ref;
   Py_hash_t hash;
   uint64_t id;
   uint64_t tag;
 } intj_objent;
-/* Every reference the launcher's kernel cache and object table own, listed
- * for GC as they are stored.  Borrowed: the records and the table hold the
- * references, until release drops them all.
- *
- * A traverse reads `n` under the read lock and then visits the first `n`
- * entries unlocked, without allocating.  So an allocation failure cannot make
- * GC miss a cached CompiledKernel and finalize it while the cache can still
- * launch it, and a visitor may reenter Python and store records meanwhile:
- * entries are only appended, chunks never move, and a chunk's link is written
- * before any entry past it is counted.  Appended under the write lock, after
- * `reserve` has allocated what the appends need; an insert it cannot reserve
- * for fails instead.  Free-threaded, a GC traverse runs with the world
- * stopped, never inside one of the launcher's critical sections. */
+
 #define INTJ_REFS_PER_CHUNK 31
 typedef struct intj_refchunk {
   struct intj_refchunk *next;
   PyObject *items[INTJ_REFS_PER_CHUNK];
 } intj_refchunk;
 typedef struct {
-  intj_refchunk *head; /* NULL until the first entry */
+  intj_refchunk *head;
   intj_refchunk *tail;
-  intj_refchunk *spare; /* the next chunk, allocated ahead by reserve */
+  intj_refchunk *spare;
   size_t n;
 } intj_refs;
 
-/* Room for `k` (at most a chunk) appends that do not allocate: 0, or -1 when
- * it cannot allocate.  Under the write lock. */
 static inline int intj_refs_reserve(intj_refs *r, size_t k) {
   size_t room =
       r->n ? INTJ_REFS_PER_CHUNK - 1 - (r->n - 1) % INTJ_REFS_PER_CHUNK : 0;
@@ -341,10 +248,9 @@ static inline int intj_refs_reserve(intj_refs *r, size_t k) {
   return r->spare ? 0 : -1;
 }
 
-/* Appends `o`, borrowed, into room `reserve` made.  Under the write lock. */
 static inline void intj_refs_push(intj_refs *r, PyObject *o) {
   size_t at = r->n % INTJ_REFS_PER_CHUNK;
-  if (at == 0) { /* the tail is full, or there is none yet */
+  if (at == 0) {
     intj_refchunk *c = r->spare;
     r->spare = NULL;
     if (r->tail)
@@ -367,28 +273,25 @@ static inline void intj_refs_free(intj_refs *r) {
 }
 
 typedef struct {
-  intj_objent *e; /* NULL until the first insert */
-  size_t mask;    /* capacity - 1, a power of two */
+  intj_objent *e;
+  size_t mask;
   size_t n;
-  PyObject *dtype_type; /* the interner's `dtype_type`; NULL: none */
+  PyObject *dtype_type;
 } intj_objtab;
 
-/* Per-launcher storage embedded in its extension module's C state. */
 struct intj_launcher_state {
   intj_cache cache;
-  /* Cold. */
-  /* callable(value) -> id or None: this launcher's intern table */
+
   PyObject *intern;
   PyObject *dtype_name;
-  intj_rwlock lock; /* guards this launcher's cache, memos and intern writes */
+  intj_rwlock lock;
   PyObject *grid_py;
   PyObject *grid_hidden;
   intj_memo memo[INTJ_MEMO_SLOTS];
   intj_objtab objtab;
-  intj_refs refs; /* what the cache and objtab own, for GC */
+  intj_refs refs;
 };
 
-/* Visits every reference `refs` lists; see intj_refs. */
 static inline int intj_refs_visit(intj_bound_launcher *bound, visitproc visit,
                                   void *arg) {
   INTJ_RDLOCK(&bound->lock);
@@ -412,7 +315,6 @@ static inline Py_hash_t intj_pointer_hash(PyObject *o) {
   return (Py_hash_t)((uintptr_t)o >> 4);
 }
 
-/* Equal exact strs; the caller has compared hashes. */
 static inline int intj_str_equal(PyObject *a, PyObject *b) {
   Py_ssize_t n = PyUnicode_GET_LENGTH(a);
   int kind = (int)PyUnicode_KIND(a);
@@ -420,7 +322,6 @@ static inline int intj_str_equal(PyObject *a, PyObject *b) {
          memcmp(PyUnicode_DATA(a), PyUnicode_DATA(b), (size_t)n * kind) == 0;
 }
 
-/* The entry for (tag, key), or NULL.  Under the read lock. */
 static inline intj_objent *intj_objtab_find(const intj_objtab *t, uint64_t tag,
                                             Py_hash_t hash, PyObject *key) {
   if (!t->e)
@@ -436,11 +337,6 @@ static inline intj_objent *intj_objtab_find(const intj_objtab *t, uint64_t tag,
   }
 }
 
-/* Record (tag, key) -> id, taking the reference `key` and listing it in
- * `refs`; 0 when not taken (the key is already there, or growing failed:
- * still correct, the interner keeps answering).  Under the write lock;
- * allocates, runs no Python.  Load stays at most one half, so a probe always
- * ends on an empty slot. */
 static inline int intj_objtab_add(intj_objtab *t, intj_refs *refs, uint64_t tag,
                                   Py_hash_t hash, PyObject *key, uint64_t id) {
   if (intj_objtab_find(t, tag, hash, key) || intj_refs_reserve(refs, 1) != 0)
@@ -487,10 +383,6 @@ static inline void intj_objtab_clear(intj_objtab *t) {
   PyMem_RawFree(e);
 }
 
-/* Point `memo` at `o` (id `value`); when `same`, record `o` by identity; when
- * `key` (an owned reference) is set, record it under `tag` by content.
- * References are taken before the write lock and dropped after it: a
- * finalizer can run Python. */
 static inline void intj_object_remember(intj_bound_launcher *bound,
                                         intj_memo *memo, PyObject *o,
                                         uint64_t value, int same, uint64_t tag,
@@ -515,7 +407,6 @@ static inline void intj_object_remember(intj_bound_launcher *bound,
   Py_XDECREF(old);
 }
 
-/* A hit in the object table, or 0.  Free-threaded, under the read lock. */
 static inline int intj_objtab_lookup(intj_bound_launcher *bound, uint64_t tag,
                                      Py_hash_t hash, PyObject *key,
                                      uint64_t *value) {
@@ -527,20 +418,13 @@ static inline int intj_objtab_lookup(intj_bound_launcher *bound, uint64_t tag,
   return e != NULL;
 }
 
-/* An object value's id: one pointer compare when this slot saw the same object
- * last, else the launcher's object table, else its intern table (Python,
- * cold).  The memo and the table hold strong references, so a remembered
- * object's address cannot come back as another value.  Free-threaded, both
- * are read under the launcher lock's read side: a writer replaces an (obj, id)
- * pair, and two plain loads could pair them wrongly.  With the GIL the lock
- * compiles away. */
 static inline int intj_object_id_slow(intj_bound_launcher *bound,
                                       intj_memo *memo, PyObject *o,
                                       const char *pname, uint64_t *id) {
   intj_objtab *t = &bound->objtab;
   uint64_t value = 0;
-  uint64_t tag = INTJ_OBJ_SAME; /* the content key's tag; SAME: none */
-  PyObject *key = NULL;         /* owned: the str keyed by content */
+  uint64_t tag = INTJ_OBJ_SAME;
+  PyObject *key = NULL;
   Py_hash_t hash = 0;
   if (PyUnicode_CheckExact(o)) {
     tag = INTJ_OBJ_STR;
@@ -549,8 +433,7 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
     if (intj_objtab_lookup(bound, INTJ_OBJ_SAME, intj_pointer_hash(o), o,
                            &value))
       goto hit;
-    /* dtype_type: set by _C_init, dropped only by release. Exact type:
-     * subclasses like tl.pointer_type drop fields (address_space) from name. */
+
     if (t->dtype_type && Py_IS_TYPE(o, (PyTypeObject *)t->dtype_type)) {
       key = PyObject_GetAttr(o, bound->dtype_name);
       if (!key)
@@ -558,11 +441,11 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
       if (PyUnicode_CheckExact(key))
         tag = INTJ_OBJ_DTYPE;
       else
-        Py_CLEAR(key); /* the interner decides */
+        Py_CLEAR(key);
     }
   }
   if (key) {
-    hash = PyObject_Hash(key); /* cached in the str after the first call */
+    hash = PyObject_Hash(key);
     if (hash == -1)
       goto fail;
     if (intj_objtab_lookup(bound, tag, hash, key, &value)) {
@@ -571,8 +454,7 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
     }
   }
   {
-    /* never NULL: _C_init sets it before publishing the state block, and only
-     * release drops it, after the entry and spec_key stop reaching it */
+
     PyObject *r = PyObject_CallFunctionObjArgs(bound->intern, o, NULL);
     if (!r)
       goto fail;
@@ -617,8 +499,6 @@ static INTJ_ALWAYS_INLINE int intj_object_id(intj_bound_launcher *bound,
   return intj_object_id_slow(bound, memo, o, pname, id);
 }
 
-/* A constexpr or dynamic value; when `memo` is non-NULL, objects other than
- * scalars are interned into the launcher's object table and memoized. */
 static INTJ_ALWAYS_INLINE int intj_decode_constexpr(PyObject *o,
                                                     const char *pname,
                                                     intj_bound_launcher *bound,
@@ -656,14 +536,6 @@ static INTJ_ALWAYS_INLINE int intj_decode_constexpr(PyObject *o,
   return 0;
 }
 
-/* A parameter with a Triton type annotation (`x: float`, `n: int`,
- * `n: tl.uint64`, ...) is converted the way Triton's launcher extracts it --
- * PyFloat_AsDouble, PyLong_AsLongLong, PyLong_AsUnsignedLongLong -- not
- * classified by its Python kind: `3` into a float is 3.0, `2.5` into an int
- * is a TypeError. Exact ints and floats take the fast path; everything else,
- * including every value those calls reject, goes through CPython for
- * Triton's own result or error. A bool stays INTJ_VALUE_BOOL so the key can
- * skip divisibility, which Triton does not derive from a bool. */
 static INTJ_ALWAYS_INLINE int intj_decode_typed_float(PyObject *o,
                                                       intj_decoded *out) {
   double value =
@@ -705,19 +577,8 @@ intj_decode_typed_int(PyObject *o, int is_unsigned, intj_decoded *out) {
   return 0;
 }
 
-/* `want_size` for a parameter annotated with PTR_RANGE: Triton's
- * pointer-range test replaces the storage size.  `hasattr(o, "ptr_range")`
- * first; when it holds, `o.ptr_range() <= 2**31 - 1` decides and the storage
- * is never read, else the storage size does. */
 #define INTJ_WANT_PTR_RANGE 2
 
-/* Triton's `hasattr(o, "ptr_range")` and then `o.ptr_range()` for
- * INTJ_WANT_PTR_RANGE: two lookups, as Triton makes them, so a descriptor sees
- * both and only the first swallows an AttributeError.  Found, sets
- * `*storage_nbytes` to 0 or INT64_MAX, so every later `<= 2147483647` test
- * reads ptr_range()'s answer, and returns 1; absent, returns 0.  The
- * comparison is Python's, as Triton's is, and so are its errors: they
- * propagate unwrapped.  Returns -1 with a python error set. */
 static inline int intj_ptr_range(const intj_torch *t, PyObject *o,
                                  int64_t *storage_nbytes) {
   PyObject *probe;
@@ -736,8 +597,6 @@ static inline int intj_ptr_range(const intj_torch *t, PyObject *o,
   return 1;
 }
 
-/* Reads an exact tensor/Parameter's pointer, optional storage size, and
- * validated 5-bit triton dtype index. */
 static INTJ_ALWAYS_INLINE int
 intj_read_tensor_dtype(const intj_torch *t, PyObject *o, int want_size,
                        const char *pname, void **pointer,
@@ -746,7 +605,7 @@ intj_read_tensor_dtype(const intj_torch *t, PyObject *o, int want_size,
   if (INTJ_UNLIKELY(intj_read_tensor(o, pname, pointer, &dtype, want_size,
                                      storage_nbytes) != 0))
     return -1;
-  /* Every tensor read, a zero-element tensor's included, passes this gate. */
+
   uint32_t index =
       (dtype >= 0 && dtype < INTJ_NDTYPES) ? t->dtype_index[dtype] : 0xFFu;
   if (INTJ_UNLIKELY(index == 0xFFu)) {
@@ -760,8 +619,6 @@ intj_read_tensor_dtype(const intj_torch *t, PyObject *o, int want_size,
   return 0;
 }
 
-/* Direct decode+pack for an unannotated runtime argument: avoids intermediate
- * intj_decoded / switch dispatch, keeping 16- and 32-arg decode compact. */
 static INTJ_ALWAYS_INLINE int
 intj_pack_auto_argument(const intj_torch *t, PyObject *o,
                         int spec_pointer_range, const char *pname,
@@ -819,9 +676,6 @@ intj_pack_auto_argument(const intj_torch *t, PyObject *o,
   return 0;
 }
 
-/* Decodes a runtime argument. When `pointer_only` is non-zero (compile-time
- * constant), refuses what Triton's launcher refuses as an address: a float
- * (TypeError) or negative int (OverflowError). */
 static INTJ_ALWAYS_INLINE int
 intj_decode_argument(const intj_torch *t, PyObject *o, int want_size,
                      int pointer_only, const char *pname, intj_decoded *out) {
@@ -909,7 +763,7 @@ static INTJ_ALWAYS_INLINE uint32_t intj_infer_type(const intj_decoded *value) {
   case INTJ_VALUE_FP64:
     return INTJ_B_FP32;
   case INTJ_VALUE_NONE:
-  case INTJ_VALUE_OBJECT: /* arguments never decode objects */
+  case INTJ_VALUE_OBJECT:
     return INTJ_B_NONE;
   }
   return INTJ_B_NONE;
@@ -933,7 +787,6 @@ intj_constexpr_type(const intj_decoded *value) {
   }
 }
 
-/* Magnitude and sign are separate so both +2**63 and -2**63 are representable. */
 static INTJ_ALWAYS_INLINE uint8_t intj_power_of_two_or_zero(uint64_t magnitude,
                                                             int negative) {
   if (magnitude == 0)
@@ -947,10 +800,6 @@ static INTJ_ALWAYS_INLINE int intj_integer_type(uint32_t type) {
          (type >= INTJ_B_I8 && type <= INTJ_B_U32);
 }
 
-/* Whether Triton derives facts from a decoded value whatever type it is
- * declared: a tensor's or an int's, as `specialize_impl` does, never a bool's,
- * a float's or None's.  Only a declared type needs asking; an inferred one
- * follows from the value. */
 static INTJ_ALWAYS_INLINE int intj_has_facts(const intj_decoded *value) {
   return value->kind == INTJ_VALUE_TENSOR || value->kind == INTJ_VALUE_I64 ||
          value->kind == INTJ_VALUE_U64;
@@ -967,7 +816,6 @@ static INTJ_ALWAYS_INLINE uint64_t intj_pack_value(uint64_t bits,
   return bits;
 }
 
-/* Keys are little endian, independent of the host's byte order. */
 static INTJ_ALWAYS_INLINE void intj_key_store64(void *out, uint64_t value) {
   if (PY_BIG_ENDIAN)
     value = __builtin_bswap64(value);

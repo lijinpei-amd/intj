@@ -1,5 +1,3 @@
-"""Lowering of the supported annotated grid function subset directly to C statements."""
-
 from __future__ import annotations
 
 import ast
@@ -29,17 +27,6 @@ def compile_grid(
     arg_offsets: Mapping[str, int],
     baked: Mapping[str, object],
 ) -> GridCode:
-    """Validates `fn` without executing it and emits one checked native evaluator.
-
-    Args:
-        fn: The annotated grid function.
-        arg_offsets: Non-baked kernel parameter names mapped to their call
-            position after `extras` (dynamic options, then variable arguments).
-        baked: Baked kernel parameter values by name.
-
-    Raises:
-        UnsupportedKernel: `fn` is outside the native subset.
-    """
     if type(fn) is not types.FunctionType:
         raise UnsupportedKernel("intj: grid_cpp requires a Python def function")
     if fn.__code__.co_freevars:
@@ -112,7 +99,7 @@ def compile_grid(
         for node in ast.walk(body)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     }
-    builtin_ns = getattr(fn, "__builtins__", None)  # a dict from 3.10
+    builtin_ns = getattr(fn, "__builtins__", None)
     builtin_min = builtin_ns.get("min") if isinstance(builtin_ns, dict) else None
     min_is_builtin = fn.__globals__.get("min", builtin_min) is _BUILTIN_MIN
     _imports.ensure_triton_imported()
@@ -158,7 +145,6 @@ def compile_grid(
         )
 
     def emit(node: ast.AST, out: list[str], pad: str = "  ") -> tuple[str, str]:
-        """Appends C statements for `node` to `out`; returns its temp and kind."""
         if isinstance(node, ast.Constant) and type(node.value) in (int, bool):
             value = int(cast(int, node.value))
             if type(node.value) is int and not fits(value, "i64"):
@@ -171,7 +157,6 @@ def compile_grid(
                 raise fail(node, f"grid_cpp unknown or global name {node.id!r}")
             return bound[node.id]
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-            # Python parses -2**63 as a unary operation on a positive literal.
             if (
                 isinstance(node.op, ast.USub)
                 and isinstance(node.operand, ast.Constant)

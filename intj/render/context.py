@@ -1,5 +1,3 @@
-"""Direct C++ source emitter for a rendered launcher module from a `RenderKey`."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -29,7 +27,6 @@ _BAKED_KIND = {"none": "NONE", "bool": "BOOL", "int": "I64", "float64": "FP64"}
 
 
 def _c_str(value: str) -> str:
-    """Returns `value` as a quoted C++ string literal."""
     out: list[str] = []
     for ch in value:
         if ch == "\\":
@@ -50,7 +47,6 @@ def _c_str(value: str) -> str:
 
 
 def _c_comment(value: str) -> str:
-    """Sanitizes `value` so it cannot terminate or break a C++ block comment."""
     return value.replace("*/", "* /").replace("\n", " ").replace("\r", " ")
 
 
@@ -116,8 +112,6 @@ def _emit_checks(
     int_kind = f"({d}.kind == INTJ_VALUE_I64 || {d}.kind == INTJ_VALUE_U64)"
     type_err = "ValueError" if a.power_of_two_or_zero else "TypeError"
     range_err = "ValueError" if a.power_of_two_or_zero else "OverflowError"
-    # A Triton-typed value takes what Triton's launcher converts, a pointer type
-    # included: any address, and a tensor of any dtype.
     if a.types is not None and not a.triton_typed:
         if len(a.types) == 1:
             ty = a.types[0]
@@ -327,7 +321,6 @@ def _emit_param(
 
 
 def render(key: RenderKey) -> str:
-    """Returns the C++ source of the module for `key`."""
     grid = key.grid
     grid_count = grid.count
     codes: dict[str, int] = {}

@@ -1,11 +1,3 @@
-"""Argument annotations understood by intj launchers.
-
-`make_launcher(annotations={name: Param(...)}, spec_default=...)` is the only
-source of intj annotations. `resolve_annotations` combines them with the
-kernel signature and Triton's `do_not_specialize*` into one
-`CanonicalAnnotation` per parameter.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -32,29 +24,12 @@ if TYPE_CHECKING:
 
 
 class Spec(str, enum.Enum):
-    """How a parameter's fact specializes.
-
-    `RUNTIME` compiles the fact in when the call's value has it, and keys it;
-    `ASSUME` always compiles it in, a promise unless `verify_annotation=True`;
-    `NEVER` disables it. `POWER_OF_TWO_OR_ZERO` uses `ASSUME` to select an
-    exact one-byte constexpr encoding and accepts `NEVER` to disable it.
-    """
-
     RUNTIME = "runtime"
     ASSUME = "assume"
     NEVER = "never"
 
 
 class Fact(str, enum.Enum):
-    """A property used to specialize a parameter or encode its key.
-
-    `ONE` folds an integer equal to 1 to a constexpr. `DIV16` records
-    divisibility of an integer or data pointer by 16. `RANGE32` measures
-    tensor storage size and `PTR_RANGE` uses Triton's method-first range
-    check. Both produce `tt.pointer_range = 32` when the range fits.
-    `POWER_OF_TWO_OR_ZERO` promises an integer constexpr of 0 or +-2**k.
-    """
-
     ONE = "equal_to_one"
     DIV16 = "aligned_16"
     RANGE32 = "pointer_range_32"
@@ -71,18 +46,12 @@ RANGE32 = Fact.RANGE32
 PTR_RANGE = Fact.PTR_RANGE
 POWER_OF_TWO_OR_ZERO = Fact.POWER_OF_TWO_OR_ZERO
 
-#: The normalized runtime fact fields in compiler and renderer order.
 FACT_NAMES: tuple[str, ...] = tuple(fact.value for fact in (ONE, DIV16, RANGE32))
 
-
-#: A field left unspecified, distinct from `None`.
 UNSET: object = object()
 
 
 def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
-    # each pair is read from its tuple storage, checked, and merged as read: a
-    # dict() first would merge a str equal to a member (`"aligned_16" == DIV16`),
-    # and a tuple subclass's own `__iter__` or `__getitem__` could differ
     given = (
         list(cast("Mapping[object, object]", value).items())
         if isinstance(value, Mapping)
@@ -111,30 +80,6 @@ def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Param:
-    """An intj annotation of one kernel parameter, given in `annotations=`.
-
-    Every field is optional. The kernel signature decides whether the
-    parameter is a `tl.constexpr` or a runtime argument. Each fact applies
-    to one of those kinds.
-
-    Attributes:
-        type: A dtype, pointer type or `None`, or a nonempty sequence of them
-            as an allowlist (`INT_TYPES`); `UNSET` keeps Triton's inference.
-            Refused on a parameter with a Triton type annotation.
-        param_spec: Each listed fact's `Spec`. Given as a mapping, stored as
-            `((fact, spec), ...)` in `Fact` order. Omitted runtime facts use
-            `spec_default` where applicable. `PTR_RANGE` and
-            `POWER_OF_TWO_OR_ZERO` are opt-in.
-        value: A value baked into the module, removing the parameter from the
-            call.
-
-    Raises:
-        TypeError: `param_spec` does not map `Fact`s to `Spec`s, or `value` is
-            unhashable.
-        ValueError: `type` is an empty sequence, or `param_spec` names a fact twice.
-    """
-
-    # a Triton pointer type is unhashable: equality compares it, the hash does not
     type: Any = dataclasses.field(default=UNSET, hash=False)
     param_spec: Mapping[Fact, Spec] | tuple[tuple[Fact, Spec], ...] = ()
     value: object = UNSET
@@ -152,7 +97,6 @@ class Param:
 
 
 def __getattr__(name: str) -> Any:
-    """Returns `INT_TYPES` or `FLOAT_TYPES`, importing triton on first access."""
     if name not in ("INT_TYPES", "FLOAT_TYPES"):
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     _imports.ensure_triton_imported()
@@ -164,12 +108,6 @@ def __getattr__(name: str) -> Any:
 
 @dataclasses.dataclass(frozen=True)
 class CanonicalAnnotation:
-    """The resolved, validated annotation of one parameter.
-
-    `equal_to_one`, `aligned_16` and `pointer_range_32` hold the runtime
-    modes. `ptr_range` selects the measurement for the resolved range mode.
-    """
-
     kind: str
     types: tuple[str | None, ...] | None
     equal_to_one: Spec
@@ -177,14 +115,10 @@ class CanonicalAnnotation:
     pointer_range_32: Spec
     power_of_two_or_zero: bool
     baked_value: tuple[object, ...]
-    #: the type comes from a Triton annotation (`x: float`): values convert
-    #: the way Triton's launcher extracts them
     triton_typed: bool = False
-    #: An active PTR_RANGE uses the tensor's ptr_range() when available.
     ptr_range: bool = False
 
     def fact_modes(self) -> tuple[tuple[str, Spec], ...]:
-        """Returns each fact's `(name, Spec)`, in `FACT_NAMES` order."""
         return tuple(
             zip(FACT_NAMES, (self.equal_to_one, self.aligned_16, self.pointer_range_32))
         )
@@ -192,15 +126,6 @@ class CanonicalAnnotation:
 
 @dataclasses.dataclass(frozen=True)
 class ResolvedParam:
-    """A kernel parameter with its canonical annotation.
-
-    Attributes:
-        name: The parameter name.
-        index: The parameter position in the kernel signature.
-        annotation: The canonical annotation.
-        baked: The baked value, or `UNSET`; excluded from comparison.
-    """
-
     name: str
     index: int
     annotation: CanonicalAnnotation
@@ -208,13 +133,7 @@ class ResolvedParam:
 
 
 def canonical_value(value: object) -> tuple[object, ...]:
-    """Returns a hashable, JSON-serializable tag for a baked value.
-
-    Raises:
-        ValueError: The value is not a dtype, str, `JITFunction` or scalar.
-    """
     _imports.ensure_triton_imported()
-    # exact: subclasses like pointer_type drop fields (address_space) from .name
     if type(value) is _imports.tl.dtype:
         return ("dtype", cast(Any, value).name)
     if type(value) is str:
@@ -234,11 +153,6 @@ def canonical_value(value: object) -> tuple[object, ...]:
 
 
 def _type_name(value: object, kind: str, *, element: bool = False) -> str | None:
-    """Returns the canonical key name of a type (`"i32"`, `"*fp16"`, ...).
-
-    Raises:
-        ValueError: The type is not supported for `kind`.
-    """
     _imports.ensure_triton_imported()
     if value is None:
         return None
@@ -281,24 +195,6 @@ def resolve_annotations(
     annotations: Mapping[str, Param] | None,
     spec_default: Spec = Spec.RUNTIME,
 ) -> tuple[ResolvedParam, ...]:
-    """Resolves each kernel parameter's annotation.
-
-    Triton's parameter metadata supplies the signature types and constexpr flags.
-
-    Args:
-        jit_func: The Triton `JITFunction`.
-        annotations: `Param`s by parameter name, as `make_launcher` takes them;
-            `check()` has already refused any value that is not a `Param`.
-        spec_default: `RUNTIME` or `NEVER`: the `Spec` of each fact that a
-            runtime parameter's type can hold and nothing else decides.
-
-    Returns:
-        One `ResolvedParam` per kernel parameter, in signature order.
-
-    Raises:
-        ValueError: An unknown parameter name, an unsupported type, a field for
-            the other kind of parameter, or a conflicting combination.
-    """
     _imports.ensure_triton_imported()
     given = dict(annotations or {})
     unknown = set(given) - {param.name for param in jit_func.params}
@@ -316,7 +212,6 @@ def _resolve_param(
     arg: Param,
     spec_default: Spec,
 ) -> ResolvedParam:
-    """Resolves the baked value, types, and specialization facts in order."""
     name = cast(str, param.name)
     baked = arg.value
     tag = () if baked is UNSET else canonical_value(baked)
@@ -394,21 +289,10 @@ def _resolve_param(
 def _baked_types(
     name: str, kind: str, types: tuple[str | None, ...] | None, baked: object
 ) -> tuple[str | None, ...] | None:
-    """Returns the type a baked value fixes.
-
-    A runtime value is checked as `verify_annotation` checks a passed one: one
-    declared type, range included; else the type Triton infers, which a union
-    must list (any float is an fp32). A typed constexpr takes the narrowest
-    declared type that fits.
-
-    Raises:
-        ValueError: The value fits no allowed type, or is a pointer.
-    """
     if kind == "constexpr":
         if types is None:
-            # `canonical_value` let only an int through that this can refuse
             if type(baked) is int:
-                inferred_type(baked)  # Enforce Triton's scalar integer domain.
+                inferred_type(baked)
             return None
         matching = [ty for ty in types if fits(baked, ty)]
         if not matching:
@@ -436,7 +320,6 @@ def _resolve_spec_imp(
     spec: Spec | None,
     default: Spec,
 ) -> Spec:
-    """Resolves the shared mode rules for runtime facts."""
     field = RANGE32.value if fact is PTR_RANGE else fact.value
     applies = any(fact_applies(ty, field) for ty in types)
     if spec is None:
@@ -462,8 +345,6 @@ def _resolve_runtime_facts(
     spec_default: Spec,
     baked: object,
 ) -> tuple[Spec, Spec, Spec, bool]:
-    """Resolves runtime facts and checks that their modes can coexist."""
-    # Triton's binder keeps the annotated type for an integer equal to 1.
     fixed_one = f"its Triton type {triton_type}" if triton_type else None
     fixed_alignment = (
         "do_not_specialize_on_alignment"
@@ -472,7 +353,6 @@ def _resolve_runtime_facts(
     )
     fixed_all = "do_not_specialize" if param.do_not_specialize else None
 
-    # An untyped argument may be an integer or a pointer, so every fact applies.
     branches = types if types is not None else ("i32", "*fp32")
     one, aligned, storage, method = (
         _resolve_spec_imp(name, fact, branches, restriction, entries.get(fact), default)

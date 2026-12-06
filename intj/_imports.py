@@ -1,12 +1,3 @@
-"""Triton and torch, imported on first use and cached for the whole package.
-
-Importing intj must import neither, so nothing imports them at module top. A
-function that needs one calls `ensure_triton_imported()` or
-`ensure_torch_imported()`, then reads the names below, which are None until
-then. Read them through this module (`_imports.knobs`): `from ._imports import
-knobs` copies the None.
-"""
-
 from __future__ import annotations
 
 import functools
@@ -15,7 +6,6 @@ from typing import Any
 
 from .errors import UnsupportedKernel
 
-# triton and torch ship no type information, so every name here is `Any`.
 triton: Any = None
 knobs: Any = None
 tl: Any = None
@@ -28,20 +18,12 @@ Autotuner: Any = None
 Heuristics: Any = None
 type_canonicalisation_dict: Any = None
 native_specialize_impl: Any = None
-#: `triton.cdiv` as first imported, so a later replacement can be told apart
 cdiv: Any = None
 
 torch: Any = None
 
 
 def ensure_triton_imported() -> None:
-    """Imports triton once and caches the names intj uses from it.
-
-    Raises:
-        UnsupportedKernel: Triton is missing or older than 3.7.  Found once
-            per process: later calls raise the same refusal without looking
-            again.
-    """
     global triton, knobs, tl, driver, build, ASTSource, make_backend
     global JITFunction, Autotuner, Heuristics, type_canonicalisation_dict
     global native_specialize_impl, cdiv
@@ -64,22 +46,11 @@ def ensure_triton_imported() -> None:
     from triton.runtime.jit import JITFunction
 
     cdiv = found.cdiv
-    triton = found  # last: once it is set, so is every name above
+    triton = found
 
 
 @functools.lru_cache(maxsize=None)
 def _find_triton() -> types.ModuleType | ModuleNotFoundError | str:
-    """Returns triton, the error importing it, or its version if too old.
-
-    Returning the refusal is what caches it: lru_cache caches no exception,
-    and until triton loads every `make_launcher` call gets here.  The error
-    is only ever a refusal's `__cause__`, never raised again, so its
-    traceback stays the original import's.
-
-    `make_launcher` calls it under `_STUB_LOCK`; another first caller racing
-    that may run it again, which imports nothing twice and finds the same
-    module, version or missing triton.
-    """
     try:
         import triton as found
     except ModuleNotFoundError as e:

@@ -1,10 +1,3 @@
-"""What a launcher would build: every GPU-free check, and the plan they yield.
-
-`build_plan` runs on `check()` and at the start of every build, before the
-target is read. Its stages run in a fixed order, so the first refusal is the
-cheapest one that applies.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -42,18 +35,11 @@ from .key import (
     LauncherParamVariableArgument,
 )
 
-# triton ships no type information
 JitFunction = Any
 
 
 @dataclasses.dataclass(frozen=True)
 class RenderPlan:
-    """The data derived for a build from resolved `MakeLauncherOptions`.
-
-    `build_plan` returns it; nothing stores it beyond one build or `check()`.
-    The target is not here: reading it is a GPU query, made by the build.
-    """
-
     variable_args: tuple[LauncherParamVariableArgument, ...]
     dynamic_options: tuple[LauncherParamDynamicOption, ...]
     baked_params: tuple[BakedKernelParam, ...]
@@ -63,39 +49,20 @@ class RenderPlan:
 
     @property
     def doc(self) -> bytes:
-        """The arguments and delimiter for the launcher's C doc string.
-
-        C prepends the callable's name before publishing this.
-        """
         return _launch_doc(self.variable_args, self.dynamic_options, self.grid)
 
 
 def build_plan(option: MakeLauncherOptions) -> RenderPlan:
-    """Runs every GPU-free check on `option` and returns what the build needs.
-
-    In order: the option's own values; `TRITON_INTERPRET=1`, tuner wrappers
-    and the kernel; its annotations; `dynamic_options` and `options=`; the
-    grid; the C++ toolchain.
-
-    Raises:
-        UnsupportedKernel: The kernel or an option is outside intj's scope,
-            a Triton compile hook is set, or there is no C++ compiler or
-            no torch C++ headers to build with.
-        TypeError: A malformed option.
-        ValueError: A malformed grid option.
-    """
     dynamic = _check_values(option)
     options = dict(sorted((option.options or {}).items()))
     kernel = _check_kernel(option, options)
-    if not option.no_gpu:  # a host build compiles nothing
+    if not option.no_gpu:
         refuse_compile_hooks()
     resolved, base_options = _resolve_options(option, kernel, options, dynamic)
     variable_args, dynamic_options, baked_params = _launcher_params(resolved, dynamic)
     grid = _grid(option, variable_args, dynamic_options, baked_params)
     require_cxx_toolchain()
     spec_key = _spec_key(variable_args, dynamic_options)
-    # a declared knob is per call: leaving its live value out keeps it out
-    # of the RenderKey, so it cannot build a module per value
     compile_options = CompileOptionsPlan(
         base=types.MappingProxyType(base_options),
         knobs=None
@@ -119,7 +86,6 @@ def build_plan(option: MakeLauncherOptions) -> RenderPlan:
 
 
 def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
-    """Checks the option's own values, with no imports, and returns `dynamic_options`."""
     dynamic_options = option.dynamic_options
     grid_arg_num, grid_cpp, grid_py = (
         option.grid_arg_num,
@@ -191,18 +157,13 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
     return dynamic_options
 
 
-#: The CPython minors `runtime/cpython_abi.h` is tested on; another is refused
-#: rather than read with a neighbour's int layout.
 _PYTHONS = ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14))
 
 
 def _check_kernel(
     option: MakeLauncherOptions, options: Mapping[str, Any]
 ) -> JitFunction:
-    """Validates `option.jit_func` and `options`, returning the `JITFunction`."""
     _imports.ensure_triton_imported()
-    # Decoration never gets here, so a module-level `@make_launcher` still
-    # imports under the interpreter; check() and the first call refuse.
     if _imports.knobs.runtime.interpret:
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
     if sys.version_info[:2] not in _PYTHONS:
@@ -222,9 +183,6 @@ def _check_kernel(
         sys.modules.get("triton.runtime.interpreter"), "InterpretedFunction", None
     )
     if interpreted is not None and isinstance(kernel, interpreted):
-        # decorated under `TRITON_INTERPRET=1` and called with it off:
-        # `@triton.jit` returned an InterpretedFunction, not a JITFunction,
-        # with none of the attributes the analysis below needs
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
     if not isinstance(kernel, _imports.JITFunction):
         raise UnsupportedKernel(
@@ -238,7 +196,6 @@ def _check_kernel(
             )
     if kernel.pre_run_hooks:
         raise UnsupportedKernel("intj: kernels with pre-run hooks are not supported")
-    # Triton leaves its recursion placeholder behind if the dependency walk raises.
     if kernel.cache_key.startswith("recursion:"):
         raise UnsupportedKernel(
             f"intj: Triton dependency walk did not complete for {kernel.__qualname__!r}"
@@ -255,12 +212,6 @@ def _resolve_options(
     options: Mapping[str, Any],
     dynamic: tuple[str, ...],
 ) -> tuple[tuple[ResolvedParam, ...], dict[str, Any]]:
-    """Returns resolved parameters and non-parameter base compile options.
-
-    Keep the full `options` mapping through dynamic validation so a baked
-    option still conflicts with a dynamic declaration. Module building checks
-    compile option names once the target is known.
-    """
     annotations = option.annotations
     constexprs = {p.name for p in kernel.params if p.is_constexpr}
     baked = {name: value for name, value in options.items() if name in constexprs}
@@ -350,7 +301,6 @@ def _grid(
     dynamic_options: tuple[LauncherParamDynamicOption, ...],
     baked_params: tuple[BakedKernelParam, ...],
 ) -> Grid:
-    """Returns the launcher's grid, `grid_cpp` compiled."""
     if option.grid_py is not None:
         return Grid("py", fn=option.grid_py)
     if option.grid_cpp is None:
@@ -376,19 +326,12 @@ def _launch_doc(
     dynamic_options: Sequence[LauncherParamDynamicOption],
     grid: Grid,
 ) -> bytes:
-    """Returns the arguments and delimiter for the launcher's C doc string.
-
-    Its controls (`device`, `stream`, grid) and dynamic option names are renamed
-    away from colliding names so the resulting signature stays valid.
-    """
     public = [p.name for p in variable_args]
     extras = list(grid.code.extras) if grid.code else []
     grid_names = {
         "object": ["grid"],
         "dims": ["grid_x", "grid_y", "grid_z"][: grid.dims or 0],
     }.get(grid.mode, [])
-    # Kernel parameters and grid_cpp extras are already disjoint (compile_grid
-    # refuses extras naming kernel parameters).
     occupied = set(public) | set(extras)
     values: list[str] = []
     for opt in dynamic_options:
@@ -414,7 +357,6 @@ def _launcher_params(
     tuple[LauncherParamDynamicOption, ...],
     tuple[BakedKernelParam, ...],
 ]:
-    """Splits `resolved` into launcher variable arguments, dynamic options, and baked params."""
     variable_args: list[LauncherParamVariableArgument] = []
     baked_params: list[BakedKernelParam] = []
     dynamic_set = set(dynamic)
@@ -428,7 +370,6 @@ def _launcher_params(
             baked_params.append(BakedKernelParam(p.name, p.index, a, p.baked))
         else:
             slot = None
-            # Unconstrained constexprs can take objects (str, tl.dtype, JITFunction)
             if a.kind == "constexpr" and a.types is None and not a.power_of_two_or_zero:
                 slot, memo = memo, memo + 1
             variable_args.append(
@@ -447,7 +388,6 @@ def _spec_key(
     variable_args: Sequence[LauncherParamVariableArgument],
     dynamic_options: Sequence[LauncherParamDynamicOption] = (),
 ) -> KernelSpecKey:
-    """Places the key fields of `variable_args` and `dynamic_options`, widest first, then the device slot."""
     fields: list[tuple[int, CacheKeyField]] = []
     for p in variable_args:
         a = p.annotation
@@ -464,7 +404,6 @@ def _spec_key(
         elif (
             types is None
             or len(types) > 1
-            # A RUNTIME fact applies to at least one allowed type.
             or any(mode is Spec.RUNTIME for _, mode in a.fact_modes())
         ):
             fields.append((p.index, CacheKeyField("descriptor", 1)))

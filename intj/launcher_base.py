@@ -1,14 +1,3 @@
-"""Builds and loads the C base shared by every launcher.
-
-Kernel-free, so it needs only the host C compiler and no GPU: `make_launcher`
-allocates launchers from `_intj_launcher_base` at decoration time (see
-runtime/intj_launcher_base.c). It also exports the host backend's no-op driver,
-which `no_gpu=True` modules launch through.
-Cached on disk per interpreter and intj version; loaded by hand, never
-imported, like every module intj builds.  No triton here: tests/test_runtime.py
-loads it without triton, which would turn a free-threaded build's GIL back on.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -30,7 +19,6 @@ _HEADER = _RUNTIME / "intj_launcher_base.h"
 
 
 def python_include() -> str:
-    """Returns this interpreter's `Python.h` directory, Debian's posix_local too."""
     scheme = sysconfig.get_default_scheme()
     if scheme == "posix_local":
         scheme = "posix_prefix"
@@ -48,14 +36,6 @@ def _digest(cc: str) -> str:
 
 
 def load_stub(root: Path, cc: str) -> types.ModuleType:
-    """Returns the C launcher base, compiled with `cc` on first use.
-
-    `_intj_launcher_base` is cached under `root/<digest>/` and loaded by hand,
-    never imported.
-
-    Raises:
-        UnsupportedKernel: The host compiler failed to build the stub.
-    """
     suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     so = root / _digest(cc) / f"_intj_launcher_base{suffix}"
     if not so.exists():
@@ -88,12 +68,11 @@ def load_stub(root: Path, cc: str) -> types.ModuleType:
                 raise UnsupportedKernel(
                     f"intj: host compiler {cc!r} failed to build _intj_launcher_base: {stderr}"
                 ) from error
-            os.replace(built, so)  # atomic: a racing loader sees all of it or none
+            os.replace(built, so)
     return load_extension("_intj_launcher_base", so)
 
 
 def load_extension(name: str, path: Path) -> types.ModuleType:
-    """Loads an extension module by path, keeping it out of `sys.modules`."""
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"intj: cannot load {path}")

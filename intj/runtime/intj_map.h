@@ -1,10 +1,3 @@
-/* Kernel-cache maps: the key hash, intj's open-addressed map instantiated per
- * key width and value type, and the kernel cache built on it.
- *
- * Values live in the map.  A rehash moves them, so a `V *` from a lookup or put
- * is valid until the next put into that map.  A launch holds the module's read
- * lock across its lookup and the launch; a put holds the write lock.
- */
 #pragma once
 
 #include <Python.h>
@@ -13,17 +6,10 @@
 #include <string.h>
 
 #define INTJ_ALWAYS_INLINE __attribute__((always_inline)) inline
-/* Only for branches whose outcome is a property of the design, not a guess
- * about the caller: a bad argument, a launch failure, a cold cache.  The
- * argument *types* are deliberately not marked -- the render cannot know
- * whether a parameter is usually a tensor or an int. */
+
 #define INTJ_LIKELY(x) __builtin_expect(!!(x), 1)
 #define INTJ_UNLIKELY(x) __builtin_expect(!!(x), 0)
 
-/* The memo `last` is read and written by concurrent readers only on a
- * free-threaded build.  Under the GIL a plain access is enough, and an atomic
- * one costs the hit path: gcc re-reads the just-built key from the stack after
- * it instead of comparing it in a register. */
 #ifdef Py_GIL_DISABLED
 #define INTJ_MEMO_LOAD(p) __atomic_load_n((p), __ATOMIC_RELAXED)
 #define INTJ_MEMO_STORE(p, v) __atomic_store_n((p), (v), __ATOMIC_RELAXED)
@@ -37,13 +23,6 @@ static inline uint64_t intj_mix(uint64_t a, uint64_t b) {
   return (uint64_t)(r >> 64) ^ (uint64_t)r;
 }
 
-/* `nw` is a compile-time constant at every call site, so each one folds to the
- * shape its width needs.  At one word the mix is a bijection -- xorshift-right
- * and an odd multiply both are -- so a one-word slot keeps the key and
- * recomputes the hash when it needs one.  At two, one multiply suffices, the way wyhash
- * handles a short input.  Above that the chain is split across two lanes: a mix
- * is a ~4-cycle multiply sitting between the last decode and the first probe,
- * so five words is ~20 cycles serially and ~12 in pairs. */
 static INTJ_ALWAYS_INLINE uint64_t intj_hash_n(const uint64_t *w, int nw) {
   if (nw == 1) {
     uint64_t x = w[0];
@@ -72,15 +51,13 @@ static inline uint64_t intj_hash(const uint64_t *w) {
   return intj_hash_n(w, INTJ_NWORDS);
 }
 
-/* 24 bytes, 32 with `compiled`.  block_dim and nparams would fit 16 bits and
- * make it 16/24, but that measured slower on 1-64-key hits (2026-09-27). */
 typedef struct {
-  void *function;     /* hipFunction_t / CUfunction */
-  uint32_t block_dim; /* warp_size * num_warps; 0 only in an empty slot */
-  uint32_t shared;    /* dynamic LDS bytes */
-  uint32_t nparams;   /* kernel params, scratch slots excluded */
+  void *function;
+  uint32_t block_dim;
+  uint32_t shared;
+  uint32_t nparams;
 #ifdef INTJ_RETURN_COMPILED
-  PyObject *compiled; /* owns the CompiledKernel behind function */
+  PyObject *compiled;
 #endif
 } intj_kernel;
 #ifdef INTJ_RETURN_COMPILED
@@ -92,26 +69,6 @@ static inline int intj_kernel_live(const intj_kernel *k) {
   return k->block_dim != 0;
 }
 
-/* A slot is its key, its hash above two words, and the value.  Occupancy is
- * the value's own: every V defines `V##_live`, false for the all-zero value a
- * fresh slot holds -- a kernel's block_dim.  A put of a value
- * that is not live would leave a hole in a probe chain, so the compile callback
- * rejects block_dim 0.  At one and two words the hash is a multiply or two
- * away, so a slot leaves it out (a zero-length array, which gcc and clang
- * accept in C and C++) and a rehash recomputes it; a probe compares the key.
- * That keeps the one-word intj_kernel slot at 32 bytes.  Keeping the key rather
- * than the hash lets the memo compare without hashing, which measured ~1.3 ns
- * on the launch path.
- *
- * `last` is the one-entry memo: the slot of the last hit.  Readers under the
- * read lock store it (INTJ_MEMO_STORE, atomic when free-threaded); a slot cannot
- * move while any reader holds the lock, and a put -- under the write lock --
- * clears it.
- *
- * gcc 13.3.0 miscompiled the old one-word lookup at `-O1 -fsanitize=undefined`
- * (a present key read as absent, with no UBSan diagnostic); -O2/-O3 and clang
- * were clean.  Nothing intj builds uses those flags.  Recheck here first if a
- * sanitizer build of `tests/bench_kernel_cache.cpp` reports a wrong kernel. */
 #define INTJ_DEFINE_MAP(P, NW, V, CAP)                                         \
   typedef struct {                                                             \
     uint64_t hash[(NW) > 2];                                                   \
@@ -195,7 +152,7 @@ static inline int intj_kernel_live(const intj_kernel *k) {
     INTJ_MEMO_STORE(&m->last, (P##_slot *)NULL);                               \
     return &s->val;                                                            \
   }                                                                            \
-  /* Detach before releasing: a CompiledKernel finalizer may reenter GC. */    \
+                                                                               \
   static inline void P##_free(P *m, void (*release)(V *)) {                    \
     P##_slot *slots = m->slots;                                                \
     uint32_t mask = m->mask;                                                   \
@@ -210,6 +167,4 @@ static inline int intj_kernel_live(const intj_kernel *k) {
     PyMem_RawFree(slots);                                                      \
   }
 
-/* The kernel cache: intj's own table at the module's key width, behind the
- * `intj_cache_{init,lookup,get,put,free}` interface the entry template uses. */
 #define INTJ_DEFINE_CACHE(V) INTJ_DEFINE_MAP(intj_cache, INTJ_NWORDS, V, 16)

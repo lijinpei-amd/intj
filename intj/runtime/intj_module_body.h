@@ -1,9 +1,3 @@
-/* Static body shared by every rendered launcher module.
- *
- * `context.py` emits the per-kernel `INTJ_*` constants, `intj_param_names`,
- * `intj_pack`, and optional `intj_grid_py_map` / `intj_eval_grid` before
- * including this header, then exports `PyInit_<name>`.
- */
 #pragma once
 
 #define INTJ_KEY_BYTES (INTJ_NWORDS * 8)
@@ -18,7 +12,6 @@
 #define INTJ_GRID_PY_ARGS 0
 #endif
 
-/* Outside any lock: dropping a CompiledKernel may run a finalizer. */
 static void intj_kernel_release(intj_kernel *k) {
 #ifdef INTJ_RETURN_COMPILED
   Py_XDECREF(k->compiled);
@@ -26,7 +19,6 @@ static void intj_kernel_release(intj_kernel *k) {
   (void)k;
 }
 
-/* Lists the references a stored record owns, in room reserved for them. */
 static inline void intj_kernel_list(intj_refs *refs, const intj_kernel *k) {
 #ifdef INTJ_RETURN_COMPILED
   intj_refs_push(refs, k->compiled);
@@ -37,11 +29,11 @@ static inline void intj_kernel_list(intj_refs *refs, const intj_kernel *k) {
 }
 
 #ifndef INTJ_GRID_CPP
-/* Parse one grid dimension. Returns -1 on error. */
+
 static INTJ_ALWAYS_INLINE int intj_grid_dim(PyObject *o, uint32_t *out) {
   int64_t v;
   if (INTJ_UNLIKELY(!PyLong_CheckExact(o) || intj_as_i64(o, &v) != 0))
-    v = -1; /* refused below, with every other out-of-range dimension */
+    v = -1;
   return intj_grid_output(v, out);
 }
 #endif
@@ -56,7 +48,7 @@ static INTJ_ALWAYS_INLINE int intj_grid_object(PyObject *g, uint32_t dims[3]) {
     return -1;
   }
 #ifdef Py_GIL_DISABLED
-  /* Own a coherent snapshot if another thread can resize the list. */
+
   PyObject *snapshot = NULL;
   if (PyList_CheckExact(g)) {
     snapshot = PyList_AsTuple(g);
@@ -88,8 +80,7 @@ static INTJ_ALWAYS_INLINE int intj_grid_object(PyObject *g, uint32_t dims[3]) {
 #endif
 
 #ifdef INTJ_GRID_PY
-/* grid_py(meta), where meta maps every parameter's name to its value: the
- * call's, a dynamic value, or a fixed one. */
+
 static int intj_grid_py(intj_bound_launcher *bound, PyObject *const *dyn,
                         PyObject *const *kargs, uint32_t dims[3]) {
   (void)dyn;
@@ -118,8 +109,6 @@ static int intj_grid_py(intj_bound_launcher *bound, PyObject *const *dyn,
 }
 #endif
 
-/* Two trailing scratch slots are mandatory on AMD; intj refuses kernels that
- * need non-empty scratch, so they are always null. */
 static INTJ_ALWAYS_INLINE int32_t intj_launch(intj_state *st,
                                               const intj_kernel *k, uint32_t gx,
                                               uint32_t gy, uint32_t gz,
@@ -135,7 +124,6 @@ static INTJ_ALWAYS_INLINE int32_t intj_launch(intj_state *st,
                     (void *)(uintptr_t)stream, params, NULL);
 }
 
-/* Raises RuntimeError for a failed driver call, with the driver's message. */
 static PyObject *intj_driver_error(intj_state *st, const char *call,
                                    int32_t status) {
   const char *message = NULL;
@@ -151,7 +139,6 @@ static PyObject *intj_driver_error(intj_state *st, const char *call,
   return NULL;
 }
 
-/* The key's record with the read lock held, or NULL with the lock released. */
 static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup(intj_bound_launcher *bound,
                                                    const uint64_t *key) {
   INTJ_RDLOCK(&bound->lock);
@@ -161,10 +148,6 @@ static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup(intj_bound_launcher *bound,
   return s0;
 }
 
-/* Miss: Python returns the record, stored unless another thread stored one for
- * this key first -- no lock is held while Python runs, so the put rechecks.
- * Returns 0, or -1 with an exception set; the caller then launches the stored
- * record. */
 static int intj_fill(intj_state *st, const uint64_t *key, int np,
                      int64_t device_ordinal, PyObject *const *dyn,
                      PyObject *launcher) {
@@ -175,7 +158,7 @@ static int intj_fill(intj_state *st, const uint64_t *key, int np,
       nparams_obj ? PyLong_FromLongLong(device_ordinal) : NULL;
   PyObject *res = NULL;
   if (device_obj) {
-    /* after the device: the dynamic values, then the public kernel arguments */
+
     PyObject *cb_args[4 + INTJ_NDYN + INTJ_NPARAMS];
     cb_args[0] = launcher;
     cb_args[1] = blob;
@@ -191,13 +174,13 @@ static int intj_fill(intj_state *st, const uint64_t *key, int np,
   Py_XDECREF(device_obj);
   if (!res)
     return -1;
-  /* (function, block_dim, shared, nparams[, compiled]) */
+
   unsigned long long function;
   unsigned int block_dim, shared, nparams;
   PyObject *compiled = NULL;
   int ok = PyArg_ParseTuple(res, "KIII|O", &function, &block_dim, &shared,
                             &nparams, &compiled);
-  if (ok && INTJ_UNLIKELY(block_dim == 0)) { /* marks an empty map slot */
+  if (ok && INTJ_UNLIKELY(block_dim == 0)) {
     PyErr_SetString(PyExc_ValueError,
                     "intj: compile callback returned block_dim 0");
     ok = 0;
@@ -255,11 +238,6 @@ static INTJ_ALWAYS_INLINE int intj_parse_call(PyObject *const *args,
     return -1;
   }
 
-  /* device / stream */
-  /* One byte of the key holds this, so the upper bound is load-bearing: device
-   * 256 would alias device 0 and launch on the wrong context.  It is checked
-   * here, with the parse, rather than beside the key build -- a zero-volume
-   * grid returns below, before any key exists. */
   if (INTJ_UNLIKELY(!PyLong_CheckExact(args[0]) ||
                     intj_as_i64(args[0], device) != 0 || *device < 0 ||
                     *device > 255)) {
@@ -277,15 +255,13 @@ static INTJ_ALWAYS_INLINE int intj_parse_call(PyObject *const *args,
   return 0;
 }
 
-/* args starts at grid controls, then dynamic values, then the public kernel
- * arguments. */
 static PyObject *intj_call(intj_state *st, int64_t device_ordinal,
                            uint64_t stream, PyObject *const *args,
                            PyObject *launcher) {
   intj_bound_launcher *bound = &st->bound;
   PyObject *const *dyn = args + INTJ_GRID_COUNT;
   PyObject *const *kargs = dyn + INTJ_NDYN;
-  /* grid */
+
   uint32_t dims[3] = {1, 1, 1};
 #ifdef INTJ_GRID_DIMS
   for (int i = 0; i < INTJ_GRID_COUNT; i++) {
@@ -307,7 +283,6 @@ static PyObject *intj_call(intj_state *st, int64_t device_ordinal,
     Py_RETURN_NONE;
 #endif
 
-  /* Key words are accumulated in registers and written once after decoding. */
   uint64_t key[INTJ_NWORDS];
   uint64_t vals[INTJ_NSLOTS];
   int np = 0;
@@ -321,8 +296,6 @@ static PyObject *intj_call(intj_state *st, int64_t device_ordinal,
     kernel = intj_lookup(bound, key);
   }
 
-  /* Held through the launch: `kernel` lives in the map.  Errors are raised
-   * after the unlock, because raising allocates and can run Python. */
 #ifdef INTJ_RETURN_COMPILED
   PyObject *out = NULL;
 #endif
@@ -352,8 +325,7 @@ static PyObject *intj_call(intj_state *st, int64_t device_ordinal,
 #ifdef INTJ_RETURN_COMPILED
   return out;
 #else
-  /* Not Py_NewRef(Py_None) under the lock: from 3.12 None is immortal and
-   * Py_RETURN_NONE is a plain return, where Py_NewRef still tests the count. */
+
   Py_RETURN_NONE;
 #endif
 }
@@ -371,12 +343,11 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
   if (intj_parse_call(args, nargs, &device, &stream) != 0)
     return NULL;
 #ifdef INTJ_GRID_PY
-  /* CPython's specialized builtin call bypasses its vectorcall recursion guard. */
+
   if (Py_EnterRecursiveCall(" while calling an intj launcher"))
     return NULL;
 #endif
-  /* No try/catch: nothing this module calls throws (intj_runtime.h reads
-   * torch's fields rather than its throwing accessors). */
+
   PyObject *result = intj_call(st, device, stream, args + 2, self);
 #ifdef INTJ_GRID_PY
   Py_LeaveRecursiveCall();
@@ -387,16 +358,16 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
 static int intj_traverse_state(void *state, visitproc visit, void *arg) {
   intj_state *st = (intj_state *)state;
   intj_bound_launcher *bound = &st->bound;
-  /* `_intj_launcher_base` visits the type and the object's members; never twice */
+
   Py_VISIT(bound->grid_py);
   Py_VISIT(bound->grid_hidden);
   Py_VISIT(bound->intern);
   Py_VISIT(bound->dtype_name);
   for (int k = 0; k < INTJ_NMEMO; k++)
     Py_VISIT(bound->memo[k].obj);
-  /* dtype_type: set by _C_init, dropped only by release */
+
   Py_VISIT(bound->objtab.dtype_type);
-  /* the kernel cache's and the object table's */
+
   return intj_refs_visit(bound, visit, arg);
 }
 
@@ -417,9 +388,6 @@ static void intj_release(void *state) {
   __atomic_store_n(&st->bound_active, 0, __ATOMIC_RELEASE);
 }
 
-/* Debug/test entry point: the spec key intj would compute for these arguments,
- * without compiling or launching anything.  Used by the differential tests to
- * assert that intj's key is never coarser than triton's specialization. */
 static PyObject *intj_spec_key(void *state, PyObject *const *args,
                                Py_ssize_t nargs) {
   intj_state *st = (intj_state *)state;
@@ -444,10 +412,6 @@ static PyObject *intj_spec_key(void *state, PyObject *const *args,
 static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release,
                                            intj_spec_key};
 
-/* _C_init(launcher, launcher_type, dtype_index, interner[, grid_py, fixed])
- * -> the entry's address. Validates and installs the launcher type, dtype
- * index table, and bound module state in one call. A failure leaves the
- * module and launcher unchanged so the next call retries. */
 static PyObject *intj_init(PyObject *self, PyObject *const *args,
                            Py_ssize_t nargs) {
   intj_state *st = (intj_state *)PyModule_GetState(self);
@@ -483,7 +447,7 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args,
     return NULL;
   }
   const uint8_t *index = (const uint8_t *)PyBytes_AS_STRING(args[2]);
-  /* The key gives the index five bits; 0xFF means unsupported by triton. */
+
   for (int i = 0; i < INTJ_NDTYPES; i++) {
     if (index[i] >= 32u && index[i] != 0xFFu) {
       PyErr_Format(PyExc_ValueError,
@@ -519,7 +483,7 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args,
   if (!bound->dtype_name)
     goto fail;
   {
-    /* optional: the type the object table keys by `name` (tl.dtype) */
+
     PyObject *dtype_type = PyObject_GetAttrString(interner, "dtype_type");
     if (dtype_type && PyType_Check(dtype_type))
       bound->objtab.dtype_type = dtype_type;
@@ -545,11 +509,11 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args,
   Py_BEGIN_CRITICAL_SECTION((PyObject *)h);
   h->module = Py_NewRef(self);
   Py_END_CRITICAL_SECTION();
-  /* Last: the entry reads it with acquire ordering. */
+
   __atomic_store_n(&h->state, st, __ATOMIC_RELEASE);
   return entry;
 fail:
-  intj_release(st); /* drops whatever was filled; the launcher stays unbuilt */
+  intj_release(st);
   return NULL;
 }
 
@@ -636,10 +600,10 @@ static PyMethodDef intj_methods[] = {
 
 static PyModuleDef_Slot intj_slots[] = {
     {Py_mod_exec, (void *)intj_exec},
-#ifdef Py_mod_multiple_interpreters /* 3.12+; older CPython has no such slot */
+#ifdef Py_mod_multiple_interpreters
     {Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED},
 #endif
-#ifdef Py_mod_gil /* 3.13+: a free-threaded build keeps the GIL off for it */
+#ifdef Py_mod_gil
     {Py_mod_gil, Py_MOD_GIL_NOT_USED},
 #endif
     {0, NULL}};

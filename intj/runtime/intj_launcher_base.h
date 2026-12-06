@@ -1,8 +1,3 @@
-/* A launcher's C base.  Python subclasses may append instance storage.
- * `_intj_launcher_base` allocates the concrete instance at decoration;
- * a rendered module's `_C_init` publishes its C state behind `state` and installs
- * `ops`. Both compile this one definition;
- * `_C_header_size` lets Python check they agree. */
 #pragma once
 
 #include <Python.h>
@@ -12,11 +7,6 @@
 
 typedef PyObject *(*intj_fast_fn)(PyObject *, PyObject *const *, Py_ssize_t);
 
-/* A launcher's lock, for what the GIL guards on a default build: its kernel
- * cache, memos and intern writes.  Launches take it shared across their
- * lookups and the launch, because records live in the map and a put can move
- * them; a put takes it exclusive.  Compiled out with the GIL, so a default
- * build pays nothing.  CPython's own rwlock is private, hence pthread. */
 #ifdef Py_GIL_DISABLED
 #include <pthread.h>
 typedef pthread_rwlock_t intj_rwlock;
@@ -34,32 +24,29 @@ typedef char intj_rwlock;
 #define INTJ_RWUNLOCK(l) ((void)(l))
 #endif
 
-/* Free-threaded builds lock the object around its member reads and writes;
- * before 3.13 these are plain blocks. */
 #ifndef Py_BEGIN_CRITICAL_SECTION
 #define Py_BEGIN_CRITICAL_SECTION(op) {
 #define Py_END_CRITICAL_SECTION() }
 #endif
 
-/* What the rendered module does with its state block. */
 typedef struct intj_launcher_ops {
   int (*traverse)(void *state, visitproc visit, void *arg);
-  /* drops the bound state's references, cache and lock */
+
   void (*release)(void *state);
   PyObject *(*spec_key)(void *state, PyObject *const *args, Py_ssize_t nargs);
 } intj_launcher_ops;
 
 typedef struct intj_launcher {
   PyObject_HEAD
-  /* hot: the module's C state; NULL until built, and after clear */
+
   void *state;
-  PyMethodDef def;   /* the launcher PyCFunction's; ml_meth is swapped once */
-  PyObject *options; /* MakeLauncherOptions; the resolved one once built */
+  PyMethodDef def;
+  PyObject *options;
   PyObject *module;
-  PyObject *doc; /* bytes behind def.ml_doc, once built */
+  PyObject *doc;
   PyThread_type_lock build_lock;
-  unsigned long build_thread;   /* thread holding build_lock, else 0 */
-  const intj_launcher_ops *ops; /* the module's, once built */
+  unsigned long build_thread;
+  const intj_launcher_ops *ops;
 } intj_launcher;
 
 static_assert(offsetof(intj_launcher, state) == sizeof(PyObject),

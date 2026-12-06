@@ -1,9 +1,3 @@
-"""Builds a kernel's RenderKey and loads its rendered module.
-
-Owns module loading and ABI checks. The launcher supplies its C stub
-and keeps Python compile state in its own instance.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -29,20 +23,9 @@ if TYPE_CHECKING:
     from .plan import RenderPlan
 
 
-def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launcher
+def _build_module(  # pyright: ignore[reportUnusedFunction]
     option: MakeLauncherOptions, b: RenderPlan, stub: types.ModuleType
 ) -> types.ModuleType:
-    """Returns the loaded module for this kernel and configuration.
-
-    Selects the backend and its target (`no_gpu`'s is `HOST`, with none), and
-    loads, building if needed, the module for its `RenderKey`.
-    `stub` supplies the exact C launcher type the module must accept.
-
-    Raises:
-        UnsupportedKernel: The target's backend is not registered, a
-            compile option name is unknown to it, or a build finds
-            torch.utils.cpp_extension cannot give it torch's headers.
-    """
     jit_func = option.jit_func
     backend, target = backends.select(option.no_gpu)
     canonical_options = (
@@ -50,7 +33,6 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
         if target is not None
         else None
     )
-    # the kernel's own name, unless python allows something C does not
     module_name = jit_func.__name__
     if not (module_name.isidentifier() and module_name.isascii()):
         module_name = "kernel"
@@ -58,8 +40,6 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
     cxx_abi = _cxx_abi()
     triton = _triton_identity()
     flags = build_flags(torch_version, triton, cxx_abi)
-    # The rendered source is a pure function of the runtime headers, intj's
-    # Python, and the fields below, so hash those rather than the render itself.
     key = RenderKey(
         module_name=module_name,
         kernel_repr=f"{jit_func.__module__}.{jit_func.__qualname__}",
@@ -68,10 +48,6 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
         dynamic_options=b.dynamic_options,
         spec_key=b.spec_key,
         verify_annotation=option.verify_annotation,
-        # Where the backend specializes on it, the pointer-range bit is always in
-        # the key, even when the knob that emits it is off: a key that cannot tell
-        # a > 2 GiB buffer apart would launch a tt.pointer_range=32 binary on it
-        # after the knob is flipped back on.
         spec_pointer_range=int(backend.pointer_range),
         driver_path=backend.library_path(stub),
         launch_symbol=backend.launch_symbol,
@@ -97,7 +73,6 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
         ext_suffix=sysconfig.get_config_var("EXT_SUFFIX"),
         intj_sources=intj_sources(),
     )
-    # Serialize load so a second caller can reuse the .so installed by the first.
     with _LOAD_LOCK:
         module = load(key, jit_func.__module__)
     if module._C_header_size() != stub._C_header_size():
@@ -108,28 +83,16 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
     return module
 
 
-#: intj's own package directory, whose Python sources `intj_sources` hashes
 PACKAGE = Path(__file__).parent.parent
 
 
 @functools.lru_cache(maxsize=1)
 def intj_sources() -> str:
-    """Returns `sources_digest(PACKAGE)`, computed once per process."""
     return sources_digest(PACKAGE)
 
 
 def sources_digest(root: Path) -> str:
-    """Returns a hash of every Python source under `root`, by path and content.
-
-    The key hashes the template and the headers by content, but the Python that
-    turns a key into C -- `render/context.py`, `render/plan.py`,
-    `scalar_types.py` and what they import -- would otherwise be covered by
-    intj's version alone, so a fixed renderer would keep loading the module
-    its broken predecessor built.  All of intj, rather than a list of the
-    files that render: a list goes stale the day a render helper moves.
-    """
     digest = hashlib.sha256()
-    # os.walk, not rglob: `Path.relative_to` alone costs ~1 ms over intj's files
     for directory, subdirs, files in os.walk(root):
         subdirs[:] = sorted(d for d in subdirs if d != "__pycache__")
         prefix = os.path.relpath(directory, root)
@@ -143,10 +106,6 @@ def sources_digest(root: Path) -> str:
 
 
 def _cxx_abi() -> int:
-    """Returns torch's `_GLIBCXX_USE_CXX11_ABI`.
-
-    A mismatch here links, then misbehaves at runtime.
-    """
     _imports.ensure_torch_imported()
     return int(_imports.torch._C._GLIBCXX_USE_CXX11_ABI)
 
@@ -159,7 +118,6 @@ def _torch_version() -> str:
 def _pointer_types(
     params: Sequence[LauncherParamVariableArgument | BakedKernelParam],
 ) -> tuple[tuple[str, int], ...]:
-    """Resolves explicit pointer names to the live torch dtype codes `dtype_index_table` maps."""
     wanted = {
         ty[1:]
         for p in params

@@ -1,12 +1,3 @@
-/* `_intj_launcher_base`: the type every launcher's object comes from, and
- * the shim its PyCFunction starts on. No kernel code or GPU, so a launcher
- * exists before its module is rendered.  The first call builds: the
- * subclass's `_build_body` renders and loads the module, whose `_C_init`
- * binds the module's C state to the launcher and returns its entry; the
- * shim swaps def.ml_meth to that entry.  The rest of the Python side runs
- * under the same build lock through `_c_locked`.  CPython reads
- * m_ml->ml_meth on every call (tests/test_runtime.py pins it in every CI cell),
- * so references taken before the build reach the entry as well. */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 #include <string.h>
@@ -17,8 +8,6 @@ static PyObject *intj_launcher_base_call(PyObject *self, PyObject *const *args,
                                          Py_ssize_t nargs);
 #define INTJ_SHIM ((PyCFunction)(void (*)(void))intj_launcher_base_call)
 
-/* Take the build lock: 0, or -1 with an error set. Refuses same-thread
- * re-entry (a launcher called or checked from its own build). */
 static int intj_launcher_base_lock(intj_launcher *h) {
   unsigned long me = PyThread_get_thread_ident();
   if (__atomic_load_n(&h->build_thread, __ATOMIC_RELAXED) == me) {
@@ -27,8 +16,7 @@ static int intj_launcher_base_lock(intj_launcher *h) {
     return -1;
   }
   if (!PyThread_acquire_lock(h->build_lock, NOWAIT_LOCK)) {
-    /* detached while waiting: the build runs Python, and a free-threaded
-     * stop-the-world must not wait on us */
+
     // clang-format off
     Py_BEGIN_ALLOW_THREADS
     PyThread_acquire_lock(h->build_lock, WAIT_LOCK);
@@ -40,15 +28,11 @@ static int intj_launcher_base_lock(intj_launcher *h) {
 }
 
 static void intj_launcher_base_unlock(intj_launcher *h) {
-  /* cleared before the release, so it never clears the next builder's */
+
   __atomic_store_n(&h->build_thread, 0UL, __ATOMIC_RELAXED);
   PyThread_release_lock(h->build_lock);
 }
 
-/* Run `self._build_body()` once: 0, or -1 with an error set. It returns
- * (entry address, resolved options, signature bytes). Publish the options
- * and the named signature before swapping the entry. A failure leaves the
- * shim and releases any state that `_C_init` published so a call can retry. */
 static int intj_launcher_base_build(intj_launcher *h) {
   if (__atomic_load_n(&h->def.ml_meth, __ATOMIC_ACQUIRE) != INTJ_SHIM)
     return 0;
@@ -90,7 +74,7 @@ static int intj_launcher_base_build(intj_launcher *h) {
         ops = h->ops;
         state = __atomic_exchange_n(&h->state, NULL, __ATOMIC_ACQ_REL);
         Py_BEGIN_CRITICAL_SECTION(h);
-        old = h->module; /* dropped with the state, after the unlock */
+        old = h->module;
         h->module = NULL;
         Py_END_CRITICAL_SECTION();
       } else {
@@ -99,7 +83,7 @@ static int intj_launcher_base_build(intj_launcher *h) {
         Py_BEGIN_CRITICAL_SECTION(h);
         old = h->options;
         h->options = options;
-        h->doc = doc; /* NULL until now: only the build sets it */
+        h->doc = doc;
         __atomic_store_n(&h->def.ml_doc, PyBytes_AS_STRING(doc),
                          __ATOMIC_RELEASE);
         Py_END_CRITICAL_SECTION();
@@ -111,7 +95,7 @@ static int intj_launcher_base_build(intj_launcher *h) {
     }
   }
   intj_launcher_base_unlock(h);
-  /* outside the lock: finalizers run Python */
+
   if (state)
     ops->release(state);
   Py_XDECREF(old);
@@ -127,10 +111,6 @@ static PyObject *intj_launcher_base_call(PyObject *self, PyObject *const *args,
   return ((intj_fast_fn)(void (*)(void))entry)(self, args, nargs);
 }
 
-/* _c_locked(fn): fn() under the build lock, the one a first call builds
- * under; fn's result or error.  The lock refuses fn reaching this launcher's
- * own _c_locked or first call.  fn's result is released after the unlock, so
- * returning what it replaced keeps finalizers outside the lock. */
 static PyObject *intj_launcher_base_locked(PyObject *self, PyObject *fn) {
   intj_launcher *h = (intj_launcher *)self;
   if (intj_launcher_base_lock(h) != 0)
@@ -176,7 +156,6 @@ static PyObject *intj_launcher_base_spec_key(PyObject *self,
   return h->ops->spec_key(state, args, nargs);
 }
 
-/* c_built: whether the first call has swapped the entry in. */
 static PyObject *intj_launcher_base_built(PyObject *self, void *closure) {
   (void)closure;
   intj_launcher *h = (intj_launcher *)self;
@@ -186,7 +165,6 @@ static PyObject *intj_launcher_base_built(PyObject *self, void *closure) {
 
 #define INTJ_MEMBER(field) ((void *)offsetof(intj_launcher, field))
 
-/* An object member, or None while it is NULL. */
 static PyObject *intj_launcher_base_member(PyObject *self, void *closure) {
   PyObject *value;
   Py_BEGIN_CRITICAL_SECTION(self);
@@ -203,13 +181,13 @@ static int intj_launcher_base_traverse(PyObject *self, visitproc visit,
   Py_VISIT(Py_TYPE(self));
   Py_VISIT(h->options);
   Py_VISIT(h->module);
-  /* the module's hook visits what `_C_init` stored in the state block */
+
   return h->state ? h->ops->traverse(h->state, visit, arg) : 0;
 }
 
 static int intj_launcher_base_clear(PyObject *self) {
   intj_launcher *h = (intj_launcher *)self;
-  /* unpublish first: release drops owners whose finalizers can reenter Python */
+
   void *state = h->state;
   h->state = NULL;
   if (state)
@@ -224,7 +202,7 @@ static void intj_launcher_base_dealloc(PyObject *self) {
   PyTypeObject *type = Py_TYPE(self);
   PyObject_GC_UnTrack(self);
   intj_launcher_base_clear(self);
-  Py_CLEAR(h->doc); /* only here: a live PyCFunction may still read ml_doc */
+  Py_CLEAR(h->doc);
   if (h->build_lock)
     PyThread_free_lock(h->build_lock);
   type->tp_free(self);
@@ -240,8 +218,6 @@ static PyObject *intj_launcher_base_new(PyTypeObject *type, PyObject *args,
   return NULL;
 }
 
-/* The native properties use `c_` and the methods use `_c_`. LauncherState
- * runs `check()` under `_c_locked`. */
 static PyGetSetDef intj_launcher_base_getset[] = {
     {(char *)"c_options", intj_launcher_base_member, NULL, NULL,
      INTJ_MEMBER(options)},
@@ -272,9 +248,6 @@ static PyType_Spec intj_launcher_base_spec = {
         Py_TPFLAGS_IMMUTABLETYPE,
     intj_launcher_base_slots};
 
-/* _C_new_launcher(cls, options) -> an unbuilt launcher: a PyCFunction over a
- * `cls` instance, with intj_launcher as its C base; Python subclasses may add
- * storage.  The first call runs its `_build_body`. */
 static PyObject *new_launcher(PyObject *m, PyObject *const *args,
                               Py_ssize_t nargs) {
   PyTypeObject *base = *(PyTypeObject **)PyModule_GetState(m);
@@ -297,15 +270,12 @@ static PyObject *new_launcher(PyObject *m, PyObject *const *args,
   h->def.ml_name = "c_launch";
   h->def.ml_meth = INTJ_SHIM;
   h->def.ml_flags = METH_FASTCALL;
-  h->def.ml_doc = NULL; /* the build sets the signature */
+  h->def.ml_doc = NULL;
   PyObject *launcher = PyCFunction_New(&h->def, (PyObject *)h);
   Py_DECREF(h);
   return launcher;
 }
 
-/* The host backend's driver (intj.backend.HostBackend), for `no_gpu=True`: a
- * module dlsyms these from this library as it would hipModuleLaunchKernel from
- * libamdhip64.  Every launch succeeds and does nothing. */
 #define INTJ_EXPORT __attribute__((visibility("default")))
 
 INTJ_EXPORT int32_t intj_host_launch(void *f, uint32_t gx, uint32_t gy,
