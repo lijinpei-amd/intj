@@ -125,9 +125,10 @@ class KernelCompiler:  # Compile options and compiled-kernel cache for one launc
     def for_build(cls, option: MakeLauncherOptions, b: RenderPlan) -> KernelCompiler: ...  # Creates the per-launcher compile state.
     def miss(self, keyblob: bytes, nparams: int, device: int,
              *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Uses the override or compiles the miss.
+    def compile_miss(self, keyblob: bytes, nparams: int, device: int,
+                     *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Compiles or reuses a kernel and returns its launch record.
     def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel: ...  # Reuses or loads a compiled kernel by identity and device.
 
-def record(kernel: CompiledKernel, nparams: int) -> tuple[int, int, int, int]: ...  # Extracts the function handle, block size, shared bytes, and argument count.
 def compiler_input(
     jit_func: JitFunction, variable_args: Sequence[LauncherParamVariableArgument], public_args: Sequence[object],
     backend: Any, *, baked_params: Sequence[BakedKernelParam] = (),
