@@ -68,6 +68,12 @@ int32_t stub_launch(void *f, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx,
 }
 
 const char *stub_error(int32_t status) { return "stub failure"; }
+
+int32_t stub_error_outparam(int32_t status, const char **msg) {
+  (void)status;
+  *msg = "stub outparam failure";
+  return 0;
+}
 """
 
 #: x: tensor, n: int, m: do_not_specialize int, f: float, flag: bool, BLOCK: constexpr
@@ -1264,3 +1270,55 @@ def test_torch_header_probe_is_what_the_runtime_includes():
         )
     }
     assert included and set(build._TORCH_HEADERS) == included
+
+
+def test_driver_error_outparam_and_escaped_literals(stub, stub_module, tmp_path):
+    """Covers `error_style="outparam"` (CUDA path) and C++ escaping of literals/comments."""
+    lib, lib_path = stub
+    key = dataclasses.replace(
+        _key(lib_path),
+        module_name="rt_outparam",
+        kernel_repr='test_runtime.bad"quote\\slash\n*/end',
+        error_symbol="stub_error_outparam",
+        error_style="outparam",
+    )
+    with _test_compiler():
+        flags = build.build_flags(key.torch_version, key.triton, key.cxx_abi)
+    src = tmp_path / "outparam.cpp"
+    so = tmp_path / f"{key.module_name}{sysconfig.get_config_var('EXT_SUFFIX')}"
+    src.write_text(render(key))
+    subprocess.run(
+        [
+            _cc(flags["language"]),
+            "-shared",
+            "-fPIC",
+            "-O2",
+            "-Wall",
+            "-Werror",
+            "-Wno-unused-but-set-variable",
+            "-x",
+            flags["language"],
+            *flags["ccflags"],
+            *(
+                f"-I{d}"
+                for d in [*flags["include_dirs"], launcher_base.python_include()]
+            ),
+            str(src),
+            "-o",
+            str(so),
+            *(f"-L{d}" for d in flags.get("library_dirs", [])),
+            *(f"-l{lib_name}" for lib_name in flags.get("libraries", [])),
+        ],
+        check=True,
+    )
+    module = launcher_base.load_extension(key.module_name, so)
+    launch = _new_launcher(
+        stub_module,
+        None,
+        lambda h: _built(_init_launcher(module, h, _compile_state([]), _interner())),
+    )
+    with pytest.raises(RuntimeError, match="stub_launch failed: stub outparam failure"):
+        launch(*_args()[:-1], 999)
+    # Sanity-check the error message also carries the escaped kernel_repr cleanly.
+    with pytest.raises(TypeError, match=r'bad"quote\\slash'):
+        launch(0)

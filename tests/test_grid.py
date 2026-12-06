@@ -497,3 +497,52 @@ def test_grid_cpp_refuses_shadowed_helpers(tmp_path):
         make_launcher(
             write_programs, grid_cpp=module.grid, no_gpu=True
         ).__self__.check()
+
+
+def test_launch_doc_deduplicates_colliding_dynamic_option_names():
+    from intj.render.plan import build_plan
+
+    def extra_warps(X: int, *, num_warps: int):
+        return (X + num_warps,)
+
+    plan = build_plan(
+        make_launcher(
+            write_programs,
+            grid_cpp=extra_warps,
+            dynamic_options=("num_warps",),
+        ).__self__.options
+    )
+    sig = inspect._signature_fromstr(  # pyright: ignore[reportAttributeAccessIssue]
+        inspect.Signature, object, plan.doc.decode().splitlines()[0]
+    )
+    assert tuple(sig.parameters) == (
+        "device",
+        "stream",
+        "num_warps",
+        "num_warps_",
+        "out",
+        "X",
+        "Y",
+    )
+
+    @triton.jit
+    def knob_named(x, knobs_runtime_debug):
+        pass
+
+    plan_knob = build_plan(
+        make_launcher(
+            knob_named,
+            dynamic_options=("knobs.runtime.debug",),
+        ).__self__.options
+    )
+    sig_knob = inspect._signature_fromstr(  # pyright: ignore[reportAttributeAccessIssue]
+        inspect.Signature, object, plan_knob.doc.decode().splitlines()[0]
+    )
+    assert tuple(sig_knob.parameters) == (
+        "device",
+        "stream",
+        "grid",
+        "knobs_runtime_debug_",
+        "x",
+        "knobs_runtime_debug",
+    )

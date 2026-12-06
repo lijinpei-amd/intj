@@ -1152,6 +1152,22 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         assert _type_name(pointer_type, "argument") == "*i32"
     with pytest.raises(ValueError, match="unsupported pointer type"):
         _type_name(tl.pointer_type(tl.int32, address_space=0), "argument")
+    with pytest.raises(ValueError, match="unsupported argument type"):
+        _type_name(tl.pointer_type(tl.pointer_type(tl.float32)), "argument")
+
+
+def test_canonical_value_requires_exact_tl_dtype():
+    from intj.annotation import canonical_value
+
+    assert canonical_value(tl.float16) == ("dtype", "fp16")
+    for non_scalar in (
+        tl.pointer_type(tl.float16, address_space=1),
+        tl.pointer_type(tl.float16, address_space=3),
+        tl.block_type(tl.float16, [16]),
+        tl.core.slice_type(),
+    ):
+        with pytest.raises(ValueError, match="baked values"):
+            canonical_value(non_scalar)
 
 
 @pytest.mark.parametrize(

@@ -140,6 +140,11 @@ def inferred_type(value: object) -> str | None:
         return "u1"
     if type(value) is float:
         return "fp32"
+    if type(value) is not int:
+        raise ValueError(
+            "intj: baked runtime value must be scalar int, float, bool, or None "
+            "(outside Triton's scalar range)"
+        )
     for name in ("i32", "i64", "u64"):
         if fits(value, name):
             return name

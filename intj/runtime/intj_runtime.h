@@ -211,8 +211,8 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, const char *pname,
   const int64_t itemsize = (int64_t)meta.itemsize();
   *p = (ti->*get(ti_numel())) == 0
            ? NULL
-           : (void *)((char *)(si->*get(si_data_ptr())).get() +
-                      (ti->*get(ti_storage_offset())) * itemsize);
+           : (void *)((uintptr_t)(si->*get(si_data_ptr())).get() +
+                      (uintptr_t)((ti->*get(ti_storage_offset())) * itemsize));
   return 0;
 }
 
@@ -448,7 +448,7 @@ static inline int intj_objtab_add(intj_objtab *t, intj_refs *refs, uint64_t tag,
   size_t cap = t->e ? t->mask + 1 : 0;
   if (2 * (t->n + 1) > cap) {
     size_t grown = cap ? 2 * cap : 8;
-    intj_objent *e = (intj_objent *)calloc(grown, sizeof(intj_objent));
+    intj_objent *e = (intj_objent *)PyMem_RawCalloc(grown, sizeof(intj_objent));
     if (!e)
       return 0;
     for (size_t j = 0; j < cap; j++) {
@@ -459,7 +459,7 @@ static inline int intj_objtab_add(intj_objtab *t, intj_refs *refs, uint64_t tag,
         i = (i + 1) & (grown - 1);
       e[i] = t->e[j];
     }
-    free(t->e);
+    PyMem_RawFree(t->e);
     t->e = e;
     t->mask = grown - 1;
   }
@@ -484,7 +484,7 @@ static inline void intj_objtab_clear(intj_objtab *t) {
   for (size_t i = 0; i < cap; i++)
     if (e[i].tag != INTJ_OBJ_EMPTY)
       Py_DECREF(e[i].ref);
-  free(e);
+  PyMem_RawFree(e);
 }
 
 /* Point `memo` at `o` (id `value`); when `same`, record `o` by identity; when
@@ -549,8 +549,9 @@ static inline int intj_object_id_slow(intj_bound_launcher *bound,
     if (intj_objtab_lookup(bound, INTJ_OBJ_SAME, intj_pointer_hash(o), o,
                            &value))
       goto hit;
-    /* dtype_type: set by _C_init, dropped only by release */
-    if (t->dtype_type && PyObject_TypeCheck(o, (PyTypeObject *)t->dtype_type)) {
+    /* dtype_type: set by _C_init, dropped only by release. Exact type:
+     * subclasses like tl.pointer_type drop fields (address_space) from name. */
+    if (t->dtype_type && Py_IS_TYPE(o, (PyTypeObject *)t->dtype_type)) {
       key = PyObject_GetAttr(o, bound->dtype_name);
       if (!key)
         return -1;
@@ -623,6 +624,7 @@ static INTJ_ALWAYS_INLINE int intj_decode_constexpr(PyObject *o,
                                                     intj_bound_launcher *bound,
                                                     intj_memo *memo,
                                                     intj_decoded *out) {
+  out->storage_nbytes = 0;
   if (o == Py_True || o == Py_False) {
     out->kind = INTJ_VALUE_BOOL;
     out->bits = (uint64_t)(o == Py_True);

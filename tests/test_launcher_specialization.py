@@ -972,6 +972,80 @@ def test_checked_ordinary_assumed_facts(scalar_kernel, pointer_kernel):
     # CPU empty storage is virtual; the test never touches these bytes.
     with pytest.raises(ValueError, match="x.*pointer_range_32"):
         pointer(0, 0, 1, torch.empty(2**29, dtype=torch.float32))
+    # Null pointers (None / 0) pass without reading uninitialized storage_nbytes.
+    assert pointer.__self__.spec_key(0, None) == (bytes(8), 1)
+    assert pointer.__self__.spec_key(0, 0) == (bytes(8), 1)
+
+
+@pytest.mark.parametrize("fact", [RANGE32, PTR_RANGE])
+def test_checked_pointer_range_assume_handles_null_and_rejects_raw_address(
+    tmp_path, fact
+):
+    import subprocess
+
+    from intj.launcher_base import python_include
+    from intj.render import build as render_build
+    from test_launcher import _module_from_source
+
+    typed_ptr_range = _module_from_source(
+        tmp_path / "typed_ptr_range.py",
+        "import triton\nimport triton.language as tl\n\n"
+        "@triton.jit\ndef typed_ptr_range(x: tl.pointer_type(tl.float32)):\n    pass\n",
+    ).typed_ptr_range
+
+    launch = make_launcher(
+        typed_ptr_range,
+        annotations={"x": Param(param_spec={fact: ASSUME})},
+        verify_annotation=True,
+        no_gpu=True,
+    )
+    assert launch.__self__.spec_key(0, None)[1] == 1
+    assert launch.__self__.spec_key(0, 0)[1] == 1
+    assert launch.__self__.spec_key(0, torch.empty(8))[1] == 1
+    # A raw non-zero address has no storage size to verify against 2 GiB.
+    with pytest.raises(ValueError, match="x.*pointer_range_32"):
+        launch(0, 0, 1, 16)
+    with pytest.raises(ValueError, match="x.*pointer_range_32"):
+        launch(0, 0, 1, torch.empty(2**29, dtype=torch.float32))
+    # Generated source must compile cleanly under -Wmaybe-uninitialized.
+    mod_file = pathlib.Path(str(module_of(launch).__file__))
+    cpp = mod_file.with_name("typed_ptr_range.cpp")
+    flags = render_build.build_flags(
+        render_module._torch_version(),
+        render_module._triton_identity(),
+        render_module._cxx_abi(),
+    )
+    subprocess.run(
+        [
+            render_build.compiler_path("c++"),
+            "-O2",
+            "-Wall",
+            "-Wuninitialized",
+            "-Wmaybe-uninitialized",
+            "-Werror",
+            "-Wno-unused-but-set-variable",
+            "-c",
+            str(cpp),
+            "-o",
+            str(tmp_path / "check.o"),
+            f"-I{python_include()}",
+            *(f"-I{d}" for d in flags["include_dirs"]),
+            *flags["ccflags"],
+        ],
+        check=True,
+    )
+
+
+def test_meta_tensor_slice_pointer_alignment(pointer_kernel):
+    launch = make_launcher(pointer_kernel, no_gpu=True)
+    base = torch.empty(10, dtype=torch.float32, device="meta")
+    unaligned = base[2:]  # data_ptr == 8
+    aligned = base[4:]  # data_ptr == 16
+    assert unaligned.data_ptr() % 16 != 0 and aligned.data_ptr() % 16 == 0
+    assert launch.__self__.spec_key(0, unaligned) != launch.__self__.spec_key(
+        0, aligned
+    )
+    assert launch.__self__.spec_key(0, base) == launch.__self__.spec_key(0, aligned)
 
 
 @pytest.mark.parametrize("value,slots", [(7, 3), (None, 2), (True, 3), (-0.0, 3)])

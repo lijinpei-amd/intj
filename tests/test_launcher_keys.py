@@ -24,6 +24,7 @@ else:
 
 import pytest
 import torch
+import triton
 import triton.language as tl
 
 import intj
@@ -756,3 +757,21 @@ def test_dtype_index_table_is_deterministic():
     first = dtype_index_table()
     dtype_index_table.cache_clear()
     assert dtype_index_table() == first
+
+
+def test_constexpr_refuses_tl_dtype_subclasses():
+    """Subclasses like tl.pointer_type omit fields (address_space) from .name."""
+
+    @triton.jit
+    def cx_kernel(T: tl.constexpr):
+        pass
+
+    launch = make_launcher(cx_kernel, no_gpu=True)
+    assert launch.__self__.spec_key(0, tl.float16)[1] == 0
+    for bad in (
+        tl.pointer_type(tl.float16, address_space=1),
+        tl.pointer_type(tl.float16, address_space=3),
+        tl.block_type(tl.float16, [16]),
+    ):
+        with pytest.raises(TypeError, match="unsupported argument 'T'"):
+            launch.__self__.spec_key(0, bad)

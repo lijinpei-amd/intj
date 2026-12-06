@@ -17,10 +17,9 @@ import ctypes
 import os
 import pathlib
 import subprocess
-import sysconfig
 import tempfile
 
-from .. import _imports
+from .. import _imports, launcher_base
 
 _RUNTIME = pathlib.Path(__file__).parent.parent / "runtime"
 
@@ -82,7 +81,7 @@ def measure() -> dict[str, int]:
                 f"-D_GLIBCXX_USE_CXX11_ABI={cxx11_abi}",
                 *(
                     f"-I{d}"
-                    for d in [*includes, sysconfig.get_paths()["include"], _RUNTIME]
+                    for d in [*includes, launcher_base.python_include(), _RUNTIME]
                 ),
                 str(src),
                 "-o",

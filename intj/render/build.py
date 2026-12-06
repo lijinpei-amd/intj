@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import threading
 import types
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -250,6 +251,10 @@ def _layout_flags(compiler: str) -> tuple[str, ...]:
 
 def _install(content: bytes, path: Path) -> None:
     """Writes `content` to `path` atomically, so a racing build cannot be half-read."""
-    staged = path.with_name(f".{path.name}.{os.getpid()}")
-    staged.write_bytes(content)
-    os.replace(staged, path)
+    staged = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
+    try:
+        staged.write_bytes(content)
+        os.replace(staged, path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise

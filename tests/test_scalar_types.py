@@ -97,6 +97,9 @@ def test_inferred_type(value, expected):
 def test_inferred_type_refuses_what_triton_cannot_pass(value):
     with pytest.raises(ValueError, match="outside Triton's scalar range"):
         inferred_type(value)
+    if type(value) is not int:
+        with pytest.raises(ValueError, match="baked runtime value"):
+            inferred_type(value)
 
 
 def test_facts_apply_by_kind():

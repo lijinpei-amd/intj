@@ -209,8 +209,9 @@ class KernelCompiler:
 
         An override may call `compile_miss` itself.
         """
-        if self.override is not None:
-            return self.override(keyblob, nparams, device, *args)
+        override = self.override
+        if override is not None:
+            return override(keyblob, nparams, device, *args)
         return self.compile_miss(keyblob, nparams, device, *args)
 
     def compile_miss(

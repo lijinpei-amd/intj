@@ -178,7 +178,12 @@ def _pointer_types(
 @functools.lru_cache(maxsize=1)
 def _triton_identity() -> tuple[Any, ...]:
     _imports.ensure_triton_imported()
-    libtriton = Path(_imports.triton.__file__).parent / "_C" / "libtriton.so"
+    lib_file = getattr(sys.modules.get("triton._C.libtriton"), "__file__", None)
+    libtriton = (
+        Path(lib_file)
+        if isinstance(lib_file, str)
+        else Path(_imports.triton.__file__).parent / "_C" / "libtriton.so"
+    )
     stat = libtriton.stat()
     return (_imports.triton.__version__, stat.st_size, stat.st_mtime)
 

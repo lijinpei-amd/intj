@@ -214,7 +214,8 @@ def canonical_value(value: object) -> tuple[object, ...]:
         ValueError: The value is not a dtype, str, `JITFunction` or scalar.
     """
     _imports.ensure_triton_imported()
-    if isinstance(value, _imports.tl.dtype):
+    # exact: subclasses like pointer_type drop fields (address_space) from .name
+    if type(value) is _imports.tl.dtype:
         return ("dtype", cast(Any, value).name)
     if type(value) is str:
         return ("str", value)
@@ -241,7 +242,7 @@ def _type_name(value: object, kind: str, *, element: bool = False) -> str | None
     _imports.ensure_triton_imported()
     if value is None:
         return None
-    if type(value) is _imports.tl.pointer_type and kind == "argument":
+    if type(value) is _imports.tl.pointer_type and kind == "argument" and not element:
         pointer: Any = value
         if pointer.address_space not in (1, "global") or pointer.const:
             raise ValueError("intj: unsupported pointer type")

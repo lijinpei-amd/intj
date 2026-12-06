@@ -378,20 +378,30 @@ def _launch_doc(
 ) -> bytes:
     """Returns the arguments and delimiter for the launcher's C doc string.
 
-    Its controls (`device`, `stream`, grid) are renamed away from kernel names.
+    Its controls (`device`, `stream`, grid) and dynamic option names are renamed
+    away from colliding names so the resulting signature stays valid.
     """
     public = [p.name for p in variable_args]
     extras = list(grid.code.extras) if grid.code else []
-    values = [opt.name.replace(".", "_") for opt in dynamic_options]
     grid_names = {
         "object": ["grid"],
         "dims": ["grid_x", "grid_y", "grid_z"][: grid.dims or 0],
     }.get(grid.mode, [])
-    occupied = set(public) | set(extras) | set(values)
+    # Kernel parameters and grid_cpp extras are already disjoint (compile_grid
+    # refuses extras naming kernel parameters).
+    occupied = set(public) | set(extras)
+    values: list[str] = []
+    for opt in dynamic_options:
+        name = opt.name.replace(".", "_")
+        while name in occupied:
+            name += "_"
+        occupied.add(name)
+        values.append(name)
     controls: list[str] = []
     for name in ["device", "stream"] + grid_names:
-        while name in occupied or name in controls:
+        while name in occupied:
             name += "_"
+        occupied.add(name)
         controls.append(name)
     return f"({', '.join(controls + extras + values + public)}, /)\n--\n\n".encode()
 
