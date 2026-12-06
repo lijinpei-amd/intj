@@ -12,13 +12,6 @@
 #include <longintrepr.h> /* Python.h includes it itself from 3.11 */
 #endif
 
-/* The aligned start of the storage a fixed-size module subtype appends.
- * Use the interpreter's base size, including on free-threaded builds. */
-static inline size_t intj_module_state_offset(size_t alignment) {
-  size_t base_size = (size_t)PyModule_Type.tp_basicsize;
-  return (base_size + alignment - 1) & ~(alignment - 1);
-}
-
 #if PY_VERSION_HEX < 0x030C0000
 static INTJ_ALWAYS_INLINE int intj_long_compact(PyLongObject *v, int64_t *out) {
   Py_ssize_t size = Py_SIZE(v);
@@ -131,27 +124,7 @@ static INTJ_ALWAYS_INLINE int intj_as_int(PyObject *o, uint64_t *out) {
  * are the same field read, in every CPython. */
 #define INTJ_FLOAT_VALUE(o) (((PyFloatObject *)(o))->ob_fval)
 
-/* Public calls 3.10 and 3.11 predate. */
-#if PY_VERSION_HEX < 0x030C0000
-/* Before 3.12, the error indicator is a (type, value, traceback) triple that
- * must be normalized before returning the raised exception. */
-static inline PyObject *PyErr_GetRaisedException(void) {
-  PyObject *type, *value, *tb;
-  PyErr_Fetch(&type, &value, &tb);
-  if (!type)
-    return NULL;
-  PyErr_NormalizeException(&type, &value, &tb);
-  if (tb)
-    PyException_SetTraceback(value, tb);
-  Py_DECREF(type);
-  Py_XDECREF(tb);
-  return value;
-}
-static inline void PyErr_SetRaisedException(PyObject *exc) { /* steals exc */
-  PyErr_Restore(Py_NewRef((PyObject *)Py_TYPE(exc)), exc,
-                PyException_GetTraceback(exc));
-}
-#endif
+/* Public call 3.10-3.12 predate. */
 #if PY_VERSION_HEX < 0x030D0000
 #define PyObject_GetOptionalAttr _PyObject_LookupAttr
 #endif

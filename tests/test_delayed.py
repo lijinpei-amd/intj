@@ -183,47 +183,6 @@ def test_a_delayed_launcher_keeps_the_builtin_fast_call():
         }
 
 
-def test_a_cross_first_call_of_siblings_is_refused_not_deadlocked():
-    """Two siblings are first-called on two threads, each `delayed` checking the other.
-
-    Each thread holds its own launcher's build lock and would wait on the
-    other's: the second to try is refused, and the first waits for its build.
-    """
-    both_building, seen, errors = threading.Barrier(2, timeout=10), [], []
-    mine = threading.local()
-
-    def delayed():
-        both_building.wait()  # each thread is inside its own build by now
-        try:
-            mine.other.__self__.check()
-        except RuntimeError as error:
-            seen.append(str(error))
-        return _HOST
-
-    k1 = make_launcher(store, delayed=delayed)
-    k2 = make_launcher(store, delayed=delayed)
-
-    def run(launch, other):
-        mine.other = other
-        try:
-            launch(0, 0, 1, 0, 4)
-        except BaseException as error:  # noqa: BLE001  report, do not hang
-            errors.append(error)
-
-    threads = [
-        threading.Thread(target=run, args=(k1, k2), daemon=True),
-        threading.Thread(target=run, args=(k2, k1), daemon=True),
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(10)
-    assert not any(t.is_alive() for t in threads), "deadlocked"
-    assert errors == []
-    assert len(seen) == 1 and "would deadlock" in seen[0]
-    assert k1.__self__.c_built and k2.__self__.c_built
-
-
 def test_a_build_checking_another_being_built_waits_for_it():
     """`delayed` checking a launcher another thread is building waits, outside a cycle."""
     building, checking, checked = threading.Event(), threading.Event(), []

@@ -30,8 +30,7 @@ headers: `python -m intj.tools.cpp_detect`.
 - `plan.py` runs the GPU-free checks in a fixed refusal order and returns a
   `RenderPlan` with numbered parameters, key layout, and grid.
 - `key.py`: `RenderKey`, everything a module depends on, and the values it holds.
-- `context.py`: `RenderContext.from_key(key)`, what the template renders from.
-- `entry.c.jinja`: the rendered entry point.
+- `context.py`: `render(key)`, the direct C++ source emitter for a module.
 - `build.py`: build flags, compiling, and loading the `.so`.
 - `module.py`: assembling the key, loading a module per launcher, and ABI checks.
 
@@ -49,18 +48,13 @@ overlay, then knobs) and canonicalization every compile and module key goes
 through. `UnsupportedKernel` is in `errors.py` (re-exported by `launcher.py`, as is
 `override_compile`).
 
-**`RenderContext` computes, the template writes C.** Every count, offset, slot, flag
-and choice (which decoder, which checks, the order of type tests) is a
-`RenderContext` field; `RenderContext` contains no C. The template branches on a
-boolean, a `none` test, or one field against a literal, loops, interpolates, and
-spells C names (`{% set d = 'decoded_' ~ i %}`). It does no arithmetic and uses no
-filters, list building or `namespace`. A change to the template that needs a new
-value adds a field. `grid_cpp`, lowered to C, reaches it as a `key.Step` list,
-which the recursive `lowered` macro writes.
+`context.py` emits the per-kernel C++ wrapper (`intj_pack`, `intj_param_names`,
+optional `intj_eval_grid` / `intj_grid_py_map`, and `#define INTJ_*` constants)
+around `intj_runtime.h` and `intj_module_body.h`. `grid.py` lowers `grid_cpp`
+directly to C statements stored in `key.GridCode`.
 
-To check that a refactor of either side renders the same C, pickle the `RenderKey`s
-a test run builds (wrap `intj.render.build.build`), then compare the old and new
-renders of each with blank lines dropped.
+To check that a refactor renders the same C, use `tests/render_dump.py`
+(`INTJ_RENDER_DUMP=<dir> pytest -p render_dump`).
 
 ## RenderKey is a value type
 
@@ -100,16 +94,16 @@ the C base every launcher uses, follows the same rule. `Launcher` is the
 protocol for the `PyCFunction`. Its `__self__` is a `LauncherState` that embeds
 the `PyMethodDef`, subclasses `_intj_launcher_base._CLauncherState`, and has a
 Python `_compile_state` slot. The Python behavior base keeps `__slots__ = ()`;
-`_over_stub` adds the slot to the
+`_stub_and_type` adds the slot to the
 concrete class so the two bases remain layout-compatible. Subclasses may append
 Python instance storage while preserving the C base layout. The first call runs
 `_build_body`, called by name, and swaps its `ml_meth` from the build shim to
 the rendered entry. C keeps only the build
 lock and that swap: everything else Python does under the lock goes through
-`_c_locked(fn)`, and `_c_set_options` refuses outside it or once built. The C
+`_c_locked(fn)`. The C
 launcher state defines read-only `c_*` properties and `_c_*` methods.
 `resolve_delayed()` returns a new unbuilt launcher with `delayed` resolved.
-`_resolve_delayed()` resolves it in place under the build lock. The launcher holds
+The launcher holds
 one `MakeLauncherOptions`, `delayed` included, and nothing derived from it: the
 build resolves `delayed`, checks (`build_plan` -> `RenderPlan`, a
 return value only), renders, and returns `(entry, resolved options, signature)`.
@@ -125,8 +119,8 @@ the state in one call.
 The rendered C miss path calls `LauncherState._compile_miss(keyblob, nparams,
 device, *dynamic, *args)` by name through the Python C API, the same call from
 every module, and reads back `(function, block_dim, shared, nparams[,
-compiled])`. When `PTR_RANGE` is keyed, C also passes `ranges=`,
-a dict of the pointer ranges the key measured, by parameter index. `_build_body` stores the Python compile state in the launcher's
+compiled])`. When `PTR_RANGE` is keyed, `KernelCompiler` reads the measured
+pointer-range `S` bit directly from `keyblob`. `_build_body` stores the Python compile state in the launcher's
 `_compile_state` slot after `_C_init` succeeds, before C publishes the rendered
 entry: a `KernelCompiler` (the private compiled-kernel cache, specialization
 check map, compile options, and miss override). `LauncherState._compile_miss` hands
@@ -164,12 +158,12 @@ then reads the cached name as `_imports.knobs`, `_imports.torch`, ... -- never
 in `_imports.py`. Three modules are imported locally, each site commented:
 Gluon's runtime and `torch.utils.cpp_extension` cost tens of ms, and
 `triton.backends.amd` is absent from a triton built without it.
-`test_importing_intj_imports_neither_triton_nor_torch` guards the rule. Only a
-build and `tools/cpp_detect.py` import `cpp_extension`: `cxx_lib_dirs` decides
-`check()`'s toolchain refusal and the digest without it wherever it can be
-certain. Where it then cannot import, the build raises `UnsupportedKernel`.
+`test_importing_intj_imports_neither_triton_nor_torch` guards the rule.
+`cxx_toolchain` locates torch's headers and library directory from the installed
+torch tree first and falls back to `torch.utils.cpp_extension` only if absent;
+`tools/cpp_detect.py` imports `cpp_extension` directly.
 `triton.runtime.interpreter` (~4 ms) is never imported: only code that imported
-it can hold an `InterpretedFunction`, so `_imports.interpreted_function()` reads
+it can hold an `InterpretedFunction`, so `plan.py` reads
 it from `sys.modules`. `test_warm_first_call_skips_unneeded_imports` guards both.
 
 ## CPython internals live in `runtime/cpython_abi.h`
@@ -229,7 +223,7 @@ To see it, delete the `do_not_specialize` line of `annotation._fixed_facts`.
 
 `intj/` is pyright-strict (settings in `pyproject.toml`); `tests/` and `benchmarks/`
 carry a `# pyright: standard` header. The `reportUnknown*` and `reportMissingTypeStubs`
-rules are off project-wide because triton, torch and jinja2 ship no type information —
+rules are off project-wide because triton and torch ship no type information —
 they say nothing about intj's own code. Values coming out of triton are annotated
 `Any` (`JitFunction`, `CompiledKernel`); reaching into a private triton name is fine
 where triton has no public equivalent, with a targeted

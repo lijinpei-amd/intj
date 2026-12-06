@@ -23,6 +23,7 @@ from .compile_options import CompileOptionsPlan
 from .errors import UnsupportedKernel
 from .render.key import (
     BakedKernelParam,
+    KernelSpecKey,
     LauncherParamDynamicOption,
     LauncherParamVariableArgument,
 )
@@ -68,6 +69,9 @@ class _Identity:
     knobs: tuple[tuple[str, object], ...]
 
 
+_AUTO: Any = object()
+
+
 class KernelCompiler:
     """Compiles `jit_func` for cache misses, once per identity and device.
 
@@ -85,14 +89,18 @@ class KernelCompiler:
         variable_args: Sequence[LauncherParamVariableArgument] = (),
         dynamic_options: Sequence[LauncherParamDynamicOption] = (),
         baked_params: Sequence[BakedKernelParam] = (),
+        spec_key: KernelSpecKey | None = None,
+        target: Any = _AUTO,
     ) -> None:
         self.jit_func = jit_func
-        self.target = backends.current_target() if jit_func is not None else None
-        self.backend = (
-            _imports.make_backend(self.target)
-            if self.target is not None
-            else backends.HOST
-        )
+        self.seen: dict[bytes, object] = {}
+        self.override: Callable[..., Any] | None = None
+        if jit_func is None:
+            self.target: Any = None
+            self.backend: Any = backends.HOST
+            return
+        self.target = backends.current_target() if target is _AUTO else target
+        self.backend = _imports.make_backend(self.target)
         self._compile_options = compile_options_plan or CompileOptionsPlan({}, {})
         # weak where the records own their CompiledKernel (return_compiled):
         # the cache must not keep it alive past them
@@ -102,20 +110,14 @@ class KernelCompiler:
         # Reentrant: a compile can launch this kernel again (a nested miss on
         # the same thread).
         self._lock = threading.RLock()
-        self.seen: dict[bytes, object] = {}
-        self.override: Callable[..., Any] | None = None
         self._variable_args = variable_args
         self._baked_params = baked_params
         self._return_compiled = return_compiled
         self._dynamic = tuple(opt.name for opt in dynamic_options)
-        fed = (
-            set(
-                compile_options.parameter_options(
-                    self.backend, (*variable_args, *baked_params)
-                )
+        fed = set(
+            compile_options.parameter_options(
+                self.backend, (*variable_args, *baked_params)
             )
-            if self.target is not None
-            else set()
         )
         # a dynamic option parameter's value comes with each miss's dynamic values
         self._dynamic_params = {
@@ -130,8 +132,19 @@ class KernelCompiler:
             self._compile_options.resolve_miss(
                 self.target, self.jit_func, self._fixed, {}
             )
-            if self.target is not None and not (self._dynamic or self._per_call)
+            if not (self._dynamic or self._per_call)
             else None
+        )
+        self._range_offsets: dict[int, int] = (
+            {
+                p.index: desc.offset
+                for p in variable_args
+                if p.annotation.ptr_range
+                and p.annotation.pointer_range_32 is Spec.RUNTIME
+                and (desc := spec_key.field_map(p.index).get("descriptor")) is not None
+            }
+            if spec_key is not None
+            else {}
         )
 
     @classmethod
@@ -142,7 +155,7 @@ class KernelCompiler:
     @classmethod
     def for_build(cls, option: MakeLauncherOptions, b: RenderPlan) -> KernelCompiler:
         """Returns the compiler of a launcher's misses, for its checked build."""
-        _, target = backends.select(option.no_gpu)
+        backend, target = backends.select(option.no_gpu)
         if target is None:
             return cls.host()
         return cls(
@@ -152,6 +165,8 @@ class KernelCompiler:
             variable_args=b.variable_args,
             dynamic_options=b.dynamic_options,
             baked_params=b.baked_params,
+            spec_key=b.spec_key if backend.pointer_range else None,
+            target=target,
         )
 
     def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel:
@@ -189,7 +204,6 @@ class KernelCompiler:
         nparams: int,
         device: int,
         *args: Any,
-        ranges: Mapping[int, bool] | None = None,
     ) -> Any:
         """Returns the record for one miss: the override's, else `compile_miss`'s.
 
@@ -197,7 +211,7 @@ class KernelCompiler:
         """
         if self.override is not None:
             return self.override(keyblob, nparams, device, *args)
-        return self.compile_miss(keyblob, nparams, device, *args, ranges=ranges)
+        return self.compile_miss(keyblob, nparams, device, *args)
 
     def compile_miss(
         self,
@@ -205,12 +219,10 @@ class KernelCompiler:
         nparams: int,
         device: int,
         *args: Any,
-        ranges: Mapping[int, bool] | None = None,
     ) -> Any:
         """Compiles or reuses the kernel for one miss and returns its record.
 
         `args` are the dynamic values, then the public kernel arguments.
-        `ranges` are the pointer ranges the key measured; see `compiler_input`.
 
         Raises:
             UnsupportedKernel: `device` is not the current device.
@@ -261,6 +273,14 @@ class KernelCompiler:
             )
         )
         dynamic_params = {i: dyn_options[n] for n, i in self._dynamic_params.items()}
+        ranges = (
+            {
+                index: bool(keyblob[offset] & 1)
+                for index, offset in self._range_offsets.items()
+            }
+            if self._range_offsets
+            else None
+        )
         source = compiler_input(
             self.jit_func,
             self._variable_args,

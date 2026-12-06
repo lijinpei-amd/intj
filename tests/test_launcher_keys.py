@@ -50,10 +50,10 @@ from knob_helpers import (
 from intj.render import module as render_module
 from intj.render.build import build, compiler_identity
 from intj.render.key import (
+    Grid,
+    GridCode,
     KernelSpecKey,
     LauncherParamDynamicOption,
-    Operand,
-    Step,
 )
 from intj.scalar_types import NDTYPES, dtype_code, dtype_index_table
 from test_launcher import (
@@ -399,9 +399,15 @@ def test_render_key_tracks_the_cxx_compiler(scalar_kernel, monkeypatch):
     assert "-freorder-blocks-algorithm=simple" in keys[0].build_flags
 
 
-_GRID_CPP = (
-    Step("declare", Operand("temp", 0), a=Operand("int", 1)),
-    Step("grid_output", a=Operand("temp", 0)),
+_GRID_CPP = Grid(
+    "cpp",
+    code=GridCode(
+        (),
+        (
+            "  int64_t gv_0 = 1;",
+            "  if (intj_grid_output(gv_0, &dims[0]) != 0) return -1;",
+        ),
+    ),
 )
 
 
@@ -411,7 +417,14 @@ _GRID_CPP = (
         {"spec_key": KernelSpecKey((), 0, 5)},
         {"dynamic_options": (LauncherParamDynamicOption("num_warps", 0),)},
         {"compiler": ("gcc", "14")},
-        {"grid_cpp": (Step("grid_output", a=Operand("int", 2)),)},
+        {
+            "grid": Grid(
+                "cpp",
+                code=GridCode(
+                    (), ("  if (intj_grid_output(2, &dims[0]) != 0) return -1;",)
+                ),
+            )
+        },
     ],
 )
 def test_value_types_compare_hash_and_serialize(differing):
@@ -419,7 +432,7 @@ def test_value_types_compare_hash_and_serialize(differing):
 
     A list field anywhere in it would compare fine and raise on hash().
     """
-    build = functools.partial(_make_render_key, grid_cpp=_GRID_CPP)
+    build = functools.partial(_make_render_key, grid=_GRID_CPP)
     one, same, other = build(), build(), build(**differing)
     assert one == same and one != other
     assert hash(one) == hash(same) and hash(one) != hash(other)

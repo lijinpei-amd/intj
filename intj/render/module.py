@@ -21,8 +21,7 @@ from typing import TYPE_CHECKING, Any
 from .. import _imports
 from .. import backend as backends
 from ..scalar_types import is_pointer, live_dtypes, triton_name
-from .build import compiler_identity, digest_flags, load
-from .context import ENTRY_TEMPLATE
+from .build import build_flags, compiler_identity, load
 from .key import BakedKernelParam, LauncherParamVariableArgument, RenderKey
 
 if TYPE_CHECKING:
@@ -55,9 +54,12 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
     module_name = jit_func.__name__
     if not (module_name.isidentifier() and module_name.isascii()):
         module_name = "kernel"
-    # The rendered source is a pure function of the template, the runtime header,
-    # intj's Python and the fields it reads, so hash those rather than the render
-    # itself.
+    torch_version = _torch_version()
+    cxx_abi = _cxx_abi()
+    triton = _triton_identity()
+    flags = build_flags(torch_version, triton, cxx_abi)
+    # The rendered source is a pure function of the runtime headers, intj's
+    # Python, and the fields below, so hash those rather than the render itself.
     key = RenderKey(
         module_name=module_name,
         kernel_repr=f"{jit_func.__module__}.{jit_func.__qualname__}",
@@ -75,37 +77,25 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
         launch_symbol=backend.launch_symbol,
         error_symbol=backend.error_symbol,
         error_style=backend.error_style,
-        # `compiler` and `build_flags` are filled in from `digest_flags` below
-        torch_version=_torch_version(),
-        cxx_abi=_cxx_abi(),
+        torch_version=torch_version,
+        cxx_abi=cxx_abi,
         python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         pointer_types=_pointer_types((*b.variable_args, *b.baked_params)),
-        grid_arg_num=b.grid.dims,
-        grid_py_mode=b.grid.mode == "py",
-        grid_cpp=b.grid.code.steps if b.grid.code else None,
-        grid_extra=b.grid.code.extras if b.grid.code else (),
+        grid=dataclasses.replace(b.grid, fn=None),
         return_compiled=option.return_compiled,
         ndebug=option.ndebug,
-        template=ENTRY_TEMPLATE.read_bytes().hex(),
         target=(target.backend, target.arch, target.warp_size)
         if target is not None
         else ("host-only",),
         options=canonical_options.hash()
         if canonical_options is not None
         else "host-defaults",
-        triton=_triton_identity(),
-        compiler=(),
-        build_flags=(),
-        ext_suffix=sysconfig.get_config_var("EXT_SUFFIX"),
-        intj_sources=intj_sources(),
-    )
-
-    flags = digest_flags(key)
-    key = dataclasses.replace(
-        key,
+        triton=triton,
         compiler=compiler_identity(flags["language"]),
         build_flags=tuple(flags["ccflags"]),
+        ext_suffix=sysconfig.get_config_var("EXT_SUFFIX"),
+        intj_sources=intj_sources(),
     )
     # Serialize load so a second caller can reuse the .so installed by the first.
     with _LOAD_LOCK:

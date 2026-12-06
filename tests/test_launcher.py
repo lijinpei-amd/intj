@@ -687,7 +687,6 @@ def _make_render_key(**overrides):
         python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         pointer_types=(),
-        template="aa",
         target=("hip", "gfx942", 64),
         options="o",
         triton=("3.8.0", 1, 2.0),

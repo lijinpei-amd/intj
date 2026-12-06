@@ -149,17 +149,17 @@ def install(root: Path, test: str, child: bool = False) -> _State:
     module._render_dump_state = state  # pyright: ignore[reportAttributeAccessIssue]
     module.load = module.load  # pyright: ignore[reportAttributeAccessIssue]
 
-    from_key = context.RenderContext.__dict__["from_key"].__func__
+    orig_render = context.render
 
-    def recorded(cls: Any, key: Any) -> Any:
+    def recorded(key: Any) -> str:
         local = state.local
         if getattr(local, "loading", None) is not key and not getattr(
             local, "rendering", False
         ):
             state.dump(key, "direct")
-        return from_key(cls, key)
+        return orig_render(key)
 
-    context.RenderContext.from_key = classmethod(recorded)  # pyright: ignore[reportAttributeAccessIssue]
+    context.render = recorded
     return state
 
 

@@ -42,20 +42,9 @@ static PyObject *float_value(PyObject *self, PyObject *value) {
   return PyFloat_FromDouble(INTJ_FLOAT_VALUE(value));
 }
 
-/* the error round trip intj_note_param makes, through the pre-3.12 shims */
-static PyObject *reraise(PyObject *self, PyObject *unused) {
-  (void)self;
-  (void)unused;
-  PyErr_SetString(PyExc_ValueError, "inner");
-  PyObject *exc = PyErr_GetRaisedException();
-  PyErr_SetRaisedException(exc);
-  return NULL;
-}
-
 static PyMethodDef methods[] = {
   {"_C_decode", decode, METH_O, NULL},
   {"_C_float_value", float_value, METH_O, NULL},
-  {"_C_reraise", reraise, METH_NOARGS, NULL},
   {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef definition = {
@@ -125,11 +114,6 @@ def test_float_reader_matches_python(probe, value):
     assert probe._C_float_value(value).hex() == value.hex()
 
 
-def test_raised_exception_round_trips(probe):
-    with pytest.raises(ValueError, match="^inner$"):
-        probe._C_reraise()
-
-
 def test_host_launcher_builds_with_installed_triton(tmp_path):
     import torch
 
@@ -147,9 +131,8 @@ def test_host_launcher_builds_with_installed_triton(tmp_path):
     assert launch.__name__ == "c_launch"
     assert launch(0, 0, 1, 7) is None
     assert launch(0, 0, 1, torch.arange(4)) is None
-    with pytest.raises(RuntimeError, match="cannot read tensor argument 'x'") as error:
+    with pytest.raises(RuntimeError, match="cannot read tensor argument 'x'"):
         launch(0, 0, 1, torch.zeros(4).to_sparse())
-    assert error.value.__cause__ is not None
 
 
 def test_an_unlisted_python_is_refused(monkeypatch):

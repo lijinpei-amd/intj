@@ -118,12 +118,10 @@ def _test_compiler():
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(build, "compiler_path", _cc)
         build.cxx_toolchain.cache_clear()
-        build.cxx_lib_dirs.cache_clear()
         try:
             yield
         finally:
             build.cxx_toolchain.cache_clear()
-            build.cxx_lib_dirs.cache_clear()
 
 
 @pytest.fixture(scope="module")
@@ -171,7 +169,6 @@ def _key(driver_path: str = "") -> RenderKey:
         python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         # rendered and built here directly, so never hashed or read
-        template="",
         target=(),
         options="",
         triton=(),
@@ -190,7 +187,7 @@ def rendered_binary(stub, tmp_path_factory):
     with _test_compiler():
         if build.cxx_toolchain() is None:
             pytest.fail("no C++ compiler or no torch headers: every module needs both")
-        flags = build.build_flags(key)
+        flags = build.build_flags(key.torch_version, key.triton, key.cxx_abi)
     out = tmp_path_factory.mktemp("entry")
     src = out / "entry.cpp"
     so = out / f"{key.module_name}{sysconfig.get_config_var('EXT_SUFFIX')}"
@@ -239,139 +236,38 @@ def _f32(v: float) -> int:
     return struct.unpack("<I", struct.pack("<f", v))[0]
 
 
-@pytest.fixture
-def fresh_lib_dirs():
-    build.cxx_lib_dirs.cache_clear()
-    yield
-    build.cxx_lib_dirs.cache_clear()
-
-
-def test_cxx_lib_dirs_agree_with_cpp_extension(monkeypatch):
-    """Found without cpp_extension, the lib dirs are the ones it gives.
-
-    They decide `check()`'s toolchain refusal and enter the digest as an rpath.
-    """
+def test_cxx_toolchain_fast_path_agrees_with_cpp_extension(monkeypatch):
+    """Torch-tree discovery agrees with `torch.utils.cpp_extension`."""
     with _test_compiler():
-        toolchain = build.cxx_toolchain()  # imports cpp_extension
+        from torch.utils import cpp_extension
+
+        with_ext = build.cxx_toolchain()  # cpp_extension is in sys.modules
         monkeypatch.delitem(sys.modules, "torch.utils.cpp_extension", raising=False)
-        found = build._lib_dirs_without_cpp_extension()
-    if toolchain is None:
-        assert found is None
-    elif found is not None:
-        assert found == tuple(toolchain[1])
+        build.cxx_toolchain.cache_clear()
+        fast = build.cxx_toolchain()
+        assert fast == with_ext
+        assert "torch.utils.cpp_extension" not in sys.modules
+        assert cpp_extension is not None
 
 
-@pytest.mark.parametrize(
-    "lib, headers, agree, setuptools, imported, certain",
-    [
-        (True, "runtime", True, True, False, True),
-        (False, "runtime", True, True, False, False),
-        (True, None, True, True, False, False),
-        (True, "sentinel", True, True, False, False),
-        (True, "runtime", False, True, False, False),
-        (True, "runtime", True, False, False, False),
-        (True, "runtime", True, True, True, False),
-    ],
-    ids=[
-        "certain",
-        "no-lib",
-        "no-header",
-        "sentinel-only",
-        "roots-differ",
-        "no-setuptools",
-        "imported",
-    ],
-)
-def test_lib_dirs_without_cpp_extension_answer_only_when_certain(
-    tmp_path, monkeypatch, lib, headers, agree, setuptools, imported, certain
-):
-    """Certain only where the runtime's own torch includes are in the two roots.
-
-    `sentinel-only` is the header the probe used to look for, which the runtime
-    does not include.
-    """
-    root = tmp_path / "torch"
-    if lib:
-        (root / "lib").mkdir(parents=True)
-    include = root / "include"
-    planted = {
-        "runtime": build._TORCH_HEADERS,
-        "sentinel": ("torch/csrc/autograd/python_variable.h",),
-        None: (),
-    }[headers]
-    for name in planted:
-        # torch/version.h sits in the second root, as in the wheels
-        base = (
-            include / "torch/csrc/api/include" if name == "torch/version.h" else include
-        )
-        (base / name).parent.mkdir(parents=True, exist_ok=True)
-        (base / name).touch()
-    real_find_spec = importlib.util.find_spec
-
-    def find_spec(name, *args):
-        if name == "setuptools":
-            return importlib.machinery.ModuleSpec(name, None) if setuptools else None
-        if name == "torch.utils.cpp_extension":
-            origin = str(root / "utils" / "cpp_extension.py")
-            return importlib.machinery.ModuleSpec(name, None, origin=origin)
-        return real_find_spec(name, *args)
-
-    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
-    monkeypatch.setattr(
-        "torch._utils_internal.get_file_path",
-        lambda *parts: str(root if agree else tmp_path / "elsewhere"),
-    )
-    if imported:
-        # any module: only its presence is read
-        monkeypatch.setitem(sys.modules, "torch.utils.cpp_extension", sys)
-    else:
-        monkeypatch.delitem(sys.modules, "torch.utils.cpp_extension", raising=False)
-    expected = (str(root / "lib"),) if certain else None
-    assert build._lib_dirs_without_cpp_extension() == expected
-
-
-def test_cxx_lib_dirs_ask_cpp_extension_when_unsure(monkeypatch, fresh_lib_dirs):
-    monkeypatch.setattr(build, "compiler_path", _cc)
-    monkeypatch.setattr(build, "_lib_dirs_without_cpp_extension", lambda: None)
-    for toolchain, expected in [((["/i"], ["/l"]), ("/l",)), (None, None)]:
-        monkeypatch.setattr(build, "cxx_toolchain", lambda t=toolchain: t)
-        build.cxx_lib_dirs.cache_clear()
-        assert build.cxx_lib_dirs() == expected
-
-
-def test_cxx_lib_dirs_need_a_cxx_compiler(monkeypatch, fresh_lib_dirs):
+def test_cxx_toolchain_needs_a_cxx_compiler(monkeypatch):
     def no_compiler(language):
         raise RuntimeError(f"Failed to find {language} compiler")
 
     monkeypatch.setattr(build, "compiler_path", no_compiler)
-    monkeypatch.setattr(build, "_lib_dirs_without_cpp_extension", lambda: ("/l",))
-    assert build.cxx_lib_dirs() is None
+    build.cxx_toolchain.cache_clear()
+    try:
+        assert build.cxx_toolchain() is None
+    finally:
+        build.cxx_toolchain.cache_clear()
 
 
-@pytest.mark.parametrize(
-    "toolchain, match",
-    [(None, "fails to import"), ((["/i"], ["/elsewhere"]), "disagrees")],
-    ids=["unavailable", "disagrees"],
-)
-def test_build_refuses_where_cpp_extension_disagrees(monkeypatch, toolchain, match):
-    """The digest was decided without cpp_extension: a build checks it."""
+def test_build_flags_include_torch_dirs_and_rpath(monkeypatch):
     monkeypatch.setattr(build, "compiler_path", _cc)
-    monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
-    monkeypatch.setattr(build, "cxx_toolchain", lambda: toolchain)
-    with pytest.raises(launcher.UnsupportedKernel, match=match):
-        build.build_flags(_key())
-
-
-def test_build_flags_add_cpp_extension_includes_to_digest_flags(monkeypatch):
-    monkeypatch.setattr(build, "compiler_path", _cc)
-    monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
-    monkeypatch.setattr(build, "cxx_toolchain", lambda: (["/i"], ["/l"]))
+    monkeypatch.setattr(build, "cxx_toolchain", lambda: (("/i",), ("/l",)))
     key = _key()
-    flags, digest = build.build_flags(key), build.digest_flags(key)
-    assert flags["include_dirs"] == [*digest["include_dirs"], "/i"]
-    assert {k: v for k, v in flags.items() if k != "include_dirs"} == {
-        k: v for k, v in digest.items() if k != "include_dirs"
-    }
+    flags = build.build_flags(key.torch_version, key.triton, key.cxx_abi)
+    assert flags["include_dirs"] == [str(build.RUNTIME), "/i"]
     assert flags["library_dirs"] == ["/l"]
     assert "-Wl,-rpath,/l" in flags["ccflags"]
 
@@ -392,8 +288,7 @@ def test_triton_compile_cache_keys_on_the_headers_a_build_reads(monkeypatch, cha
     the two keys here render the same C against the same include paths.
     """
     monkeypatch.setattr(build, "compiler_path", _cc)
-    monkeypatch.setattr(build, "cxx_lib_dirs", lambda: ("/l",))
-    monkeypatch.setattr(build, "cxx_toolchain", lambda: (["/i"], ["/l"]))
+    monkeypatch.setattr(build, "cxx_toolchain", lambda: (("/i",), ("/l",)))
     compiled = []
 
     def compile_so_bytes(src, name, flags):
@@ -603,15 +498,11 @@ def test_launch_failure_is_reported(built, launch):
 
 
 def test_unreadable_tensor_names_the_argument(built, launch):
-    """The reader's error is re-raised naming the argument, with its own as the cause.
-
-    Goes through `PyErr_GetRaisedException`, which is a shim below 3.12.
-    """
+    """Unreadable tensors raise RuntimeError naming both the argument and reason."""
     module, _, _ = built
     sparse = torch.zeros(4).to_sparse()
-    with pytest.raises(RuntimeError, match="tensor argument 'x'") as info:
+    with pytest.raises(RuntimeError, match="tensor argument 'x'.*no storage"):
         launch(0, 0, 1, sparse, 5, 0, 0.0, False, 64)
-    assert info.value.__cause__ is not None
 
 
 def test_custom_sizes_policy_tensors_are_a_known_limitation(built, launch):
@@ -1076,39 +967,6 @@ def test_a_build_waits_on_another_launchers_lock_outside_a_cycle(stub_module):
     holder.join()
 
 
-def test_a_wait_cycle_between_build_locks_is_refused_once(stub_module):
-    """Two threads each holding one build lock and taking the other's.
-
-    The second to try would close a cycle and is refused; the first then
-    waits for the refused one's lock and gets it.
-    """
-    launchers = [_new_launcher(stub_module, n, print).__self__ for n in "ab"]
-    both_hold = threading.Barrier(2, timeout=10)
-    results, errors = [], []
-
-    def run(mine, other):
-        def cross():
-            both_hold.wait()
-            return other._c_locked(lambda: mine.c_options)
-
-        try:
-            results.append(mine._c_locked(cross))
-        except RuntimeError as error:
-            errors.append(str(error))
-
-    threads = [
-        threading.Thread(target=run, args=pair, daemon=True)
-        for pair in (launchers, launchers[::-1])
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(10)
-    assert not any(t.is_alive() for t in threads), "deadlocked"
-    assert len(results) == 1 and results[0] in ("a", "b")
-    assert len(errors) == 1 and "would deadlock" in errors[0]
-
-
 @pytest.mark.parametrize("subclass", [False, True], ids=["base", "subclass"])
 def test_unbuilt_and_built_launchers_are_collected(built, stub_module, subclass):
     module, _, _ = built
@@ -1325,16 +1183,11 @@ def test_locked_runs_python_under_the_build_lock(stub_module):
         False,
         None,
     )
-    with pytest.raises(RuntimeError, match="build lock"):
-        h._c_set_options("unlocked")
-    assert h._c_locked(lambda: h._c_set_options(h.c_options + "!")) is None
-    assert h.c_options == "before!"
     with pytest.raises(KeyError):
         h._c_locked(lambda: {}["x"])  # fn's error, and the lock released
     assert h._c_locked(lambda: 7) == 7
     with pytest.raises(RuntimeError, match="while it was being built"):
         h._c_locked(lambda: h._c_locked(print))  # no re-entry
-    assert h.c_options == "before!"
 
 
 def test_build_body_must_return_entry_options_and_doc(stub_module):
@@ -1354,7 +1207,7 @@ def test_build_body_must_return_entry_options_and_doc(stub_module):
     assert not bare.__self__.c_built
 
 
-def test_build_publishes_options_and_signature_and_refuses_edits(built, stub_module):
+def test_build_publishes_options_and_signature(built, stub_module):
     module, _, _ = built
     launch = _new_launcher(
         stub_module,
@@ -1370,31 +1223,6 @@ def test_build_publishes_options_and_signature_and_refuses_edits(built, stub_mod
     launch(*_args())
     assert h.c_options == "resolved" and launch.__text_signature__ == "(a, /)"
     assert h.c_built
-    with pytest.raises(RuntimeError, match="fixed"):
-        h._c_locked(lambda: h._c_set_options("again"))
-    assert h.c_options == "resolved"
-
-
-def test_options_reads_race_edits_safely(stub_module):
-    launchers = [_new_launcher(stub_module, "before", print) for _ in range(200)]
-    seen, stop = set(), threading.Event()
-
-    def read():
-        while not stop.is_set():
-            for k in launchers:
-                seen.add(k.__self__.c_options)
-
-    readers = [threading.Thread(target=read) for _ in range(4)]
-    for t in readers:
-        t.start()
-    for k in launchers:
-        h = k.__self__
-        h._c_locked(lambda: h._c_set_options("after"))
-    stop.set()
-    for t in readers:
-        t.join()
-    assert seen <= {"before", "after"}
-    assert all(k.__self__.c_options == "after" for k in launchers)
 
 
 def test_miss_gets_the_device_then_the_arguments(built, stub_module):

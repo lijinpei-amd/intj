@@ -28,7 +28,7 @@ launcher(device, stream, grid, *dynamic_values, *kernel_args)  # Invokes the cal
                |                                  +-----------------------------+
                |                                  | LauncherState               |
                |                                  | Concrete type               |
-               |                                  | _over_stub() in launcher.py |
+               |                                  | _stub_and_type() in launcher.py |
                |                                  +-----------------------------+
                |                                      ^
                v                                      | instance of
@@ -38,7 +38,7 @@ launcher(device, stream, grid, *dynamic_values, *kernel_args)  # Invokes the cal
 +-----------------------------+           +---------------------+
                | second call
 - - - - - - -  |  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-               | module: intj/render/entry.c.jinja
+               | module: intj/render/context.py + intj/runtime/intj_module_body.h
                v
 +-----------------------------+
 | intj_bound_entry(self, ...) |
@@ -85,12 +85,11 @@ def _spec_key(variable_args: Sequence[LauncherParamVariableArgument], dynamic_op
 
 ```python
 class RenderKey: ...  # Identity of a generated extension and its build inputs.
-class RenderContext: ...  # Slots, checks, and other fields computed for the C++ template.
 
 def _build_module(option: MakeLauncherOptions, b: RenderPlan, stub: types.ModuleType) -> types.ModuleType: ...  # Selects the backend and checks the new module's ABI.
 def load(key: RenderKey, kernel_module: str) -> types.ModuleType: ...  # Loads a new module instance from the cached or newly built binary.
 def build(so_path: Path, key: RenderKey) -> None: ...  # Compiles and installs the rendered source and extension.
-def render(key: RenderKey) -> str: ...  # Renders entry.c.jinja from RenderContext.
+def render(key: RenderKey) -> str: ...  # Emits the module C++ source from RenderKey.
 ```
 
 ## Native entry

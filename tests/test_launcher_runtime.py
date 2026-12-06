@@ -275,47 +275,25 @@ def test_accepts_kernel_with_launch_metadata():
     module_of(make_launcher(uses_launch_metadata, no_gpu=True))
 
 
-def test_build_refuses_where_cpp_extension_cannot_import(tmp_path, monkeypatch):
-    """`check()` passes without cpp_extension; a build that needs it refuses.
-
-    `check()` asks `cxx_lib_dirs`, which does not import it, so a cpp_extension
-    that is installed but fails to import (setuptools under
-    `SETUPTOOLS_USE_DISTUTILS=stdlib` on 3.12) says no only when a build asks.
-    """
+def test_cold_build_and_warm_load_skip_cpp_extension(tmp_path, monkeypatch):
+    """Standard torch layouts build and load without importing `torch.utils.cpp_extension`."""
     from intj.render import build
 
+    monkeypatch.delitem(sys.modules, "torch.utils.cpp_extension", raising=False)
+    build.cxx_toolchain.cache_clear()
     try:
-        build.compiler_path("c++")  # the key reads its identity
-    except Exception:
-        pytest.skip("no C++ compiler")
-    missing = (str(tmp_path / "lib"),)  # no `.so` on disk has this rpath
-    monkeypatch.setattr(build, "cxx_lib_dirs", lambda: missing)
-    monkeypatch.setattr(build, "cxx_toolchain", lambda: None)
-    kernel = _kernel_from_source(tmp_path, "unconfirmed_kernel", "x, n")
-    launch = make_launcher(kernel, no_gpu=True)
-    launch.__self__.check()
-    with pytest.raises(UnsupportedKernel, match="cpp_extension"):
+        if build.cxx_toolchain() is None:
+            pytest.skip("no C++ compiler or torch headers")
+        assert "torch.utils.cpp_extension" not in sys.modules
+        kernel = _kernel_from_source(tmp_path, "on_disk_kernel", "x, n")
+        built = make_launcher(kernel, no_gpu=True)
+        built(0, 0, (1,), 0, 1)
+        assert "torch.utils.cpp_extension" not in sys.modules
+        launch = make_launcher(kernel, no_gpu=True)
         launch(0, 0, (1,), 0, 1)
-    assert launch.__self__.c_module is None
-
-
-def test_module_on_disk_loads_without_asking_cpp_extension(tmp_path, monkeypatch):
-    """A module already built loads even where cpp_extension now fails."""
-    from intj.render import build
-
-    if build.cxx_lib_dirs() is None:  # also caches the answer
-        pytest.skip("no C++ compiler or torch headers")
-    kernel = _kernel_from_source(tmp_path, "on_disk_kernel", "x, n")
-    built = make_launcher(kernel, no_gpu=True)
-    built(0, 0, (1,), 0, 1)
-
-    def unavailable():
-        raise AssertionError("asked cpp_extension for a module already on disk")
-
-    monkeypatch.setattr(build, "cxx_toolchain", unavailable)
-    launch = make_launcher(kernel, no_gpu=True)
-    launch(0, 0, (1,), 0, 1)
-    assert module_of(launch).__file__ == module_of(built).__file__
+        assert module_of(launch).__file__ == module_of(built).__file__
+    finally:
+        build.cxx_toolchain.cache_clear()
 
 
 def test_warm_first_call_skips_unneeded_imports(tmp_path):

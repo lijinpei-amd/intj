@@ -46,12 +46,10 @@ k.options                             # the MakeLauncherOptions; once built, the
 k.check()                             # run every check the first call would; builds nothing
 k.build()                             # build now if not yet built; returns the rendered module
 k.resolve_delayed()                   # new unbuilt launcher with delayed resolved
-k._resolve_delayed()                  # resolve delayed in place
 k.spec_key(device, *dynamic_options, *kernel_args)  # debug: (key bytes, nparams); builds first
 ```
 
-`_resolve_delayed()` is a no-op when `delayed` is `None`, including after
-build. Call `make_launcher` once, outside any hot loop.
+Call `make_launcher` once, outside any hot loop.
 
 ### Device and stream
 

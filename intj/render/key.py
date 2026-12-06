@@ -6,7 +6,7 @@ import dataclasses
 import functools
 import hashlib
 import json
-from typing import Any
+from typing import Any, Literal
 
 from ..annotation import CanonicalAnnotation
 
@@ -79,40 +79,33 @@ class BakedKernelParam:
 
 
 @dataclasses.dataclass(frozen=True)
-class Operand:
-    """A value a lowered `Step` reads or writes."""
+class GridCode:
+    """A `grid_cpp` function lowered to C statements for `intj_eval_grid`."""
 
-    #: "temp" (a step's result), "int" (a literal), "int64_min", or "arg" (a
-    #: call argument)
-    kind: str
-    index: int = 0  # the temp's number, the literal or the argument
+    extras: tuple[str, ...]
+    body: tuple[str, ...]
 
 
 @dataclasses.dataclass(frozen=True)
-class Step:
-    """One statement of a lowered `grid_cpp`.
+class Grid:
+    """How a launcher's calls give the grid.
 
-    `grid.compile_grid` lowers the grid function to steps; the `lowered` macro
-    in entry.c.jinja writes each as C.  `op` says what it does and which
-    fields it reads:
-
-    - "declare": `out`, `= a` if set.  "assign": `out = a`.
-    - "min": `out`, the smaller of `a` and `b`.
-    - "checked": `out = intj_grid_<fn>(a, b)`, Python's integer arithmetic.
-    - "grid_input": argument `a`, named `name`, as an `fn` ("int" or "bool").
-    - "grid_output": `a` as grid dimension `index`.
-    - "if": `then` if `a`, else `orelse` if set.
+    `fn` holds the live `grid_py` callable on `RenderPlan`; `RenderKey` strips
+    it to `None`.
     """
 
-    op: str
-    out: Operand | None = None
-    a: Operand | None = None
-    b: Operand | None = None
-    fn: str = ""
-    name: str = ""
-    index: int = 0
-    then: tuple[Step, ...] = ()
-    orelse: tuple[Step, ...] | None = None
+    mode: Literal["object", "dims", "cpp", "py"] = "object"
+    dims: int | None = None
+    code: GridCode | None = None
+    fn: Any = dataclasses.field(default=None, compare=False, hash=False)
+
+    @property
+    def count(self) -> int:
+        if self.mode == "cpp":
+            return len(self.code.extras) if self.code else 0
+        if self.mode == "dims":
+            return self.dims or 0
+        return 1 if self.mode == "object" else 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,11 +114,9 @@ class RenderKey:
 
     Two launchers whose keys match share one `.so`. Include the inputs that
     determine the generated launcher code and its compiled extension.
-    `RenderContext.from_key` derives the remaining values `entry.c.jinja` reads.
     """
 
-    # Build / cache identity, not read by entry.c.jinja.
-    template: str  # entry.c.jinja bytes, hex
+    # Build / cache identity.
     target: tuple[Any, ...]  # backend, arch, warp size
     options: str  # canonicalized compile options, hashed by triton
     triton: tuple[Any, ...]  # triton version and libtriton identity
@@ -138,7 +129,7 @@ class RenderKey:
     #: render is written in them, and the version is one of them.
     intj_sources: str
 
-    # Render inputs (passed directly to entry.c.jinja or derived via RenderContext).
+    # Render inputs.
     module_name: str
     kernel_repr: str
     variable_args: tuple[LauncherParamVariableArgument, ...]
@@ -165,10 +156,7 @@ class RenderKey:
     # Explicit pointer names -> live torch ScalarType codes; their compact key
     # indices come from the table `_C_init` installs.
     pointer_types: tuple[tuple[str, int], ...] = ()
-    grid_arg_num: int | None = None
-    grid_py_mode: bool = False
-    grid_cpp: tuple[Step, ...] | None = None  # `grid_cpp`, lowered
-    grid_extra: tuple[str, ...] = ()
+    grid: Grid = Grid()
     return_compiled: bool = False
     ndebug: bool = True  # NDEBUG for the whole translation unit
 

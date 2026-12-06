@@ -12,7 +12,7 @@ import inspect
 import sys
 import types
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, cast
 
 from .. import _imports
 from ..annotation import (
@@ -36,34 +36,14 @@ from .build import require_cxx_toolchain
 from .key import (
     BakedKernelParam,
     CacheKeyField,
+    Grid,
     KernelSpecKey,
     LauncherParamDynamicOption,
     LauncherParamVariableArgument,
 )
 
-if TYPE_CHECKING:
-    from ..grid import GridCode
-
 # triton ships no type information
 JitFunction = Any
-
-
-@dataclasses.dataclass(frozen=True)
-class Grid:
-    """How a launcher's calls give the grid.
-
-    Attributes:
-        mode: `"object"` (one grid argument), `"dims"` (`grid_arg_num` ints),
-            `"cpp"` (`grid_cpp`) or `"py"` (`grid_py`).
-        dims: `grid_arg_num`, in `"dims"` mode.
-        code: `grid_cpp` compiled, in `"cpp"` mode.
-        fn: The `grid_py` callable, in `"py"` mode.
-    """
-
-    mode: Literal["object", "dims", "cpp", "py"]
-    dims: int | None = None
-    code: GridCode | None = None
-    fn: Any = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -183,14 +163,11 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
         )
     if isinstance(dynamic_options, str):
         raise TypeError("intj: dynamic_options is a sequence of names, not one string")
-    try:
-        declared = tuple(dynamic_options)
-    except TypeError:
+    if not isinstance(dynamic_options, tuple):
         raise TypeError(
-            "intj: dynamic_options must be a sequence of names, "
-            f"got {dynamic_options!r}"
-        ) from None
-    for name in declared:
+            f"intj: dynamic_options must be a sequence of names, got {dynamic_options!r}"
+        )
+    for name in dynamic_options:
         if type(name) is not str:
             raise TypeError(f"intj: dynamic_options names must be str, got {name!r}")
     if grid_arg_num is not None and (
@@ -201,7 +178,7 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
         raise ValueError("intj: choose only one of grid_arg_num, grid_cpp and grid_py")
     if grid_py is not None and not callable(grid_py):
         raise TypeError("intj: grid_py must be callable")
-    if no_gpu and declared:
+    if no_gpu and dynamic_options:
         raise UnsupportedKernel(
             "intj: dynamic_options needs GPU mode; no_gpu=True compiles nothing"
         )
@@ -211,7 +188,7 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
         )
     if no_gpu and option.return_compiled:
         raise UnsupportedKernel("intj: return_compiled=True requires GPU mode")
-    return declared
+    return dynamic_options
 
 
 #: The CPython minors `runtime/cpython_abi.h` is tested on; another is refused
@@ -241,7 +218,9 @@ def _check_kernel(
             f"{type(kernel).__name__}; make the launcher for the @triton.jit "
             "function inside, with every value they would choose given"
         )
-    interpreted = _imports.interpreted_function()
+    interpreted = getattr(
+        sys.modules.get("triton.runtime.interpreter"), "InterpretedFunction", None
+    )
     if interpreted is not None and isinstance(kernel, interpreted):
         # decorated under `TRITON_INTERPRET=1` and called with it off:
         # `@triton.jit` returned an InterpretedFunction, not a JITFunction,
@@ -349,10 +328,9 @@ def _resolve_options(
             "a value is fixed or per call, not both"
         )
 
-    marked: list[ResolvedParam] = []
     for p in resolved:
-        a = p.annotation
         if p.name in dynamic:
+            a = p.annotation
             if a.baked_value:
                 raise UnsupportedKernel(
                     f"intj: dynamic option {p.name!r} is also baked by annotations"
@@ -362,10 +340,8 @@ def _resolve_options(
                     f"intj: dynamic option {p.name!r} takes no annotation but "
                     "tl.constexpr: its value is keyed exactly"
                 )
-            p = dataclasses.replace(p, annotation=dataclasses.replace(a, dynamic=True))
-        marked.append(p)
     base = {name: value for name, value in options.items() if name not in baked}
-    return tuple(marked), base
+    return resolved, base
 
 
 def _grid(
@@ -431,11 +407,12 @@ def _launcher_params(
     """Splits `resolved` into launcher variable arguments, dynamic options, and baked params."""
     variable_args: list[LauncherParamVariableArgument] = []
     baked_params: list[BakedKernelParam] = []
+    dynamic_set = set(dynamic)
     dynamic_indices: dict[str, int] = {}
     memo = 0
     for p in resolved:
         a = p.annotation
-        if a.dynamic:
+        if p.name in dynamic_set:
             dynamic_indices[p.name] = p.index
         elif a.baked_value:
             baked_params.append(BakedKernelParam(p.name, p.index, a, p.baked))

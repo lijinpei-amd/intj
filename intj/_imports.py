@@ -10,7 +10,6 @@ knobs` copies the None.
 from __future__ import annotations
 
 import functools
-import sys
 import types
 from typing import Any
 
@@ -91,17 +90,6 @@ def _find_triton() -> types.ModuleType | ModuleNotFoundError | str:
     if tuple(map(int, version.split(".")[:2])) < (3, 7):
         return version
     return found
-
-
-def interpreted_function() -> Any:
-    """Returns triton's `InterpretedFunction`, or None while nothing imported it.
-
-    Only `@triton.jit` under `TRITON_INTERPRET=1` makes one, and it imports the
-    class to do so; importing it here would cost every process's first
-    launcher ~4 ms.
-    """
-    module = sys.modules.get("triton.runtime.interpreter")
-    return getattr(module, "InterpretedFunction", None)
 
 
 def ensure_torch_imported() -> None:

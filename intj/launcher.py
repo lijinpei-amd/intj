@@ -64,8 +64,8 @@ class LauncherState:
     succeeds, then the rendered launch.  This object holds that entry, the
     options and, once built, the module's per-launcher state. The C base
     (`_intj_launcher_base._CLauncherState`) defines the `c_*` properties and
-    `_c_*` methods. It runs `_build_body` on the first call. `check()` and
-    `_resolve_delayed()` run under its build lock through `_c_locked`.
+    `_c_*` methods. It runs `_build_body` on the first call. `check()` runs
+    under its build lock through `_c_locked`.
     """
 
     __slots__ = ()
@@ -82,7 +82,6 @@ class LauncherState:
         def _c_build(self) -> types.ModuleType: ...
         def _c_spec_key(self, *args: object) -> tuple[bytes, int]: ...
         def _c_locked(self, fn: Callable[[], object], /) -> object: ...
-        def _c_set_options(self, options: MakeLauncherOptions, /) -> None: ...
 
     @property
     def options(self) -> MakeLauncherOptions:
@@ -109,28 +108,9 @@ class LauncherState:
         """
         return self._c_spec_key(*args)
 
-    def _resolve_delayed(self) -> None:
-        """Calls `delayed` now and applies its keywords in place.
-
-        Does nothing when there is no `delayed`. A built launcher's options
-        are already resolved.
-        """
-
-        def resolve() -> MakeLauncherOptions | None:
-            old = self.c_options
-            if old.delayed is None:
-                return None
-            self._c_set_options(_resolved(old))
-            # Keep the old options alive until _c_locked releases the lock.
-            return old
-
-        self._c_locked(resolve)
-
     def resolve_delayed(self) -> Launcher:
         """Returns a new unbuilt launcher with `delayed` resolved."""
-        launcher = _new_launch_function(self.c_options)
-        launcher.__self__._resolve_delayed()
-        return launcher
+        return _new_launch_function(_resolved(self.c_options))
 
     def _dry_run(self) -> None:
         # check()'s body, under the build lock: a first call may have built it since
@@ -185,15 +165,12 @@ class LauncherState:
         device: int,
         /,
         *args: Any,
-        ranges: Mapping[int, bool] | None = None,
     ) -> Any:
         """Returns the record for C to launch on a cache miss.
 
         `args` are the dynamic values, then the public kernel arguments.
-        `ranges`, passed when `PTR_RANGE` is keyed, are the
-        pointer ranges the key measured, by parameter index.
         """
-        return self._compile_state.miss(keyblob, nparams, device, *args, ranges=ranges)
+        return self._compile_state.miss(keyblob, nparams, device, *args)
 
 
 class Launcher(Protocol):
@@ -345,20 +322,6 @@ _stub_loaded: tuple[types.ModuleType, type[LauncherState]] | None = None
 _STUB_LOCK = threading.Lock()
 
 
-def _over_stub(
-    base: type[LauncherState], stub: types.ModuleType
-) -> type[LauncherState]:
-    # Only the concrete class adds storage: both bases must remain layout-compatible.
-    return cast(
-        "type[LauncherState]",
-        type(
-            base.__name__,
-            (base, stub._CLauncherState),
-            {"__slots__": ("_compile_state",), "__module__": base.__module__},
-        ),
-    )
-
-
 def _stub_and_type() -> tuple[types.ModuleType, type[LauncherState]]:
     """Returns the C base module and the concrete `LauncherState` type.
 
@@ -377,7 +340,19 @@ def _stub_and_type() -> tuple[types.ModuleType, type[LauncherState]]:
                     Path(_imports.knobs.cache.get_triton_dir("intj")) / "launcher_base",
                     compiler_path("c"),
                 )
-                loaded = _stub_loaded = (stub, _over_stub(LauncherState, stub))
+                # Only the concrete class adds storage: both bases must stay layout-compatible.
+                cls = cast(
+                    "type[LauncherState]",
+                    type(
+                        LauncherState.__name__,
+                        (LauncherState, stub._CLauncherState),
+                        {
+                            "__slots__": ("_compile_state",),
+                            "__module__": LauncherState.__module__,
+                        },
+                    ),
+                )
+                loaded = _stub_loaded = (stub, cls)
     return loaded
 
 

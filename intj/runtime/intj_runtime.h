@@ -105,18 +105,12 @@ static INTJ_ALWAYS_INLINE int intj_grid_output(int64_t value, uint32_t *out) {
 
 #define INTJ_NDTYPES 64
 
-typedef struct {
-  /* dtype code -> the spec key's 5-bit index, 0xFF where triton takes no such
-   * dtype: what the key encodes. */
-  uint8_t dtype_index[INTJ_NDTYPES];
-} intj_torch_abi;
-
 /* What reading a tensor argument needs: the two exact types one may have,
- * and the dtype index table.  Written once, while the module loads. */
+ * and the 5-bit triton dtype index table (0xFF where unsupported). */
 typedef struct {
   PyTypeObject *tensor_type; /* torch.Tensor */
   PyTypeObject *param_type;  /* torch.nn.Parameter */
-  intj_torch_abi abi;
+  uint8_t dtype_index[INTJ_NDTYPES];
   PyObject *ptr_range_name;
   PyObject *int32_max;
 } intj_torch;
@@ -176,9 +170,9 @@ INTJ_ROB(si_data_ptr, c10::StorageImpl, data_ptr_, c10::DataPtr)
 #undef INTJ_ROB
 } // namespace intj_rob
 
-static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, void **p,
-                                               int32_t *dt, int want_size,
-                                               int64_t *sz) {
+static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, const char *pname,
+                                               void **p, int32_t *dt,
+                                               int want_size, int64_t *sz) {
   using namespace intj_rob;
   c10::TensorImpl *ti = intj_cdata(o).unsafeGetTensorImpl();
 
@@ -186,9 +180,10 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, void **p,
    * here and so does intj, rather than handing the kernel a null. */
   const c10::Storage &storage = ti->*get(ti_storage());
   if (INTJ_UNLIKELY(!storage)) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    "intj: cannot access data pointer of a tensor with no "
-                    "storage (a sparse tensor?)");
+    PyErr_Format(PyExc_RuntimeError,
+                 "intj: cannot read tensor argument '%s': tensor has no "
+                 "storage (a sparse tensor?)",
+                 pname);
     return -1;
   }
   c10::StorageImpl *si = storage.unsafeGetStorageImpl();
@@ -196,7 +191,10 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, void **p,
   caffe2::TypeMeta meta = ti->*get(ti_data_type());
   if (INTJ_UNLIKELY(
           !meta.isScalarType())) { /* also stops toScalarType() throwing */
-    PyErr_SetString(PyExc_RuntimeError, "intj: tensor has no scalar dtype");
+    PyErr_Format(PyExc_RuntimeError,
+                 "intj: cannot read tensor argument '%s': tensor has no "
+                 "scalar dtype",
+                 pname);
     return -1;
   }
   *dt = (int32_t)meta.toScalarType();
@@ -216,19 +214,6 @@ static INTJ_ALWAYS_INLINE int intj_read_tensor(PyObject *o, void **p,
            : (void *)((char *)(si->*get(si_data_ptr())).get() +
                       (ti->*get(ti_storage_offset())) * itemsize);
   return 0;
-}
-
-/* Re-raise the reader's error as "which argument", keeping torch's own message
- * as __cause__.  The reader knows what went wrong; only the caller knows which
- * parameter it was reading. */
-static inline void intj_note_param(const char *pname) {
-  PyObject *exc = PyErr_GetRaisedException();
-  PyErr_Format(PyExc_RuntimeError, "intj: cannot read tensor argument '%s'",
-               pname);
-  PyObject *raised = PyErr_GetRaisedException();
-  PyException_SetCause(raised, Py_NewRef(exc));
-  PyException_SetContext(raised, exc); /* steals the reference */
-  PyErr_SetRaisedException(raised);
 }
 
 /* hipModuleLaunchKernel and cuLaunchKernel take the same arguments in the same
@@ -390,7 +375,7 @@ typedef struct {
 
 /* Per-launcher storage embedded in its extension module's C state. */
 struct intj_launcher_state {
-  uint64_t cache[3]; /* opaque intj_cache storage, only ever accessed as one */
+  intj_cache cache;
   /* Cold. */
   /* callable(value) -> id or None: this launcher's intern table */
   PyObject *intern;
@@ -417,8 +402,6 @@ static inline int intj_refs_visit(intj_bound_launcher *bound, visitproc visit,
   }
   return 0;
 }
-static_assert(sizeof(intj_cache) <= sizeof(((intj_bound_launcher *)0)->cache),
-              "intj: intj_cache fits the state block's storage");
 static_assert(offsetof(struct intj_launcher_state, cache) +
                       sizeof(((struct intj_launcher_state *)0)->cache) <=
                   64,
@@ -758,14 +741,12 @@ intj_read_tensor_dtype(const intj_torch *t, PyObject *o, int want_size,
                        const char *pname, void **pointer,
                        int64_t *storage_nbytes, uint32_t *dtype_index) {
   int32_t dtype = -1;
-  if (INTJ_UNLIKELY(intj_read_tensor(o, pointer, &dtype, want_size,
-                                     storage_nbytes) != 0)) {
-    intj_note_param(pname);
+  if (INTJ_UNLIKELY(intj_read_tensor(o, pname, pointer, &dtype, want_size,
+                                     storage_nbytes) != 0))
     return -1;
-  }
   /* Every tensor read, a zero-element tensor's included, passes this gate. */
   uint32_t index =
-      (dtype >= 0 && dtype < INTJ_NDTYPES) ? t->abi.dtype_index[dtype] : 0xFFu;
+      (dtype >= 0 && dtype < INTJ_NDTYPES) ? t->dtype_index[dtype] : 0xFFu;
   if (INTJ_UNLIKELY(index == 0xFFu)) {
     PyErr_Format(PyExc_RuntimeError,
                  "intj: tensor argument '%s' has dtype code %d, which "
@@ -774,27 +755,6 @@ intj_read_tensor_dtype(const intj_torch *t, PyObject *o, int want_size,
     return -1;
   }
   *dtype_index = index;
-  return 0;
-}
-
-/* `o` is an exact torch.Tensor or nn.Parameter. */
-static INTJ_ALWAYS_INLINE int
-intj_decode_tensor_checked(const intj_torch *t, PyObject *o, int want_size,
-                           const char *pname, intj_decoded *out) {
-  if (want_size == INTJ_WANT_PTR_RANGE) {
-    int found = intj_ptr_range(t, o, &out->storage_nbytes);
-    if (INTJ_UNLIKELY(found < 0))
-      return -1;
-    want_size = !found;
-  }
-  void *pointer = NULL;
-  uint32_t index;
-  if (INTJ_UNLIKELY(intj_read_tensor_dtype(t, o, want_size, pname, &pointer,
-                                           &out->storage_nbytes, &index) != 0))
-    return -1;
-  out->kind = INTJ_VALUE_TENSOR;
-  out->bits = (uint64_t)(uintptr_t)pointer;
-  out->dtype_index = (uint8_t)index;
   return 0;
 }
 
@@ -863,8 +823,24 @@ intj_pack_auto_argument(const intj_torch *t, PyObject *o,
 static INTJ_ALWAYS_INLINE int
 intj_decode_argument(const intj_torch *t, PyObject *o, int want_size,
                      int pointer_only, const char *pname, intj_decoded *out) {
-  if (intj_is_tensor(t, o))
-    return intj_decode_tensor_checked(t, o, want_size, pname, out);
+  if (intj_is_tensor(t, o)) {
+    if (want_size == INTJ_WANT_PTR_RANGE) {
+      int found = intj_ptr_range(t, o, &out->storage_nbytes);
+      if (INTJ_UNLIKELY(found < 0))
+        return -1;
+      want_size = !found;
+    }
+    void *pointer = NULL;
+    uint32_t index;
+    if (INTJ_UNLIKELY(intj_read_tensor_dtype(t, o, want_size, pname, &pointer,
+                                             &out->storage_nbytes,
+                                             &index) != 0))
+      return -1;
+    out->kind = INTJ_VALUE_TENSOR;
+    out->bits = (uint64_t)(uintptr_t)pointer;
+    out->dtype_index = (uint8_t)index;
+    return 0;
+  }
   if (INTJ_UNLIKELY(intj_decode_constexpr(o, pname, NULL, NULL, out) != 0))
     return -1;
   if (pointer_only) {
@@ -898,11 +874,6 @@ typedef struct {
 #endif
 } intj_state;
 
-static inline intj_state *intj_module_state(PyObject *module) {
-  return (intj_state *)((char *)module +
-                        intj_module_state_offset(alignof(intj_state)));
-}
-
 enum {
   INTJ_GRID_SRC_END,
   INTJ_GRID_SRC_KARG,
@@ -913,10 +884,6 @@ typedef struct {
   uint8_t src;
   uint32_t slot;
 } intj_grid_py_entry;
-
-/* The state block's cache storage, typed.  Never accessed any other way.  The
- * rendered module asserts that intj_cache fits, after defining it. */
-#define INTJ_BOUND_CACHE_OF(b) ((intj_cache *)(void *)(b)->cache)
 
 static INTJ_ALWAYS_INLINE double intj_as_double(uint64_t bits) {
   double value;

@@ -10,4 +10,4 @@ pip=/opt/venv/bin/pip
 "$pip" install "triton==$TRITON"
 # numpy: triton.runtime.interpreter imports it unconditionally, and the
 # TRITON_INTERPRET tests import that module (intj itself never does).
-"$pip" install jinja2 "tomli; python_version < '3.11'" pytest ninja pre-commit "pyright[nodejs]" numpy
+"$pip" install "tomli; python_version < '3.11'" pytest ninja pre-commit "pyright[nodejs]" numpy

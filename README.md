@@ -45,7 +45,7 @@ Triton, so no extra index is needed:
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv torch triton pytest jinja2 numpy pyright
+uv pip install --python .venv torch triton pytest numpy pyright
 
 PYTHONPATH=$PWD .venv/bin/python -m pytest tests -q
 .venv/bin/pyright --pythonpath .venv/bin/python

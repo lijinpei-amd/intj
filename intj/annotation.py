@@ -75,12 +75,8 @@ POWER_OF_TWO_OR_ZERO = Fact.POWER_OF_TWO_OR_ZERO
 FACT_NAMES: tuple[str, ...] = tuple(fact.value for fact in (ONE, DIV16, RANGE32))
 
 
-@dataclasses.dataclass(frozen=True)
-class _Unset:
-    """The type of `UNSET`: a field left unspecified, distinct from `None`."""
-
-
-UNSET = _Unset()
+#: A field left unspecified, distinct from `None`.
+UNSET: object = object()
 
 
 def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
@@ -181,9 +177,6 @@ class CanonicalAnnotation:
     pointer_range_32: Spec
     power_of_two_or_zero: bool
     baked_value: tuple[object, ...]
-    #: a tl.constexpr named in `dynamic_options`: passed and keyed with the
-    #: dynamic values, not among the kernel arguments
-    dynamic: bool = False
     #: the type comes from a Triton annotation (`x: float`): values convert
     #: the way Triton's launcher extracts them
     triton_typed: bool = False

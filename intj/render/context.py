@@ -1,16 +1,8 @@
-"""`RenderContext`: what `entry.c.jinja` renders from, derived from a `RenderKey`.
-
-The split is fixed: `RenderContext` computes every value the template prints
-or branches on (counts, offsets, slots, flags, which decoder and which checks a
-parameter gets), and contains no C.  The template writes all the C, branching
-on those values and interpolating them, and computes nothing.
-"""
+"""Direct C++ source emitter for a rendered launcher module from a `RenderKey`."""
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Mapping
-from pathlib import Path
 
 from ..annotation import CanonicalAnnotation, Spec
 from ..scalar_types import SCALARS, is_float, is_integer, is_pointer, narrowness
@@ -21,421 +13,450 @@ from .key import (
     RenderKey,
 )
 
-ENTRY_TEMPLATE = Path(__file__).parent / "entry.c.jinja"
+_GRID_DEFINE = {
+    "dims": "INTJ_GRID_DIMS",
+    "cpp": "INTJ_GRID_CPP",
+    "py": "INTJ_GRID_PY",
+    "object": "INTJ_GRID_OBJECT",
+}
+_CONTROLS_LABEL = {
+    "cpp": ["grid extras"],
+    "py": [],
+    "object": ["grid"],
+    "dims": ["grid dimensions"],
+}
+_BAKED_KIND = {"none": "NONE", "bool": "BOOL", "int": "I64", "float64": "FP64"}
 
 
-def render(key: RenderKey) -> str:
-    """Returns the C source of the module for `key`."""
-    import jinja2
-
-    context = RenderContext.from_key(key)
-    template = jinja2.Template(
-        ENTRY_TEMPLATE.read_text(), undefined=jinja2.StrictUndefined
-    )
-    # RenderKey supplies pass-through inputs; RenderContext supplies derived values.
-    return template.render({**vars(key), **vars(context)})
+def _key_acc(offset: int, width: int, expr: str) -> str:
+    word, bits, shift = offset // 8, width * 8, offset % 8 * 8
+    if bits == 8:
+        half, hshift = ("hi", shift - 32) if shift >= 32 else ("lo", shift)
+        s = f" << {hshift}" if hshift else ""
+        return f"  key_{half}_{word} |= (uint32_t)(uint8_t)({expr}){s};"
+    s = f" << {shift}" if shift else ""
+    return f"  key_word_{word} |= (uint64_t)(uint{bits}_t)({expr}){s};"
 
 
-@dataclasses.dataclass(frozen=True)
-class KeyWrite:
-    """Where one key field is or-ed in: a word of the key, and a shift into it."""
-
-    word: int  # key_word_<word>
-    bits: int  # the field's width
-    shift: int  # its bit position in that word
-    half: str = "lo"  # "lo" or "hi" 32-bit half for 1-byte fields
-    half_shift: int = 0  # bit position within that 32-bit half
-
-    @classmethod
-    def into_word(cls, offset: int, width: int) -> KeyWrite:
-        shift = offset % 8 * 8
-        return cls(
-            offset // 8,
-            width * 8,
-            shift,
-            "hi" if shift >= 32 else "lo",
-            shift % 32,
-        )
-
-
-@dataclasses.dataclass(frozen=True)
-class TypeCode:
-    """One Triton type name, classified for the C that tests and encodes it."""
-
-    #: "none", "pointer", or a scalar's kind: "bool", "float", "signed" or
-    #: "unsigned"
-    kind: str
-    name: str  # upper case: the INTJ_B_<name> constant
-    width: str  # the scalar's bits: INT<width>_MIN
-    #: a pointer's live torch ScalarType code; None if no live dtype has it
-    dtype: int | None = None
-
-
-@dataclasses.dataclass(frozen=True)
-class Check:
-    """One `verify_annotation` check on a decoded value."""
-
-    test: str  # which C test; `check_expr` in entry.c.jinja spells each
-    message: str  # what a failure says the argument violates
-    error: str  # the Python exception it raises
-    type: TypeCode | None = None  # the type a type test tests
-    allowed: tuple[TypeCode, ...] = ()  # "allowlist": the types it may be
-
-
-@dataclasses.dataclass(frozen=True)
-class ParamView:
-    """One parameter, with every decision its decode, checks and key need."""
-
-    name: str
-    index: int
-    call_index: int | None = None
-    memo: int | None = None
-    constexpr: bool = False
-    #: `intj_pack` decodes it: dynamic values and baked constexprs are not
-    decoded: bool = False
-    #: which reader decodes it: "auto_argument", "baked", "constexpr",
-    #: "typed_float", "typed_int" or "argument"
-    decoder: str = ""
-    #: keys its power-of-two-or-zero code, from the value's magnitude and sign
-    pow2_code: bool = False
-    #: a scalar Triton annotation of an unsigned type: the value converts the
-    #: way Triton's launcher extracts it
-    typed_unsigned: bool = False
-    #: declared one pointer type: refuses what Triton's launcher refuses as an address
-    pointer_only: bool = False
-    #: baked arguments: the value's INTJ_VALUE_<kind>, and its 64-bit hex constant
-    baked_kind: str = ""
-    baked_bits: str = ""
-    #: tensor range measurement mode: 0 none, 1 storage size, 2 ptr_range()-first
-    want_size: int = 0
-    #: where its type code comes from: "constexpr" (the value's own),
-    #: "choices", "fixed" or "infer"
-    type_from: str = ""
-    fixed_type: TypeCode | None = None
-    type_choices: tuple[TypeCode, ...] = ()  # narrowest first: the first that fits wins
-    checks: tuple[Check, ...] = ()
-    one_code: bool = False  # an integer can key as INTJ_B_ONE
-    one_tests_value: bool = False  # ... and only does if it is 1
-    align_code: bool = False  # keys its 16-byte divisibility
-    range_code: bool = False  # keys a tensor's 2 GiB range
-    #: a keyed PTR_RANGE: its index in the observations a miss
-    #: passes on, so compiling reuses what the key measured
-    range_slot: int | None = None
-    descriptor: KeyWrite | None = None
-    payload: KeyWrite | None = None
-    hidden_slot: int | None = None  # grid_py: its index in the fixed-value tuple
-    dyn_slot: int | None = None  # a dynamic option parameter: its dynamic value
-
-
-@dataclasses.dataclass(frozen=True)
-class DynamicView:
-    """One `dynamic_options` value, and where its kind and bits are keyed."""
-
-    name: str
-    memo: int
-    kind: KeyWrite | None
-    value: KeyWrite | None
-
-
-@dataclasses.dataclass(frozen=True)
-class RenderContext:
-    """Every derived value `entry.c.jinja` reads alongside `RenderKey`.
-
-    Fixed fields on purpose: a typo fails here instead of silently rendering an
-    empty value into C (the template also runs with `StrictUndefined`).
-    """
-
-    params: tuple[ParamView, ...]
-    dynamic: tuple[DynamicView, ...]
-    #: "dims" (grid_arg_num), "cpp", "py" or "object" (one grid argument)
-    grid_mode: str
-    grid_count: int  # grid arguments of a call
-    ncontrols: int
-    launch_signature: str
-    controls_doc: str
-    device_write: KeyWrite
-    nhidden: int
-    nmemo: int
-    nparams: int
-    ndyn: int
-    nslots: int
-    nranges: int  # the range observations a miss passes on
-    range_params: tuple[int, ...]  # parameter indices of each range slot
-
-    @classmethod
-    def from_key(cls, key: RenderKey) -> RenderContext:
-        """Derives every value the template reads from `key`."""
-        grid_mode = (
-            "cpp"
-            if key.grid_cpp is not None
-            else "py"
-            if key.grid_py_mode
-            else "object"
-            if key.grid_arg_num is None
-            else "dims"
-        )
-        grid_count = {
-            "cpp": len(key.grid_extra),
-            "py": 0,
-            "object": 1,
-            "dims": key.grid_arg_num or 0,
-        }[grid_mode]
-        codes: dict[str, int] = {}
-        for name, code in key.pointer_types:
-            codes.setdefault(name, code)
-        ranged = [
-            p.index
-            for p in key.variable_args
-            if p.annotation.ptr_range
-            and p.annotation.pointer_range_32 is Spec.RUNTIME
-            and key.spec_pointer_range
-        ]
-        range_slots = {index: slot for slot, index in enumerate(ranged)}
-        spec_key = key.spec_key
-        views = (
-            [
-                _param_view(
-                    p,
-                    key,
-                    codes,
-                    spec_key.field_map(p.index),
-                    range_slot=range_slots.get(p.index),
-                )
-                for p in key.variable_args
-            ]
-            + [
-                ParamView(p.name, p.index, constexpr=True, hidden_slot=h)
-                if p.annotation.kind == "constexpr"
-                else _param_view(p, key, codes, {}, hidden_slot=h)
-                for h, p in enumerate(key.baked_params)
-            ]
-            + [
-                ParamView(opt.name, opt.kernel_param_index, constexpr=True, dyn_slot=d)
-                for d, opt in enumerate(key.dynamic_options)
-                if opt.kernel_param_index is not None
-            ]
-        )
-        params = tuple(sorted(views, key=lambda v: v.index))
-        dynamic = tuple(
-            DynamicView(
-                opt.name,
-                opt.memo,
-                _write((fields := spec_key.field_map(-1 - j)).get("exact_kind")),
-                _write(fields.get("exact")),
-            )
-            for j, opt in enumerate(key.dynamic_options)
-        )
-        grid_controls = {
-            "cpp": list(key.grid_extra),
-            "py": [],
-            "object": ["grid"],
-            "dims": [f"grid_{'xyz'[i]}" for i in range(key.grid_arg_num or 0)],
-        }[grid_mode]
-        controls_doc = ", ".join(
-            [
-                "device",
-                "stream",
-                *{
-                    "cpp": ["grid extras"],
-                    "py": [],
-                    "object": ["grid"],
-                    "dims": ["grid dimensions"],
-                }[grid_mode],
-            ]
-        )
-        return cls(
-            params=params,
-            dynamic=dynamic,
-            grid_mode=grid_mode,
-            grid_count=grid_count,
-            ncontrols=2 + grid_count,
-            launch_signature=", ".join(
-                [
-                    "device",
-                    "stream",
-                    *grid_controls,
-                    *(opt.name for opt in key.dynamic_options),
-                    *(p.name for p in key.variable_args),
-                ]
-            ),
-            controls_doc=controls_doc,
-            device_write=KeyWrite.into_word(spec_key.device_offset, 1),
-            nhidden=len(key.baked_params),
-            nmemo=sum(p.memo is not None for p in key.variable_args)
-            + len(key.dynamic_options),
-            nparams=len(key.variable_args),
-            ndyn=len(key.dynamic_options),
-            nslots=max(sum(not p.constexpr for p in params), 1),
-            nranges=len(ranged),
-            range_params=tuple(ranged),
-        )
-
-
-def _type_code(ty: str | None, codes: Mapping[str, int]) -> TypeCode:
+def _type_code(ty: str | None, codes: Mapping[str, int]) -> str:
     if ty is None:
-        return TypeCode("none", "NONE", "")
+        return "INTJ_B_NONE"
     if is_pointer(ty):
-        return TypeCode("pointer", "", "", codes.get(ty))
-    scalar = SCALARS[ty]
-    return TypeCode(scalar.kind, ty.upper(), str(scalar.bits))
+        dtype = codes.get(ty)
+        idx = f"st->torch.dtype_index[{dtype}]" if dtype is not None else "0"
+        return f"INTJ_B_PTR({idx}, 0, 0)"
+    return f"INTJ_B_{ty.upper()}"
 
 
-def _param_view(
+def _type_valid(ty: str | None, d: str, codes: Mapping[str, int]) -> str:
+    if ty is None:
+        return f"{d}.kind == INTJ_VALUE_NONE"
+    if is_pointer(ty):
+        tmatch = (
+            f"intj_infer_type(&{d}) == {_type_code(ty, codes)}" if ty in codes else "0"
+        )
+        return (
+            f"({d}.kind == INTJ_VALUE_NONE || ({d}.kind == INTJ_VALUE_I64 && {d}.bits == 0)"
+            f" || ({d}.kind == INTJ_VALUE_TENSOR && {tmatch}))"
+        )
+    s = SCALARS[ty]
+    if s.kind == "bool":
+        return f"{d}.kind == INTJ_VALUE_BOOL"
+    if s.kind == "float":
+        lim = (
+            f" && (fabs(intj_as_double({d}.bits)) <= FLT_MAX || !isfinite(intj_as_double({d}.bits)))"
+            if ty == "fp32"
+            else ""
+        )
+        return f"({d}.kind == INTJ_VALUE_FP64{lim})"
+    if s.kind == "signed":
+        lim = (
+            f" && (int64_t){d}.bits >= INT{s.bits}_MIN && (int64_t){d}.bits <= INT{s.bits}_MAX"
+            if s.bits != 64
+            else ""
+        )
+        return f"({d}.kind == INTJ_VALUE_I64{lim})"
+    lim = f" && {d}.bits <= UINT{s.bits}_MAX" if s.bits != 64 else ""
+    return (
+        f"(({d}.kind == INTJ_VALUE_I64 || {d}.kind == INTJ_VALUE_U64) && "
+        f"({d}.kind == INTJ_VALUE_U64 || (int64_t){d}.bits >= 0){lim})"
+    )
+
+
+def _emit_checks(
+    a: CanonicalAnnotation, i: int, d: str, codes: Mapping[str, int]
+) -> list[str]:
+    checks: list[tuple[str, str, str]] = []
+    int_kind = f"({d}.kind == INTJ_VALUE_I64 || {d}.kind == INTJ_VALUE_U64)"
+    type_err = "ValueError" if a.power_of_two_or_zero else "TypeError"
+    range_err = "ValueError" if a.power_of_two_or_zero else "OverflowError"
+    # A Triton-typed value takes what Triton's launcher converts, a pointer type
+    # included: any address, and a tensor of any dtype.
+    if a.types is not None and not a.triton_typed:
+        if len(a.types) == 1:
+            ty = a.types[0]
+            if is_integer(ty):
+                checks += [
+                    (int_kind, type_err, "type"),
+                    (_type_valid(ty, d, codes), range_err, "range"),
+                ]
+            elif ty == "fp32":
+                checks += [
+                    (f"{d}.kind == INTJ_VALUE_FP64", "TypeError", "type"),
+                    (_type_valid(ty, d, codes), "OverflowError", "range"),
+                ]
+            else:
+                checks.append((_type_valid(ty, d, codes), "TypeError", "type"))
+        elif a.kind == "constexpr":
+            checks.append((f"type_{i} != 0", type_err, "type allowlist"))
+        else:
+            allowed = " || ".join(
+                f"type_{i} == {_type_code(ty, codes)}"
+                for ty in a.types
+                if not is_pointer(ty) or ty in codes
+            )
+            checks.append((f"({allowed or '0'})", "TypeError", "type allowlist"))
+    if a.power_of_two_or_zero:
+        if a.types is None:
+            checks.append((int_kind, "ValueError", "integer type"))
+        checks.append(
+            (
+                f"(magnitude_{i} & (magnitude_{i} - 1)) == 0",
+                "ValueError",
+                "power_of_two_or_zero",
+            )
+        )
+    if a.kind == "argument":
+        fact_tests = {
+            "equal_to_one": f"(!intj_integer_type(type_{i}) || {d}.bits == 1)",
+            "aligned_16": (
+                f"(!(type_{i} < INTJ_B_I32 || intj_integer_type(type_{i})) || ({d}.bits & 15u) == 0)"
+            ),
+            "pointer_range_32": f"(type_{i} >= INTJ_B_I32 || {d}.storage_nbytes <= 2147483647LL)",
+        }
+        for fact, mode in a.fact_modes():
+            if mode is Spec.ASSUME:
+                checks.append((fact_tests[fact], "ValueError", fact))
+    return [
+        f"  if (INTJ_UNLIKELY(!({cond}))) {{\n"
+        f"    PyErr_Format(PyExc_{err}, \"intj: argument '%s' violates {msg}\", intj_param_names[{i}]);\n"
+        f"    return -1;\n"
+        f"  }}"
+        for cond, err, msg in checks
+    ]
+
+
+def _emit_param(
     p: LauncherParamVariableArgument | BakedKernelParam,
     key: RenderKey,
     codes: Mapping[str, int],
     fields: Mapping[str, CacheKeyField],
-    *,
-    range_slot: int | None = None,
-    hidden_slot: int | None = None,
-) -> ParamView:
-    verify = key.verify_annotation
-    spec_pointer_range = bool(key.spec_pointer_range)
+) -> list[str]:
+    i = p.index
+    d = f"decoded_{i}"
     a = p.annotation
-    call_index = p.call_index if isinstance(p, LauncherParamVariableArgument) else None
-    memo = p.memo if isinstance(p, LauncherParamVariableArgument) else None
-    constexpr = a.kind == "constexpr"
     types = a.types
-    typed = (
-        types[0]
-        if a.triton_typed
-        and not a.baked_value
-        and types is not None
-        and len(types) == 1
-        and types[0] is not None
-        and not is_pointer(types[0])
-        else None
-    )
-    baked_tag = str(a.baked_value[0]) if a.baked_value and not constexpr else None
-    baked_bits = ""
-    if baked_tag == "float64":
-        baked_bits = f"0x{a.baked_value[1]}"
-    elif baked_tag == "int":
-        baked_bits = f"0x{int(str(a.baked_value[1])) & ((1 << 64) - 1):x}"
-    elif baked_tag == "bool":
-        baked_bits = "0x1" if a.baked_value[1] else "0x0"
-    elif baked_tag == "none":
-        baked_bits = "0x0"
-    fixed_type = None
-    if constexpr and types is None:
-        type_from = "constexpr"
-    elif constexpr and types is not None and len(types) > 1:
-        type_from = "choices"
-    elif types is not None and len(types) == 1:
-        type_from = "fixed"
-        fixed_type = _type_code(types[0], codes)
-    else:
-        type_from = "infer"
+    constexpr = a.kind == "constexpr"
+    spec_ptr_range = bool(key.spec_pointer_range)
     descriptor = fields.get("descriptor")
-    range_check = (a.pointer_range_32 is Spec.RUNTIME and spec_pointer_range) or (
-        a.pointer_range_32 is Spec.ASSUME and verify
-    )
-    return ParamView(
-        name=p.name,
-        index=p.index,
-        call_index=call_index,
-        memo=memo,
-        constexpr=constexpr,
-        decoded=True,
-        decoder=_decoder(a, typed),
-        pow2_code=a.power_of_two_or_zero,
-        typed_unsigned=typed is not None and typed.startswith("u"),
-        pointer_only=types is not None and len(types) == 1 and is_pointer(types[0]),
-        baked_kind={
-            "none": "NONE",
-            "bool": "BOOL",
-            "int": "I64",
-            "float64": "FP64",
-        }.get(baked_tag or "", ""),
-        baked_bits=baked_bits,
-        want_size=2 if (a.ptr_range and range_check) else 1 if range_check else 0,
-        type_from=type_from,
-        fixed_type=fixed_type,
-        type_choices=tuple(
-            _type_code(ty, codes) for ty in sorted(types or (), key=narrowness)
-        )
-        if type_from == "choices"
-        else (),
-        checks=_checks(a, verify, codes),
-        one_code=a.equal_to_one is not Spec.NEVER,
-        one_tests_value=a.equal_to_one is Spec.RUNTIME,
-        align_code=a.aligned_16 is Spec.RUNTIME,
-        range_code=a.pointer_range_32 is Spec.RUNTIME and spec_pointer_range,
-        range_slot=range_slot,
-        descriptor=_write(descriptor),
-        payload=_write(fields.get("payload")),
-        hidden_slot=hidden_slot,
-    )
-
-
-def _write(field: CacheKeyField | None) -> KeyWrite | None:
-    return KeyWrite.into_word(field.offset, field.width) if field is not None else None
-
-
-def _decoder(a: CanonicalAnnotation, typed: str | None) -> str:
-    if a.baked_value:
-        return "baked"
-    if a.kind == "constexpr":
-        return "constexpr"
     if (
-        a.types is None
+        not a.baked_value
+        and not constexpr
+        and types is None
         and not a.ptr_range
         and a.equal_to_one is Spec.RUNTIME
         and a.aligned_16 is Spec.RUNTIME
         and a.pointer_range_32 is Spec.RUNTIME
     ):
-        return "auto_argument"
-    if is_float(typed):
-        return "typed_float"
-    return "typed_int" if typed is not None else "argument"
+        assert isinstance(p, LauncherParamVariableArgument)
+        out = [
+            "  {",
+            f"    uint32_t code_{i};",
+            f"    if (intj_pack_auto_argument(&st->torch, args[{p.call_index}], {key.spec_pointer_range},"
+            f" intj_param_names[{i}], vals, &np, &code_{i}) != 0)",
+            "      return -1;",
+        ]
+        if descriptor is not None:
+            out.append(
+                "  " + _key_acc(descriptor.offset, descriptor.width, f"code_{i}")
+            )
+        out.append("  }")
+        return out
 
-
-def _checks(
-    a: CanonicalAnnotation,
-    verify: bool,
-    codes: Mapping[str, int],
-) -> tuple[Check, ...]:
-    """The checks `verify_annotation` adds to a decoded value, in order."""
-    if not verify or a.baked_value:
-        return ()
-    checks: list[Check] = []
-    type_error = "ValueError" if a.power_of_two_or_zero else "TypeError"
-    range_error = "ValueError" if a.power_of_two_or_zero else "OverflowError"
-    # a Triton-typed value takes what Triton's launcher converts, a pointer
-    # type included: any address, and a tensor of any dtype
-    if a.types is not None and not a.triton_typed:
-        if len(a.types) == 1:
-            ty = a.types[0]
-            code = _type_code(ty, codes)
-            if is_integer(ty):
-                checks += [
-                    Check("integer_kind", "type", type_error),
-                    Check("valid", "range", range_error, code),
-                ]
-            elif ty == "fp32":
-                checks += [
-                    Check("float_kind", "type", "TypeError"),
-                    Check("valid", "range", "OverflowError", code),
-                ]
-            else:
-                checks.append(Check("valid", "type", "TypeError", code))
-        elif a.kind == "constexpr":
-            checks.append(Check("constexpr_type", "type allowlist", type_error))
+    out: list[str] = []
+    single = types[0] if types is not None and len(types) == 1 else None
+    if a.baked_value:
+        tag = str(a.baked_value[0])
+        if tag == "float64":
+            bits = f"0x{a.baked_value[1]}"
+        elif tag == "int":
+            bits = f"0x{int(str(a.baked_value[1])) & ((1 << 64) - 1):x}"
         else:
-            allowed = tuple(
-                _type_code(ty, codes)
-                for ty in a.types
-                if not is_pointer(ty) or ty in codes
+            bits = "0x1" if tag == "bool" and a.baked_value[1] else "0x0"
+        out.append(
+            f"  intj_decoded {d} = {{INTJ_VALUE_{_BAKED_KIND[tag]}, UINT64_C({bits}), 0, 0}};"
+        )
+    else:
+        assert isinstance(p, LauncherParamVariableArgument)
+        out.append(f"  intj_decoded {d};")
+        typed = (
+            single
+            if a.triton_typed and single is not None and not is_pointer(single)
+            else None
+        )
+        if constexpr:
+            memo = (
+                f"&st->bound, &st->bound.memo[{p.memo}]"
+                if p.memo is not None
+                else "NULL, NULL"
             )
-            checks.append(
-                Check("allowlist", "type allowlist", "TypeError", None, allowed)
+            call = f"intj_decode_constexpr(args[{p.call_index}], intj_param_names[{i}], {memo}, &{d})"
+        elif is_float(typed):
+            call = f"intj_decode_typed_float(args[{p.call_index}], &{d})"
+        elif typed is not None:
+            call = f"intj_decode_typed_int(args[{p.call_index}], {int(typed.startswith('u'))}, &{d})"
+        else:
+            range_check = (a.pointer_range_32 is Spec.RUNTIME and spec_ptr_range) or (
+                a.pointer_range_32 is Spec.ASSUME and key.verify_annotation
             )
+            want_size = 2 if (a.ptr_range and range_check) else int(range_check)
+            ptr_only = int(single is not None and is_pointer(single))
+            call = (
+                f"intj_decode_argument(&st->torch, args[{p.call_index}], {want_size},"
+                f" {ptr_only}, intj_param_names[{i}], &{d})"
+            )
+        out.append(f"  if ({call} != 0)\n    return -1;")
+
+    if constexpr and types is None:
+        out.append(f"  uint32_t type_{i} = intj_constexpr_type(&{d});")
+    elif constexpr and types is not None and len(types) > 1:
+        out.append(f"  uint32_t type_{i} = 0;")
+        for idx, ty in enumerate(sorted(types, key=narrowness)):
+            prefix = "else if" if idx else "if"
+            out.append(
+                f"  {prefix} ({_type_valid(ty, d, codes)}) type_{i} = {_type_code(ty, codes)};"
+            )
+    elif types is not None and len(types) == 1:
+        out.append(f"  uint32_t type_{i} = {_type_code(single, codes)};")
+    else:
+        out.append(f"  uint32_t type_{i} = intj_infer_type(&{d});")
+
     if a.power_of_two_or_zero:
-        if a.types is None:
-            checks.append(Check("integer_kind", "integer type", "ValueError"))
-        checks.append(Check("power_of_two", "power_of_two_or_zero", "ValueError"))
-    if a.kind == "argument":
-        for fact, mode in a.fact_modes():
-            if mode is Spec.ASSUME:
-                checks.append(Check(fact, fact, "ValueError"))
-    return tuple(checks)
+        out.append(
+            f"  int negative_{i} = {d}.kind == INTJ_VALUE_I64 && (int64_t){d}.bits < 0;\n"
+            f"  uint64_t magnitude_{i} = negative_{i} ? -{d}.bits : {d}.bits;"
+        )
+    if key.verify_annotation and not a.baked_value:
+        out.extend(_emit_checks(a, i, d, codes))
+
+    out.append(f"  uint32_t code_{i} = type_{i};")
+    if constexpr:
+        payload = fields.get("payload")
+        if payload is not None:
+            val = (
+                f"intj_power_of_two_or_zero(magnitude_{i}, negative_{i})"
+                if a.power_of_two_or_zero
+                else f"{d}.bits"
+            )
+            out.append(_key_acc(payload.offset, payload.width, val))
+    else:
+        if a.equal_to_one is not Spec.NEVER:
+            val_test = f" && {d}.bits == 1" if a.equal_to_one is Spec.RUNTIME else ""
+            out.append(
+                f"  if (intj_integer_type(type_{i}){val_test}) {{\n"
+                f"    code_{i} = INTJ_B_ONE;\n"
+                f"  }} else"
+            )
+        out.append("  {")
+        if a.aligned_16 is Spec.RUNTIME:
+            facts = (
+                f" && intj_has_facts(&{d})"
+                if types is not None and len(types) == 1
+                else ""
+            )
+            out.append(
+                f"    if (({d}.bits & 15u) == 0{facts}) {{\n"
+                f"      if (type_{i} < INTJ_B_I32) code_{i} |= 2u;\n"
+                f"      else if (intj_integer_type(type_{i})) code_{i} |= 1u;\n"
+                f"    }}"
+            )
+        if a.pointer_range_32 is Spec.RUNTIME and spec_ptr_range:
+            out.append(
+                f"    if (type_{i} < INTJ_B_I32 && {d}.kind == INTJ_VALUE_TENSOR &&"
+                f" {d}.storage_nbytes <= 2147483647LL)\n"
+                f"      code_{i} |= 1u;"
+            )
+        out.append(
+            f"    if (type_{i} != INTJ_B_NONE)\n"
+            f"      vals[np++] = intj_pack_value({d}.bits, type_{i});\n"
+            f"  }}"
+        )
+    if descriptor is not None:
+        out.append(_key_acc(descriptor.offset, descriptor.width, f"code_{i}"))
+    return out
+
+
+def render(key: RenderKey) -> str:
+    """Returns the C++ source of the module for `key`."""
+    grid = key.grid
+    grid_count = grid.count
+    codes: dict[str, int] = {}
+    for name, code in key.pointer_types:
+        codes.setdefault(name, code)
+
+    entries: list[
+        tuple[
+            int, str, str, int, LauncherParamVariableArgument | BakedKernelParam | None
+        ]
+    ] = sorted(
+        [
+            *(
+                (p.index, p.name, "INTJ_GRID_SRC_KARG", p.call_index, p)
+                for p in key.variable_args
+            ),
+            *(
+                (
+                    p.index,
+                    p.name,
+                    "INTJ_GRID_SRC_HIDDEN",
+                    h,
+                    p if p.annotation.kind != "constexpr" else None,
+                )
+                for h, p in enumerate(key.baked_params)
+            ),
+            *(
+                (opt.kernel_param_index, opt.name, "INTJ_GRID_SRC_DYN", d, None)
+                for d, opt in enumerate(key.dynamic_options)
+                if opt.kernel_param_index is not None
+            ),
+        ],
+        key=lambda e: e[0],
+    )
+    grid_controls = (
+        list(grid.code.extras)
+        if grid.mode == "cpp" and grid.code
+        else ["grid"]
+        if grid.mode == "object"
+        else [f"grid_{'xyz'[i]}" for i in range(grid_count)]
+        if grid.mode == "dims"
+        else []
+    )
+    launch_sig = ", ".join(
+        [
+            "device",
+            "stream",
+            *grid_controls,
+            *(opt.name for opt in key.dynamic_options),
+            *(p.name for p in key.variable_args),
+        ]
+    )
+    controls_doc = ", ".join(["device", "stream", *_CONTROLS_LABEL[grid.mode]])
+    ndebug = "#ifndef NDEBUG\n#define NDEBUG\n#endif" if key.ndebug else "#undef NDEBUG"
+    pv = key.python_version
+    nmemo = sum(p.memo is not None for p in key.variable_args) + len(
+        key.dynamic_options
+    )
+    nslots = max(
+        sum(
+            p.annotation.kind != "constexpr"
+            for p in (*key.variable_args, *key.baked_params)
+        ),
+        1,
+    )
+    ret_compiled = "#define INTJ_RETURN_COMPILED 1\n" if key.return_compiled else ""
+    out = [
+        f"""/* Generated by intj for {key.kernel_repr} -- do not edit.
+ *
+ * launch({launch_sig})
+ */
+#define PY_SSIZE_T_CLEAN
+{ndebug}
+#include <Python.h>
+#if PY_MAJOR_VERSION != {pv[0]} || PY_MINOR_VERSION != {pv[1]} || PY_MICRO_VERSION != {pv[2]}
+#error "intj: compiling against the headers of a different CPython than the one running intj"
+#endif
+#if defined(Py_GIL_DISABLED) != {int(key.free_threaded)}
+#error "intj: compiling against headers of the wrong GIL build"
+#endif
+#define INTJ_MODULE_NAME "{key.module_name}"
+#define INTJ_KERNEL_REPR "{key.kernel_repr}"
+#define INTJ_DRIVER_PATH "{key.driver_path}"
+#define INTJ_LAUNCH_SYMBOL "{key.launch_symbol}"
+#define INTJ_ERROR_SYMBOL "{key.error_symbol}"
+#define INTJ_ERROR_STYLE_RETURN {int(key.error_style == "return")}
+#define INTJ_NMEMO {nmemo}
+#define INTJ_NWORDS {key.spec_key.nwords}
+#define INTJ_NPARAMS {len(key.variable_args)}
+#define INTJ_NDYN {len(key.dynamic_options)}
+#define INTJ_NSLOTS {nslots}
+#define INTJ_NCONTROLS {2 + grid_count}
+#define INTJ_CONTROLS_DOC "{controls_doc}"
+#define INTJ_GRID_COUNT {grid_count}
+#define INTJ_NHIDDEN {len(key.baked_params)}
+{ret_compiled}#define {_GRID_DEFINE[grid.mode]} 1
+#include "intj_runtime.h"
+static const char *const intj_param_names[] = {{""",
+        *(f'    "{name}",' for _, name, _, _, _ in entries),
+        "    NULL};",
+    ]
+    if grid.mode == "py":
+        out += [
+            "static const intj_grid_py_entry intj_grid_py_map[] = {",
+            *(f"    {{{src}, {slot}}}," for _, _, src, slot, _ in entries),
+            "    {INTJ_GRID_SRC_END, 0}};",
+        ]
+
+    out += [
+        "static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,\n"
+        "                                       PyObject *const *args, uint64_t *key,\n"
+        "                                       uint64_t *vals, int *nparams, uint32_t device) {\n"
+        "  (void)st; (void)dyn; (void)args; (void)vals;",
+        *(
+            f"  uint64_t key_word_{w} = 0;\n  uint32_t key_lo_{w} = 0, key_hi_{w} = 0;"
+            for w in range(key.spec_key.nwords)
+        ),
+        "  int np = 0;",
+    ]
+    for _, _, _, _, param in entries:
+        if param is not None:
+            fields = (
+                key.spec_key.field_map(param.index)
+                if isinstance(param, LauncherParamVariableArgument)
+                else {}
+            )
+            out.extend(_emit_param(param, key, codes, fields))
+
+    for j, opt in enumerate(key.dynamic_options):
+        dfields = key.spec_key.field_map(-1 - j)
+        kind_f, val_f = dfields.get("exact_kind"), dfields.get("exact")
+        body = (
+            f"  {_key_acc(kind_f.offset, kind_f.width, 'dv.kind')}\n"
+            f"  {_key_acc(val_f.offset, val_f.width, 'dv.bits')}"
+            if kind_f is not None and val_f is not None
+            else "    (void)dv;"
+        )
+        out.append(
+            f"  {{\n    intj_decoded dv;\n"
+            f'    if (intj_decode_constexpr(dyn[{j}], "{opt.name}", &st->bound, &st->bound.memo[{opt.memo}], &dv) != 0)\n'
+            f"      return -1;\n{body}\n  }}"
+        )
+
+    out.append(_key_acc(key.spec_key.device_offset, 1, "device"))
+    for w in range(key.spec_key.nwords):
+        out.append(
+            f"  key_word_{w} |= (uint64_t)key_lo_{w} | ((uint64_t)key_hi_{w} << 32);\n"
+            f"  intj_key_store64(key + {w}, key_word_{w});"
+        )
+    out.append("  *nparams = np;\n  return 0;\n}")
+    if grid.mode == "cpp" and grid.code is not None:
+        out += [
+            "static int intj_eval_grid(PyObject *const *args, uint32_t dims[3]) {",
+            *grid.code.body,
+            "  return 0;\n}",
+        ]
+    out.append(
+        '#include "intj_module_body.h"\n'
+        f"PyMODINIT_FUNC PyInit_{key.module_name}(void) {{\n"
+        "  return PyModuleDef_Init(&intj_module);\n}"
+    )
+    return "\n".join(out) + "\n"

@@ -94,7 +94,7 @@ def test_repeated_key_uses_last_lookup_before_hash(tmp_path):
         )
     ]
     assert "intj_lookup(" in call
-    assert "intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key)" in walk_body
+    assert "intj_cache_lookup(&bound->cache, key)" in walk_body
     assert "intj_hash(key)" not in call and "intj_hash(key)" not in walk_body
 
 

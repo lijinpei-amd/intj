@@ -1,13 +1,12 @@
 /* Static body shared by every rendered launcher module.
  *
- * `entry.c.jinja` defines the per-kernel `INTJ_*` constants, `intj_param_names`,
- * `intj_pack`, and optional `intj_range_params` / `intj_grid_py_map` /
- * `intj_eval_grid` before including this header, then exports `PyInit_<name>`.
+ * `context.py` emits the per-kernel `INTJ_*` constants, `intj_param_names`,
+ * `intj_pack`, and optional `intj_grid_py_map` / `intj_eval_grid` before
+ * including this header, then exports `PyInit_<name>`.
  */
 #pragma once
 
 #define INTJ_KEY_BYTES (INTJ_NWORDS * 8)
-#define INTJ_RANGE_LEN (INTJ_NRANGES ? INTJ_NRANGES : 1)
 #ifdef INTJ_RETURN_COMPILED
 #define INTJ_KERNEL_REFS 1
 #else
@@ -156,7 +155,7 @@ static PyObject *intj_driver_error(intj_state *st, const char *call,
 static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup(intj_bound_launcher *bound,
                                                    const uint64_t *key) {
   INTJ_RDLOCK(&bound->lock);
-  intj_kernel *s0 = intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key);
+  intj_kernel *s0 = intj_cache_lookup(&bound->cache, key);
   if (INTJ_UNLIKELY(!s0))
     INTJ_RWUNLOCK(&bound->lock);
   return s0;
@@ -166,121 +165,82 @@ static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup(intj_bound_launcher *bound,
  * this key first -- no lock is held while Python runs, so the put rechecks.
  * Returns 0, or -1 with an exception set; the caller then launches the stored
  * record. */
-static int intj_fill(intj_state *st, intj_bound_launcher *bound,
-                     const uint64_t *key, int np, int64_t device_ordinal,
-                     PyObject *const *dyn, const int8_t *ranges,
+static int intj_fill(intj_state *st, const uint64_t *key, int np,
+                     int64_t device_ordinal, PyObject *const *dyn,
                      PyObject *launcher) {
+  intj_bound_launcher *bound = &st->bound;
   PyObject *blob = PyBytes_FromStringAndSize((const char *)key, INTJ_KEY_BYTES);
   PyObject *nparams_obj = blob ? PyLong_FromLong(np) : NULL;
   PyObject *device_obj =
       nparams_obj ? PyLong_FromLongLong(device_ordinal) : NULL;
-  PyObject *observed = NULL;
-  PyObject *kwnames = NULL;
   PyObject *res = NULL;
-  PyObject *compiled = NULL;
-  if (!device_obj)
-    goto fail;
-  (void)ranges;
-#if INTJ_NRANGES
-  /* `ranges=`: what the key's range bits measured, by parameter index.  The
-   * compile reuses it rather than calling a `ptr_range()` again, which may
-   * answer differently. */
-  observed = PyDict_New();
-  if (!observed)
-    goto fail;
-  for (int i = 0; i < INTJ_NRANGES; i++) {
-    if (ranges[i] >= 0) {
-      PyObject *index = PyLong_FromLong(intj_range_params[i]);
-      int bad = !index || PyDict_SetItem(observed, index,
-                                         ranges[i] ? Py_True : Py_False) != 0;
-      Py_XDECREF(index);
-      if (bad)
-        goto fail;
-    }
-  }
-  kwnames = Py_BuildValue("(s)", "ranges");
-  if (!kwnames)
-    goto fail;
-#endif
-  {
+  if (device_obj) {
     /* after the device: the dynamic values, then the public kernel arguments */
-    PyObject *cb_args[5 + INTJ_NDYN + INTJ_NPARAMS];
+    PyObject *cb_args[4 + INTJ_NDYN + INTJ_NPARAMS];
     cb_args[0] = launcher;
     cb_args[1] = blob;
     cb_args[2] = nparams_obj;
     cb_args[3] = device_obj;
     for (int i = 0; i < INTJ_NDYN + INTJ_NPARAMS; i++)
       cb_args[4 + i] = dyn[i];
-#if INTJ_NRANGES
-    cb_args[4 + INTJ_NDYN + INTJ_NPARAMS] = observed;
-#endif
     res = PyObject_VectorcallMethod(st->compile_name, cb_args,
-                                    4 + INTJ_NDYN + INTJ_NPARAMS, kwnames);
+                                    4 + INTJ_NDYN + INTJ_NPARAMS, NULL);
   }
-  Py_CLEAR(blob);
-  Py_CLEAR(nparams_obj);
-  Py_CLEAR(device_obj);
-  Py_CLEAR(observed);
-  Py_CLEAR(kwnames);
+  Py_XDECREF(blob);
+  Py_XDECREF(nparams_obj);
+  Py_XDECREF(device_obj);
   if (!res)
     return -1;
   /* (function, block_dim, shared, nparams[, compiled]) */
   unsigned long long function;
   unsigned int block_dim, shared, nparams;
-  if (!PyArg_ParseTuple(res, "KIII|O", &function, &block_dim, &shared, &nparams,
-                        &compiled))
-    goto fail;
-  if (INTJ_UNLIKELY(block_dim == 0)) { /* marks an empty map slot */
+  PyObject *compiled = NULL;
+  int ok = PyArg_ParseTuple(res, "KIII|O", &function, &block_dim, &shared,
+                            &nparams, &compiled);
+  if (ok && INTJ_UNLIKELY(block_dim == 0)) { /* marks an empty map slot */
     PyErr_SetString(PyExc_ValueError,
                     "intj: compile callback returned block_dim 0");
-    goto fail;
+    ok = 0;
   }
 #ifdef INTJ_RETURN_COMPILED
-  if (!compiled) {
+  if (ok && !compiled) {
     PyErr_SetString(PyExc_TypeError,
                     "intj: with return_compiled, a record's fifth item is its "
                     "CompiledKernel");
-    goto fail;
+    ok = 0;
   }
 #endif
-  {
-    intj_kernel fresh = {
-        (void *)(uintptr_t)function, block_dim, shared, nparams,
+  if (!ok) {
+    Py_DECREF(res);
+    return -1;
+  }
+  intj_kernel fresh = {
+      (void *)(uintptr_t)function, block_dim, shared, nparams,
 #ifdef INTJ_RETURN_COMPILED
-        Py_NewRef(compiled),
+      Py_NewRef(compiled),
 #endif
-    };
-    Py_CLEAR(res);
-    int taken = 0, failed = 0;
-    intj_cache *cache = INTJ_BOUND_CACHE_OF(bound);
-    INTJ_WRLOCK(&bound->lock);
-    intj_kernel *stored = intj_cache_lookup(cache, key);
-    if (!stored) {
-      stored = intj_refs_reserve(&bound->refs, INTJ_KERNEL_REFS) == 0
-                   ? intj_cache_put(cache, key, &fresh)
-                   : NULL;
-      taken = stored != NULL;
-      failed = stored == NULL;
-      if (taken)
-        intj_kernel_list(&bound->refs, stored);
-    }
-    INTJ_RWUNLOCK(&bound->lock);
-    if (!taken)
-      intj_kernel_release(&fresh);
-    if (failed) {
-      PyErr_NoMemory();
-      return -1;
-    }
+  };
+  Py_DECREF(res);
+  int taken = 0, failed = 0;
+  INTJ_WRLOCK(&bound->lock);
+  intj_kernel *stored = intj_cache_lookup(&bound->cache, key);
+  if (!stored) {
+    stored = intj_refs_reserve(&bound->refs, INTJ_KERNEL_REFS) == 0
+                 ? intj_cache_put(&bound->cache, key, &fresh)
+                 : NULL;
+    taken = stored != NULL;
+    failed = stored == NULL;
+    if (taken)
+      intj_kernel_list(&bound->refs, stored);
+  }
+  INTJ_RWUNLOCK(&bound->lock);
+  if (!taken)
+    intj_kernel_release(&fresh);
+  if (failed) {
+    PyErr_NoMemory();
+    return -1;
   }
   return 0;
-fail:
-  Py_XDECREF(blob);
-  Py_XDECREF(nparams_obj);
-  Py_XDECREF(device_obj);
-  Py_XDECREF(observed);
-  Py_XDECREF(kwnames);
-  Py_XDECREF(res);
-  return -1;
 }
 
 static INTJ_ALWAYS_INLINE int intj_parse_call(PyObject *const *args,
@@ -321,7 +281,8 @@ static INTJ_ALWAYS_INLINE int intj_parse_call(PyObject *const *args,
  * arguments. */
 static PyObject *intj_call(intj_state *st, int64_t device_ordinal,
                            uint64_t stream, PyObject *const *args,
-                           intj_bound_launcher *bound, PyObject *launcher) {
+                           PyObject *launcher) {
+  intj_bound_launcher *bound = &st->bound;
   PyObject *const *dyn = args + INTJ_GRID_COUNT;
   PyObject *const *kargs = dyn + INTJ_NDYN;
   /* grid */
@@ -350,15 +311,12 @@ static PyObject *intj_call(intj_state *st, int64_t device_ordinal,
   uint64_t key[INTJ_NWORDS];
   uint64_t vals[INTJ_NSLOTS];
   int np = 0;
-  int8_t ranges[INTJ_RANGE_LEN];
-  if (intj_pack(st, dyn, kargs, key, vals, &np, (uint32_t)device_ordinal, bound,
-                ranges) != 0)
+  if (intj_pack(st, dyn, kargs, key, vals, &np, (uint32_t)device_ordinal) != 0)
     return NULL;
 
   intj_kernel *kernel = intj_lookup(bound, key);
   if (INTJ_UNLIKELY(!kernel)) {
-    if (intj_fill(st, bound, key, np, device_ordinal, dyn, ranges, launcher) !=
-        0)
+    if (intj_fill(st, key, np, device_ordinal, dyn, launcher) != 0)
       return NULL;
     kernel = intj_lookup(bound, key);
   }
@@ -419,7 +377,7 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
 #endif
   /* No try/catch: nothing this module calls throws (intj_runtime.h reads
    * torch's fields rather than its throwing accessors). */
-  PyObject *result = intj_call(st, device, stream, args + 2, &st->bound, self);
+  PyObject *result = intj_call(st, device, stream, args + 2, self);
 #ifdef INTJ_GRID_PY
   Py_LeaveRecursiveCall();
 #endif
@@ -452,7 +410,7 @@ static void intj_release(void *state) {
   for (int k = 0; k < INTJ_NMEMO; k++)
     Py_CLEAR(bound->memo[k].obj);
   intj_objtab_clear(&bound->objtab);
-  intj_cache_free(INTJ_BOUND_CACHE_OF(bound), intj_kernel_release);
+  intj_cache_free(&bound->cache, intj_kernel_release);
   intj_refs_free(&bound->refs);
   INTJ_RWLOCK_DESTROY(&bound->lock);
   memset(bound, 0, sizeof *bound);
@@ -465,7 +423,6 @@ static void intj_release(void *state) {
 static PyObject *intj_spec_key(void *state, PyObject *const *args,
                                Py_ssize_t nargs) {
   intj_state *st = (intj_state *)state;
-  intj_bound_launcher *bound = &st->bound;
   int64_t device = 0;
   if (nargs != 1 + INTJ_NDYN + INTJ_NPARAMS || !PyLong_CheckExact(args[0]) ||
       intj_as_i64(args[0], &device) != 0 || device < 0 || device > 255) {
@@ -477,9 +434,8 @@ static PyObject *intj_spec_key(void *state, PyObject *const *args,
   uint64_t key[INTJ_NWORDS];
   uint64_t vals[INTJ_NSLOTS];
   int np = 0;
-  int8_t ranges[INTJ_RANGE_LEN];
   if (intj_pack(st, args + 1, args + 1 + INTJ_NDYN, key, vals, &np,
-                (uint32_t)device, bound, ranges) != 0)
+                (uint32_t)device) != 0)
     return NULL;
   return Py_BuildValue("(y#i)", (const char *)key, (Py_ssize_t)INTJ_KEY_BYTES,
                        np);
@@ -494,7 +450,7 @@ static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release,
  * module and launcher unchanged so the next call retries. */
 static PyObject *intj_init(PyObject *self, PyObject *const *args,
                            Py_ssize_t nargs) {
-  intj_state *st = intj_module_state(self);
+  intj_state *st = (intj_state *)PyModule_GetState(self);
   intj_bound_launcher *bound = &st->bound;
   PyObject *entry = NULL;
   if (nargs != 4 + INTJ_GRID_PY_ARGS) {
@@ -556,7 +512,7 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args,
     PyErr_SetString(PyExc_RuntimeError, "intj: module already has a launcher");
     return NULL;
   }
-  memcpy(st->torch.abi.dtype_index, index, INTJ_NDTYPES);
+  memcpy(st->torch.dtype_index, index, INTJ_NDTYPES);
   INTJ_RWLOCK_INIT(&bound->lock);
   bound->intern = Py_NewRef(interner);
   bound->dtype_name = PyUnicode_InternFromString("name");
@@ -578,7 +534,7 @@ static PyObject *intj_init(PyObject *self, PyObject *const *args,
   bound->grid_py = Py_NewRef(args[4]);
   bound->grid_hidden = Py_NewRef(args[5]);
 #endif
-  if (intj_cache_init(INTJ_BOUND_CACHE_OF(bound)) != 0) {
+  if (intj_cache_init(&bound->cache) != 0) {
     PyErr_NoMemory();
     goto fail;
   }
@@ -597,25 +553,8 @@ fail:
   return NULL;
 }
 
-static PyObject *intj_create(PyObject *spec, PyModuleDef *def) {
-  (void)def;
-  PyObject *name = PyObject_GetAttrString(spec, "name");
-  if (!name)
-    return NULL;
-  PyType_Slot type_slots[] = {{Py_tp_base, &PyModule_Type}, {0, NULL}};
-  PyType_Spec type_spec = {
-      INTJ_MODULE_NAME "._CKernelModule",
-      (int)(intj_module_state_offset(alignof(intj_state)) + sizeof(intj_state)),
-      0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE, type_slots};
-  PyObject *type = PyType_FromSpec(&type_spec);
-  PyObject *module = type ? PyObject_CallOneArg(type, name) : NULL;
-  Py_XDECREF(type);
-  Py_DECREF(name);
-  return module;
-}
-
 static int intj_exec(PyObject *m) {
-  intj_state *st = intj_module_state(m);
+  intj_state *st = (intj_state *)PyModule_GetState(m);
 
   PyObject *torch = PyImport_ImportModule("torch");
   if (!torch)
@@ -661,9 +600,9 @@ static int intj_exec(PyObject *m) {
 }
 
 static int intj_traverse(PyObject *m, visitproc visit, void *arg) {
-  intj_state *st = intj_module_state(m);
-  /* ModuleType's traversal leaves the heap type to the module hook. */
-  Py_VISIT(Py_TYPE(m));
+  intj_state *st = (intj_state *)PyModule_GetState(m);
+  if (!st)
+    return 0;
   Py_VISIT(st->torch.tensor_type);
   Py_VISIT(st->torch.param_type);
   Py_VISIT(st->torch.ptr_range_name);
@@ -673,7 +612,9 @@ static int intj_traverse(PyObject *m, visitproc visit, void *arg) {
 }
 
 static int intj_clear(PyObject *m) {
-  intj_state *st = intj_module_state(m);
+  intj_state *st = (intj_state *)PyModule_GetState(m);
+  if (!st)
+    return 0;
   Py_CLEAR(st->torch.tensor_type);
   Py_CLEAR(st->torch.param_type);
   Py_CLEAR(st->torch.ptr_range_name);
@@ -683,8 +624,8 @@ static int intj_clear(PyObject *m) {
 }
 
 static void intj_free(void *m) {
-  intj_state *st = intj_module_state((PyObject *)m);
-  if (st->driver)
+  intj_state *st = (intj_state *)PyModule_GetState((PyObject *)m);
+  if (st && st->driver)
     dlclose(st->driver);
 }
 
@@ -694,7 +635,6 @@ static PyMethodDef intj_methods[] = {
     {NULL, NULL, 0, NULL}};
 
 static PyModuleDef_Slot intj_slots[] = {
-    {Py_mod_create, (void *)intj_create},
     {Py_mod_exec, (void *)intj_exec},
 #ifdef Py_mod_multiple_interpreters /* 3.12+; older CPython has no such slot */
     {Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED},
@@ -704,13 +644,7 @@ static PyModuleDef_Slot intj_slots[] = {
 #endif
     {0, NULL}};
 
-/* The subtype stores intj_state inline, leaving md_state to the loader. */
-static struct PyModuleDef intj_module = {PyModuleDef_HEAD_INIT,
-                                         INTJ_MODULE_NAME,
-                                         NULL,
-                                         0,
-                                         intj_methods,
-                                         intj_slots,
-                                         intj_traverse,
-                                         intj_clear,
-                                         intj_free};
+static struct PyModuleDef intj_module = {
+    PyModuleDef_HEAD_INIT, INTJ_MODULE_NAME, NULL,
+    sizeof(intj_state),    intj_methods,     intj_slots,
+    intj_traverse,         intj_clear,       intj_free};

@@ -8,7 +8,6 @@ import textwrap
 import threading
 import time
 import weakref
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -53,8 +52,6 @@ def test_siblings_use_private_modules_from_one_binary():
     first_module, second_module = first.__self__.build(), second.__self__.build()
     assert first_module.__file__ == second_module.__file__
     assert first_module is not second_module
-    assert type(first_module).__basicsize__ > ModuleType.__basicsize__
-    assert gc.get_referents(first_module).count(type(first_module)) == 1
     second_ref = weakref.ref(second_module)
     del second, second_module
     gc.collect()
@@ -274,7 +271,7 @@ def test_option_holds_delayed_outside_option_fields():
     assert "delayed" not in MakeLauncherKwargs.__annotations__
 
 
-def test_resolve_delayed_copies_or_updates_in_place():
+def test_resolve_delayed_copies_and_propagates_errors():
     base = make_launcher(store, delayed=lambda: _HOST)
     before = _option(base)
     copy = base.__self__.resolve_delayed()
@@ -283,45 +280,13 @@ def test_resolve_delayed_copies_or_updates_in_place():
     resolved = _option(copy)
     assert resolved.delayed is None and resolved.no_gpu is True
 
-    base.__self__.check()
-    assert base.__self__._resolve_delayed() is None
-    assert _option(base) == resolved
-
-
-def test_resolve_delayed_racing_the_first_call_does_nothing():
-    started, calls, errors = threading.Event(), [], []
-
-    def delayed():
-        calls.append(None)
-        started.set()
-        time.sleep(0.2)  # the other thread's resolve waits on the build lock
-        return _HOST
-
-    k = make_launcher(store, delayed=delayed)
-
-    def resolve():
-        started.wait()
-        try:
-            k.__self__._resolve_delayed()  # finds it built: nothing to resolve
-        except BaseException as error:  # noqa: BLE001  report, do not hang
-            errors.append(error)
-
-    t = threading.Thread(target=resolve)
-    t.start()
-    assert k(0, 0, 1, 0, 4) is None
-    t.join()
-    assert errors == [] and len(calls) == 1
-    assert _option(k).delayed is None
-
-
-def test_resolve_delayed_still_raises_when_delayed_does_while_unbuilt():
-    def delayed():
+    def failing():
         raise RuntimeError("from delayed")
 
-    k = make_launcher(store, delayed=delayed, **_HOST)
+    bad = make_launcher(store, delayed=failing, **_HOST)
     with pytest.raises(RuntimeError, match="from delayed"):
-        k.__self__._resolve_delayed()
-    assert _option(k).delayed is delayed
+        bad.__self__.resolve_delayed()
+    assert _option(bad).delayed is failing
 
 
 def test_check_names_a_missing_cxx_compiler(monkeypatch):
@@ -344,7 +309,7 @@ def test_check_names_missing_torch_headers(monkeypatch):
     """Every module builds against torch's headers: without them, check() refuses."""
     from intj.render import build
 
-    monkeypatch.setattr(build, "cxx_lib_dirs", lambda: None)
+    monkeypatch.setattr(build, "cxx_toolchain", lambda: None)
     with pytest.raises(UnsupportedKernel, match=r"needs torch's C\+\+ headers"):
         make_launcher(store, no_gpu=True).__self__.check()
 
@@ -421,13 +386,8 @@ def partial_torch(tmp_path, monkeypatch):
 
     Its include dirs hold only `torch/csrc/autograd/python_variable.h`, the
     header the probe used to look for, which the runtime does not include.
-    Calling it with `fast=True` also makes the tree the root `cxx_lib_dirs`
-    finds without importing cpp_extension.
     """
-    import importlib.util
-    import os
     import pathlib
-    import types
 
     import torch
     from torch.utils import cpp_extension
@@ -441,7 +401,6 @@ def partial_torch(tmp_path, monkeypatch):
     (root / "include/torch/csrc/api/include").mkdir(parents=True)
     (root / "lib").symlink_to(pathlib.Path(torch.__file__).parent / "lib")
     includes = [str(root / "include"), str(root / "include/torch/csrc/api/include")]
-    real_find_spec = importlib.util.find_spec
 
     def install(fast: bool) -> None:
         monkeypatch.setattr(cpp_extension, "include_paths", lambda *_, **__: includes)
@@ -449,25 +408,12 @@ def partial_torch(tmp_path, monkeypatch):
             cpp_extension, "library_paths", lambda *_, **__: [str(root / "lib")]
         )
         if fast:
-
-            def find_spec(name, *args, **kwargs):
-                if name == "torch.utils.cpp_extension":
-                    origin = str(root / "utils" / "cpp_extension.py")
-                    return types.SimpleNamespace(origin=origin)
-                return real_find_spec(name, *args, **kwargs)
-
-            monkeypatch.setattr(importlib.util, "find_spec", find_spec)
-            monkeypatch.setattr(
-                "torch._utils_internal.get_file_path",
-                lambda *parts: os.path.join(str(tmp_path), *parts),
-            )
+            monkeypatch.setattr(torch, "__file__", str(root / "__init__.py"))
             monkeypatch.delitem(sys.modules, "torch.utils.cpp_extension", raising=False)
         build.cxx_toolchain.cache_clear()
-        build.cxx_lib_dirs.cache_clear()
 
     yield install
     build.cxx_toolchain.cache_clear()
-    build.cxx_lib_dirs.cache_clear()
 
 
 @pytest.mark.parametrize("fast", [False, True], ids=["cpp_extension", "fast"])

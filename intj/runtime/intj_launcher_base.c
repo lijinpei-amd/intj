@@ -9,7 +9,6 @@
  * so references taken before the build reach the entry as well. */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
-#include <pthread.h>
 #include <string.h>
 
 #include "intj_launcher_base.h"
@@ -18,46 +17,8 @@ static PyObject *intj_launcher_base_call(PyObject *self, PyObject *const *args,
                                          Py_ssize_t nargs);
 #define INTJ_SHIM ((PyCFunction)(void (*)(void))intj_launcher_base_call)
 
-/* Build locks this thread holds: a build (`delayed`) runs Python under one,
- * and may reach another launcher. */
-static _Thread_local int intj_launcher_base_held;
-
-/* The wait-for graph between build locks, under intj_launcher_base_graph.  A
- * launcher's edge is its `build_thread`.  A thread's is a record on its stack
- * while it waits on a build lock holding another; one holding none closes no
- * cycle.  An edge is only added if it closes no cycle, so the graph stays
- * acyclic and a walk along it ends. */
-typedef struct intj_launcher_base_wait {
-  unsigned long thread;
-  const intj_launcher *on;
-  struct intj_launcher_base_wait *next;
-} intj_launcher_base_wait;
-
-static pthread_mutex_t intj_launcher_base_graph = PTHREAD_MUTEX_INITIALIZER;
-static intj_launcher_base_wait *intj_launcher_base_waits;
-
-/* Under the graph lock: whether `me` waiting on `h` closes a cycle, as when
- * h's builder waits on a lock whose builder ... waits on one `me` holds. */
-static int intj_launcher_base_closes_cycle(const intj_launcher *h,
-                                           unsigned long me) {
-  for (;;) {
-    unsigned long owner = h->build_thread;
-    if (owner == me)
-      return 1;
-    const intj_launcher_base_wait *w = intj_launcher_base_waits;
-    while (w && w->thread != owner)
-      w = w->next;
-    if (!w)
-      return 0;
-    h = w->on;
-  }
-}
-
-/* Take the build lock: 0, or -1 with an error set.  Two refusals, never a
- * wait that would deadlock: the thread holding this lock (a launcher called or
- * checked from its own build), and a wait that closes a cycle of threads each
- * holding a build lock and waiting on the next one's.  Any other caller
- * waits. */
+/* Take the build lock: 0, or -1 with an error set. Refuses same-thread
+ * re-entry (a launcher called or checked from its own build). */
 static int intj_launcher_base_lock(intj_launcher *h) {
   unsigned long me = PyThread_get_thread_ident();
   if (__atomic_load_n(&h->build_thread, __ATOMIC_RELAXED) == me) {
@@ -65,25 +26,7 @@ static int intj_launcher_base_lock(intj_launcher *h) {
                     "intj: a launcher was called while it was being built");
     return -1;
   }
-  intj_launcher_base_wait wait = {me, h, NULL};
-  int in_graph = 0;
   if (!PyThread_acquire_lock(h->build_lock, NOWAIT_LOCK)) {
-    if (intj_launcher_base_held > 0) {
-      pthread_mutex_lock(&intj_launcher_base_graph);
-      int cycle = intj_launcher_base_closes_cycle(h, me);
-      if (!cycle) {
-        wait.next = intj_launcher_base_waits;
-        intj_launcher_base_waits = &wait;
-        in_graph = 1;
-      }
-      pthread_mutex_unlock(&intj_launcher_base_graph);
-      if (cycle) {
-        PyErr_SetString(PyExc_RuntimeError,
-                        "intj: a launcher's build lock is held by a thread "
-                        "waiting on this one's: waiting would deadlock");
-        return -1;
-      }
-    }
     /* detached while waiting: the build runs Python, and a free-threaded
      * stop-the-world must not wait on us */
     // clang-format off
@@ -92,25 +35,13 @@ static int intj_launcher_base_lock(intj_launcher *h) {
     Py_END_ALLOW_THREADS
     // clang-format on
   }
-  intj_launcher_base_held++;
-  pthread_mutex_lock(&intj_launcher_base_graph);
-  if (in_graph) {
-    intj_launcher_base_wait **p = &intj_launcher_base_waits;
-    while (*p != &wait)
-      p = &(*p)->next;
-    *p = wait.next;
-  }
   __atomic_store_n(&h->build_thread, me, __ATOMIC_RELAXED);
-  pthread_mutex_unlock(&intj_launcher_base_graph);
   return 0;
 }
 
 static void intj_launcher_base_unlock(intj_launcher *h) {
-  intj_launcher_base_held--;
   /* cleared before the release, so it never clears the next builder's */
-  pthread_mutex_lock(&intj_launcher_base_graph);
   __atomic_store_n(&h->build_thread, 0UL, __ATOMIC_RELAXED);
-  pthread_mutex_unlock(&intj_launcher_base_graph);
   PyThread_release_lock(h->build_lock);
 }
 
@@ -245,33 +176,6 @@ static PyObject *intj_launcher_base_spec_key(PyObject *self,
   return h->ops->spec_key(state, args, nargs);
 }
 
-/* _c_set_options(options): only from inside _c_locked on this thread, so
- * edits and a first call are ordered; refused once built. */
-static PyObject *intj_launcher_base_set_options(PyObject *self,
-                                                PyObject *options) {
-  intj_launcher *h = (intj_launcher *)self;
-  if (__atomic_load_n(&h->build_thread, __ATOMIC_RELAXED) !=
-      PyThread_get_thread_ident()) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    "intj: _c_set_options needs this launcher's build lock "
-                    "(_c_locked)");
-    return NULL;
-  }
-  if (__atomic_load_n(&h->def.ml_meth, __ATOMIC_ACQUIRE) != INTJ_SHIM) {
-    PyErr_SetString(PyExc_RuntimeError,
-                    "intj: a built launcher's options are fixed");
-    return NULL;
-  }
-  PyObject *old;
-  Py_INCREF(options);
-  Py_BEGIN_CRITICAL_SECTION(self);
-  old = h->options;
-  h->options = options;
-  Py_END_CRITICAL_SECTION();
-  Py_XDECREF(old); /* _c_locked's fn holds it, to drop after the unlock */
-  Py_RETURN_NONE;
-}
-
 /* c_built: whether the first call has swapped the entry in. */
 static PyObject *intj_launcher_base_built(PyObject *self, void *closure) {
   (void)closure;
@@ -337,7 +241,7 @@ static PyObject *intj_launcher_base_new(PyTypeObject *type, PyObject *args,
 }
 
 /* The native properties use `c_` and the methods use `_c_`. LauncherState
- * runs `check()` and `_resolve_delayed()` under `_c_locked`. */
+ * runs `check()` under `_c_locked`. */
 static PyGetSetDef intj_launcher_base_getset[] = {
     {(char *)"c_options", intj_launcher_base_member, NULL, NULL,
      INTJ_MEMBER(options)},
@@ -351,7 +255,6 @@ static PyMethodDef intj_launcher_base_type_methods[] = {
     {"_c_spec_key", (PyCFunction)(void (*)(void))intj_launcher_base_spec_key,
      METH_FASTCALL, NULL},
     {"_c_locked", intj_launcher_base_locked, METH_O, NULL},
-    {"_c_set_options", intj_launcher_base_set_options, METH_O, NULL},
     {NULL, NULL, 0, NULL}};
 
 static PyType_Slot intj_launcher_base_slots[] = {
