@@ -81,8 +81,8 @@ class RenderPlan:
     The target is not here: reading it is a GPU query, made by the build.
     """
 
-    params: tuple[ResolvedParam, ...]  # merged, dynamic ones marked
-    layout: KeyLayout  # `params` numbered in the call, key fields placed
+    kernel_params: tuple[ResolvedParam, ...]  # merged, dynamic ones marked
+    layout: KernelSpecKayLayout  # launcher argument positions and spec-key fields
     compile_options: tuple[tuple[str, Any], ...]  # `options=`, checked and sorted
     #: `options=` naming a tl.constexpr parameter: baked, and only checked to
     #: be a compile option once the target is known
@@ -118,16 +118,14 @@ def build_plan(option: MakeLauncherOptions) -> RenderPlan:
     if not option.no_gpu:  # a host build compiles nothing
         refuse_compile_hooks()
     global_values = _global_values(kernel) if option.assume_constant_globals else ()
-    baked_options = _baked_options(options, kernel, option.annotations)
-    resolved = _annotate(option, kernel, baked_options)
-    _check_dynamic(dynamic, options, kernel)
-    resolved = _mark_dynamic(resolved, dynamic)
-    options = {n: v for n, v in options.items() if n not in baked_options}
-    numbered = call_layout(resolved)
+    resolved, compile_options, baked_options = _resolve_options(
+        option, kernel, options, dynamic
+    )
+    numbered = _call_layout(resolved)
     grid = _grid(option, resolved, numbered, dynamic)
     require_cxx_toolchain()
     _warn_unverifiable(kernel, global_values)
-    layout = key_layout(numbered, dynamic=dynamic)
+    layout = _key_layout(numbered, dynamic=dynamic)
     doc = _launch_doc(layout.params, grid, dynamic)
     # a declared knob is per call: leaving its live value out keeps it out
     # of the RenderKey, so it cannot build a module per value
@@ -137,10 +135,10 @@ def build_plan(option: MakeLauncherOptions) -> RenderPlan:
         else {k: v for k, v in live_knobs().items() if k not in dynamic}
     )
     return RenderPlan(
-        params=resolved,
+        kernel_params=resolved,
         layout=layout,
-        compile_options=tuple(options.items()),
-        baked_options=tuple(baked_options),
+        compile_options=compile_options,
+        baked_options=baked_options,
         knob_values=knob_values,
         grid=grid,
         doc=doc,
@@ -266,20 +264,31 @@ def _checked_kernel(option: MakeLauncherOptions) -> JitFunction:
     return kernel
 
 
-def _annotate(
+def _resolve_options(
     option: MakeLauncherOptions,
     kernel: JitFunction,
-    baked_options: Mapping[str, Any],
-) -> tuple[ResolvedParam, ...]:
-    """Returns the kernel's merged annotations.
+    options: Mapping[str, Any],
+    dynamic: tuple[str, ...],
+) -> tuple[tuple[ResolvedParam, ...], tuple[tuple[str, Any], ...], tuple[str, ...]]:
+    """Returns resolved parameters, base compile options, and baked option names.
 
-    `baked_options` bake their parameters as `Param(value=...)` would.
+    Keep the full `options` mapping through dynamic validation so a baked
+    option still conflicts with a dynamic declaration. Module building checks
+    compile option names once the target is known.
     """
     annotations = option.annotations
-    if baked_options:
+    constexprs = {p.name for p in kernel.params if p.is_constexpr}
+    baked = {name: value for name, value in options.items() if name in constexprs}
+    duplicates = sorted(set(baked).intersection(annotations or {}))
+    if duplicates:
+        raise UnsupportedKernel(
+            f"intj: options {duplicates} also named in annotations; give a "
+            "tl.constexpr parameter's value in one of them"
+        )
+    if baked:
         annotations = {
             **(annotations or {}),
-            **{n: Param(value=v) for n, v in baked_options.items()},
+            **{name: Param(value=value) for name, value in baked.items()},
         }
     resolved = resolve_annotations(kernel, annotations, option.spec_default)
     for p in kernel.params:
@@ -291,41 +300,49 @@ def _annotate(
             raise UnsupportedKernel(
                 f"intj: parameter {p.name!r} is {kind}; only positional parameters are supported"
             )
-    return resolved
 
-
-def _baked_options(
-    options: Mapping[str, Any], kernel: JitFunction, annotations: object
-) -> dict[str, Any]:
-    """Returns the `options` naming a tl.constexpr parameter, which bakes it.
-
-    As Triton's keyword call makes it, such a parameter's value is also that
-    compile option.  Whether the name is a compile option waits for the target.
-
-    Raises:
-        UnsupportedKernel: `annotations` names one of them too.
-    """
-    constexprs = {p.name for p in kernel.params if p.is_constexpr}
-    baked = {n: v for n, v in options.items() if n in constexprs}
-    # `_check_values` refused anything but a mapping or None
-    twice = sorted(set(baked) & set(cast("Mapping[str, object]", annotations or {})))
-    if twice:
+    if len(set(dynamic)) != len(dynamic):
         raise UnsupportedKernel(
-            f"intj: options {twice} also named in annotations; give a "
-            "tl.constexpr parameter's value in one of them"
+            f"intj: dynamic_options repeats a name: {list(dynamic)}"
         )
-    return baked
+    for name in dynamic:
+        if name.startswith("knobs."):
+            parts = name.split(".")
+            group = getattr(_imports.knobs, parts[1], None) if len(parts) == 3 else None
+            attr = (
+                type(group).__dict__.get(parts[2])
+                if isinstance(group, _imports.knobs.base_knobs)
+                else None
+            )
+            if not (
+                isinstance(attr, _imports.knobs.env_base)
+                or type(attr) in (bool, int, float, str)
+            ):
+                raise UnsupportedKernel(
+                    f"intj: unknown knob {name!r}; expected knobs.<group>.<name>, "
+                    "e.g. knobs.runtime.debug"
+                )
+        elif name in FORBIDDEN_OPTIONS:
+            raise UnsupportedKernel(f"intj: option {name!r} is not allowed")
+        elif name in KNOB_OVERWRITES:
+            raise UnsupportedKernel(
+                f"intj: dynamic option {name!r} is overwritten by "
+                f"{KNOB_OVERWRITES[name]!r}; declare that knob path instead"
+            )
+        elif name in kernel.arg_names and name not in constexprs:
+            raise UnsupportedKernel(
+                f"intj: dynamic option {name!r} is a runtime kernel parameter; "
+                "only a tl.constexpr parameter named like a compile option "
+                "can be one"
+            )
+    derived = {k.path: k.option for k in KNOBS}
+    both = sorted(n for n in dynamic if n in options or derived.get(n) in options)
+    if both:
+        raise UnsupportedKernel(
+            f"intj: {both} given both in options= and dynamic_options; "
+            "a value is fixed or per call, not both"
+        )
 
-
-def _mark_dynamic(
-    resolved: tuple[ResolvedParam, ...], dynamic: Sequence[str]
-) -> tuple[ResolvedParam, ...]:
-    """Marks the tl.constexpr parameters named in `dynamic`: passed as dynamic values.
-
-    Raises:
-        UnsupportedKernel: One is also baked, or annotated beyond `tl.constexpr`:
-            a dynamic value is keyed exactly and passed to Triton as given.
-    """
     marked: list[ResolvedParam] = []
     for p in resolved:
         a = p.annotation
@@ -341,7 +358,8 @@ def _mark_dynamic(
                 )
             p = dataclasses.replace(p, annotation=dataclasses.replace(a, dynamic=True))
         marked.append(p)
-    return tuple(marked)
+    base = tuple((name, value) for name, value in options.items() if name not in baked)
+    return tuple(marked), base, tuple(baked)
 
 
 def _grid(
@@ -417,65 +435,6 @@ def _warn(message: str, category: type[Warning]) -> None:
     while frame is not None and frame.f_code.co_filename.startswith(_PACKAGE):
         frame, level = frame.f_back, level + 1
     warnings.warn(message, category, stacklevel=level)
-
-
-def _check_dynamic(
-    dynamic: tuple[str, ...],
-    options: Mapping[str, Any],
-    kernel: JitFunction,
-) -> None:
-    """Refuses bad `dynamic_options` without touching a GPU.
-
-    Unknown compile-option names wait for the target, in
-    `render.module._build_module`.
-
-    Raises:
-        UnsupportedKernel: A repeated, unknown, forbidden or overwritten name,
-            a runtime parameter, or a name also in `options`.
-    """
-    _imports.ensure_triton_imported()
-    if len(set(dynamic)) != len(dynamic):
-        raise UnsupportedKernel(
-            f"intj: dynamic_options repeats a name: {list(dynamic)}"
-        )
-    for name in dynamic:
-        if name.startswith("knobs."):
-            parts = name.split(".")
-            group = getattr(_imports.knobs, parts[1], None) if len(parts) == 3 else None
-            attr = (
-                type(group).__dict__.get(parts[2])
-                if isinstance(group, _imports.knobs.base_knobs)
-                else None
-            )
-            if not (
-                isinstance(attr, _imports.knobs.env_base)
-                or type(attr) in (bool, int, float, str)
-            ):
-                raise UnsupportedKernel(
-                    f"intj: unknown knob {name!r}; expected knobs.<group>.<name>, "
-                    "e.g. knobs.runtime.debug"
-                )
-        elif name in FORBIDDEN_OPTIONS:
-            raise UnsupportedKernel(f"intj: option {name!r} is not allowed")
-        elif name in KNOB_OVERWRITES:
-            raise UnsupportedKernel(
-                f"intj: dynamic option {name!r} is overwritten by "
-                f"{KNOB_OVERWRITES[name]!r}; declare that knob path instead"
-            )
-        elif name in kernel.arg_names:
-            if not kernel.params[kernel.arg_names.index(name)].is_constexpr:
-                raise UnsupportedKernel(
-                    f"intj: dynamic option {name!r} is a runtime kernel parameter; "
-                    "only a tl.constexpr parameter named like a compile option "
-                    "can be one"
-                )
-    derived = {k.path: k.option for k in KNOBS}
-    both = sorted(n for n in dynamic if n in options or derived.get(n) in options)
-    if both:
-        raise UnsupportedKernel(
-            f"intj: {both} given both in options= and dynamic_options; "
-            "a value is fixed or per call, not both"
-        )
 
 
 def _check_kernel(
@@ -670,10 +629,10 @@ def _layout_fields(fields: tuple[tuple[int, CacheKeyField], ...]) -> _Placement:
     return _Placement(placed, device_offset, (offset + 7) // 8)
 
 
-def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]:
+def _call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]:
     """Numbers the parameters in the public call and gives each object one a memo.
 
-    Places no key field: `key_layout` does, once the whole key is known.
+    Places no key field: `_key_layout` does, once the whole key is known.
     """
     params: list[RenderParam] = []
     call_index = 0
@@ -695,7 +654,7 @@ def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]:
 
 
 @dataclasses.dataclass(frozen=True)
-class KeyLayout:
+class KernelSpecKayLayout:
     """The placement of every field in a launcher's spec key.
 
     Attributes:
@@ -711,10 +670,10 @@ class KeyLayout:
     dynamic: tuple[DynamicSlot, ...]
 
 
-def key_layout(
+def _key_layout(
     call: Sequence[RenderParam],
     dynamic: Sequence[str] = (),
-) -> KeyLayout:
+) -> KernelSpecKayLayout:
     """Places the key fields of `call` and of its dynamic values.
 
     A dynamic value is keyed by its exact value, and its memo follows the
@@ -756,4 +715,4 @@ def key_layout(
         )
         for j, name in enumerate(dynamic)
     )
-    return KeyLayout(params, placement.device_offset, placement.nwords, slots)
+    return KernelSpecKayLayout(params, placement.device_offset, placement.nwords, slots)

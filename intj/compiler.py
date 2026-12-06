@@ -219,7 +219,7 @@ class KernelCompiler:
             return_compiled=option.return_compiled,
             params=b.layout.params,
             baked_values={
-                p.index: p.baked for p in b.params if p.annotation.baked_value
+                p.index: p.baked for p in b.kernel_params if p.annotation.baked_value
             },
             dynamic=tuple(slot.name for slot in b.layout.dynamic),
         )

@@ -155,7 +155,7 @@ So I decide to reimplemen the above using C++.
 Some of the user facing features of triton `JitFunction` incurs launch overhead, which can be avoid if the user interface is changed. For example:
 
 - The AMDGPU `S` specialization bit uses tensor storage size by default.
-  `Param(spec={PTR_RANGE: RUNTIME})` uses Triton's method-first range check.
+  `Param(param_spec={PTR_RANGE: RUNTIME})` uses Triton's method-first range check.
 - Arbitrary Python grid functions cannot be compiled; `grid_py` calls them on
   every launch, while `grid_cpp` compiles a restricted annotated `def`.
 - Polimophic type.

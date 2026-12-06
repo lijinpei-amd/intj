@@ -281,9 +281,9 @@ def make_launcher(
             returning the grid. `grid_arg_num`, `grid_cpp` and `grid_py` are
             mutually exclusive.
         annotations: Parameter name -> `Param`: types, specialization facts
-            (`spec`), and baked values.
+            (`param_spec`), and baked values.
         spec_default: The behavior of every fact that neither Triton's
-            `do_not_specialize*`, a Triton type nor a `Param.spec` entry
+            `do_not_specialize*`, a Triton type nor a `Param.param_spec` entry
             decides: `RUNTIME` (the default) or `NEVER`.
         no_gpu: Decode and cache on the host without compiling or launching a
             GPU kernel.

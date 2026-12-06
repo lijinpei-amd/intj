@@ -23,7 +23,7 @@ from intj import (
 )
 from intj.annotation import UNSET, Fact, Spec, resolve_annotations
 from intj.errors import UnsupportedKernel
-from intj.render.plan import call_layout
+from intj.render.plan import _call_layout
 
 
 def kernel_from_source(tmp_path, source):
@@ -100,10 +100,10 @@ def test_public_annotation_names():
 
 
 def test_arg_is_an_immutable_keyword_only_value():
-    arg = Param(type=[tl.int64, tl.int32], spec={DIV16: ASSUME, ONE: NEVER})
-    same = Param(type=(tl.int64, tl.int32), spec={ONE: NEVER, DIV16: ASSUME})
+    arg = Param(type=[tl.int64, tl.int32], param_spec={DIV16: ASSUME, ONE: NEVER})
+    same = Param(type=(tl.int64, tl.int32), param_spec={ONE: NEVER, DIV16: ASSUME})
     assert arg.type == (tl.int64, tl.int32)
-    assert arg.spec == ((ONE, NEVER), (DIV16, ASSUME))
+    assert arg.param_spec == ((ONE, NEVER), (DIV16, ASSUME))
     assert arg == same and hash(arg) == hash(same)
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(arg, "value", 1)
@@ -116,8 +116,12 @@ def test_arg_is_an_immutable_keyword_only_value():
     [
         (lambda: Param(type=[]), ValueError, "type sequence must not be empty"),
         (lambda: Param(value=[1]), TypeError, "unhashable"),
-        (lambda: Param(spec=cast(Any, [DIV16])), TypeError, "spec must map"),
-        (lambda: Param(spec=cast(Any, None)), TypeError, "spec must map"),
+        (
+            lambda: Param(param_spec=cast(Any, [DIV16])),
+            TypeError,
+            "param_spec must map",
+        ),
+        (lambda: Param(param_spec=cast(Any, None)), TypeError, "param_spec must map"),
     ],
     ids=["empty-type", "unhashable", "list", "none"],
 )
@@ -135,8 +139,8 @@ def test_arg_spec_refuses_plain_strings_equal_to_members(spec):
     """A str-enum member equals its string, and hashes like it, but only members count."""
     assert DIV16 == "aligned_16" and hash(DIV16) == hash("aligned_16")
     assert ASSUME == "assume"
-    with pytest.raises(TypeError, match="spec must map Fact members"):
-        Param(spec=cast(Any, spec))
+    with pytest.raises(TypeError, match="param_spec must map Fact members"):
+        Param(param_spec=cast(Any, spec))
 
 
 @pytest.mark.parametrize(
@@ -150,7 +154,7 @@ def test_arg_spec_refuses_plain_strings_equal_to_members(spec):
 def test_a_fact_for_the_other_kind_is_refused(tmp_path, params, fact, kind):
     kernel = kernel_with_params(tmp_path, params)
     with pytest.raises(ValueError, match=rf"{fact.name} applies to {kind} parameters"):
-        _check(kernel, annotations={"x": Param(spec={fact: ASSUME})})
+        _check(kernel, annotations={"x": Param(param_spec={fact: ASSUME})})
 
 
 def test_arg_type_declares_a_runtime_type_or_allowlist(tmp_path):
@@ -222,7 +226,11 @@ def test_spec_entries_set_their_facts_and_the_default_fills_the_rest(tmp_path):
     x, n = (
         r.annotation
         for r in resolve_annotations(
-            kernel, {"x": Param(spec={DIV16: ASSUME}), "n": Param(spec={ONE: NEVER})}
+            kernel,
+            {
+                "x": Param(param_spec={DIV16: ASSUME}),
+                "n": Param(param_spec={ONE: NEVER}),
+            },
         )
     )
     assert _modes(x) == (RUNTIME, ASSUME, RUNTIME)
@@ -232,9 +240,9 @@ def test_spec_entries_set_their_facts_and_the_default_fills_the_rest(tmp_path):
 def test_explicit_runtime_entries_are_the_default(tmp_path):
     kernel = kernel_with_params(tmp_path, "x")
     every = {ONE: RUNTIME, DIV16: RUNTIME, RANGE32: RUNTIME}
-    assert resolve_annotations(kernel, {"x": Param(spec=every)}) == resolve_annotations(
-        kernel, None
-    )
+    assert resolve_annotations(
+        kernel, {"x": Param(param_spec=every)}
+    ) == resolve_annotations(kernel, None)
 
 
 def test_arg_value_bakes_runtime_and_constexpr_parameters(tmp_path):
@@ -249,7 +257,7 @@ def test_arg_value_bakes_runtime_and_constexpr_parameters(tmp_path):
     # holds no RANGE32
     assert _modes(n.annotation) == (NEVER, ASSUME, NEVER)
     assert (block.baked, block.annotation.baked_value) == (128, ("int", "128"))
-    assert [p.call_index for p in call_layout(resolved)] == [0, None, None]
+    assert [p.call_index for p in _call_layout(resolved)] == [0, None, None]
 
 
 @pytest.mark.parametrize(
@@ -264,7 +272,7 @@ def test_arg_value_bakes_runtime_and_constexpr_parameters(tmp_path):
 )
 def test_range_facts_resolve_one_measurement(tmp_path, spec, default, expected):
     kernel = kernel_with_params(tmp_path, "x")
-    (x,) = resolve_annotations(kernel, {"x": Param(spec=spec)}, default)
+    (x,) = resolve_annotations(kernel, {"x": Param(param_spec=spec)}, default)
     assert (x.annotation.pointer_range_32, x.annotation.ptr_range) == expected
 
 
@@ -275,7 +283,7 @@ def test_power_of_two_or_zero_selects_the_constexpr_payload_width(
     from intj.render.plan import _cache_key_fields
 
     kernel = kernel_with_params(tmp_path, "N: tl.constexpr")
-    annotations = {"N": Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: mode})}
+    annotations = {"N": Param(type=tl.int64, param_spec={POWER_OF_TWO_OR_ZERO: mode})}
     (n,) = resolve_annotations(kernel, annotations)
     assert n.annotation.power_of_two_or_zero is (mode is ASSUME)
     assert [(f.kind, f.width) for f in _cache_key_fields(n.annotation)] == [
@@ -293,7 +301,7 @@ def test_spec_default_never_fixes_every_open_fact(tmp_path):
         r.annotation
         for r in resolve_annotations(
             kernel,
-            {"n": Param(spec={DIV16: RUNTIME}), "f": Param(type=tl.float32)},
+            {"n": Param(param_spec={DIV16: RUNTIME}), "f": Param(type=tl.float32)},
             Spec.NEVER,
         )
     )
@@ -329,9 +337,9 @@ def test_spec_default_must_be_runtime_or_never(tmp_path):
 )
 def test_a_never_entry_agrees_with_do_not_specialize(tmp_path, decorator, spec):
     kernel = kernel_with_params(tmp_path, "x", f"@triton.jit({decorator})")
-    assert resolve_annotations(kernel, {"x": Param(spec=spec)}) == resolve_annotations(
-        kernel, None
-    )
+    assert resolve_annotations(
+        kernel, {"x": Param(param_spec=spec)}
+    ) == resolve_annotations(kernel, None)
 
 
 @pytest.mark.parametrize("behavior", [RUNTIME, ASSUME])
@@ -351,14 +359,16 @@ def test_do_not_specialize_refuses_a_runtime_or_assume_entry(
     kernel = kernel_with_params(tmp_path, "x", f"@triton.jit({decorator})")
     flag = decorator.split("=")[0]
     with pytest.raises(ValueError, match=rf"{flag} fixes {fact.name} at NEVER"):
-        _check(kernel, annotations={"x": Param(spec={fact: behavior})})
+        _check(kernel, annotations={"x": Param(param_spec={fact: behavior})})
 
 
 def test_do_not_specialize_on_alignment_leaves_one_and_range32_open(tmp_path):
     kernel = kernel_with_params(
         tmp_path, "x", "@triton.jit(do_not_specialize_on_alignment=['x'])"
     )
-    (x,) = resolve_annotations(kernel, {"x": Param(spec={ONE: ASSUME, RANGE32: NEVER})})
+    (x,) = resolve_annotations(
+        kernel, {"x": Param(param_spec={ONE: ASSUME, RANGE32: NEVER})}
+    )
     assert _modes(x.annotation) == (ASSUME, NEVER, NEVER)
 
 
@@ -372,7 +382,7 @@ def test_do_not_specialize_by_index_refuses_as_by_name(tmp_path, names):
         ValueError,
         match=r"parameter 'n': do_not_specialize fixes DIV16 at NEVER; RUNTIME is refused",
     ):
-        _check(kernel, annotations={"n": Param(spec={DIV16: RUNTIME})})
+        _check(kernel, annotations={"n": Param(param_spec={DIV16: RUNTIME})})
     x, n = resolve_annotations(kernel, None)
     assert _modes(x.annotation) == (RUNTIME, RUNTIME, RUNTIME)
     assert _modes(n.annotation) == (NEVER, NEVER, NEVER)
@@ -393,8 +403,10 @@ def test_arg_type_on_a_triton_typed_parameter_is_refused(tmp_path, params):
 def test_triton_typed_integer_refuses_one_other_than_never(tmp_path, params, behavior):
     kernel = kernel_with_params(tmp_path, params)
     with pytest.raises(ValueError, match=r"Triton type \w+ fixes ONE at NEVER"):
-        _check(kernel, annotations={"x": Param(spec={ONE: behavior})})
-    (x,) = resolve_annotations(kernel, {"x": Param(spec={ONE: NEVER, DIV16: ASSUME})})
+        _check(kernel, annotations={"x": Param(param_spec={ONE: behavior})})
+    (x,) = resolve_annotations(
+        kernel, {"x": Param(param_spec={ONE: NEVER, DIV16: ASSUME})}
+    )
     assert _modes(x.annotation) == (NEVER, ASSUME, NEVER)
     assert x.annotation.triton_typed
 
@@ -402,16 +414,16 @@ def test_triton_typed_integer_refuses_one_other_than_never(tmp_path, params, beh
 @pytest.mark.parametrize(
     "params,arg",
     [
-        ("x", Param(type=tl.float32, spec={DIV16: NEVER})),
-        ("x", Param(type=tl.int32, spec={RANGE32: NEVER})),
-        ("x", Param(type=intj.INT_TYPES, spec={RANGE32: ASSUME})),
-        ("x", Param(type=tl.pointer_type(tl.float32), spec={ONE: NEVER})),
-        ("x", Param(type=None, spec={ONE: ASSUME})),
-        ("x", Param(type=tl.int1, spec={DIV16: RUNTIME})),
-        ("x: float", Param(spec={DIV16: NEVER})),
-        ("x: bool", Param(spec={ONE: NEVER})),
-        ("x: tl.pointer_type(tl.float32)", Param(spec={ONE: NEVER})),
-        ("x", Param(value=1.5, spec={DIV16: NEVER})),
+        ("x", Param(type=tl.float32, param_spec={DIV16: NEVER})),
+        ("x", Param(type=tl.int32, param_spec={RANGE32: NEVER})),
+        ("x", Param(type=intj.INT_TYPES, param_spec={RANGE32: ASSUME})),
+        ("x", Param(type=tl.pointer_type(tl.float32), param_spec={ONE: NEVER})),
+        ("x", Param(type=None, param_spec={ONE: ASSUME})),
+        ("x", Param(type=tl.int1, param_spec={DIV16: RUNTIME})),
+        ("x: float", Param(param_spec={DIV16: NEVER})),
+        ("x: bool", Param(param_spec={ONE: NEVER})),
+        ("x: tl.pointer_type(tl.float32)", Param(param_spec={ONE: NEVER})),
+        ("x", Param(value=1.5, param_spec={DIV16: NEVER})),
     ],
 )
 def test_a_fact_listed_for_a_type_it_does_not_apply_to_is_refused(
@@ -427,7 +439,7 @@ def test_an_untyped_or_mixed_parameter_may_list_any_fact(tmp_path):
     every = {ONE: NEVER, DIV16: ASSUME, RANGE32: NEVER}
     mixed = (tl.int32, tl.pointer_type(tl.float32))
     x, y = resolve_annotations(
-        kernel, {"x": Param(spec=every), "y": Param(type=mixed, spec=every)}
+        kernel, {"x": Param(param_spec=every), "y": Param(type=mixed, param_spec=every)}
     )
     assert _modes(x.annotation) == _modes(y.annotation) == (NEVER, ASSUME, NEVER)
 
@@ -778,7 +790,7 @@ def test_verify_annotation_checks_an_assumed_fact(tmp_path):
     kernel = kernel_with_params(tmp_path, "x")
     launch = intj.make_launcher(
         kernel,
-        annotations={"x": Param(type=tl.int32, spec={DIV16: ASSUME})},
+        annotations={"x": Param(type=tl.int32, param_spec={DIV16: ASSUME})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -855,7 +867,7 @@ def test_assumptions_and_types_sort(tmp_path):
     kernel = kernel_with_params(tmp_path, "x")
     types = [tl.pointer_type(tl.float32), None, tl.pointer_type(tl.int32)]
     annotation = resolve_annotations(
-        kernel, {"x": Param(type=types, spec={RANGE32: ASSUME, DIV16: ASSUME})}
+        kernel, {"x": Param(type=types, param_spec={RANGE32: ASSUME, DIV16: ASSUME})}
     )[0].annotation
     assert annotation.types == (None, "*fp32", "*i32")
     assert _modes(annotation) == (NEVER, ASSUME, ASSUME)  # no type holds ONE
@@ -872,7 +884,7 @@ def test_equivalent_inputs_have_one_canonical_form(tmp_path):
                     tl.pointer_type(tl.int32),
                     tl.pointer_type(tl.float64),
                 ],
-                spec={DIV16: ASSUME, RANGE32: ASSUME},
+                param_spec={DIV16: ASSUME, RANGE32: ASSUME},
             )
         },
     )
@@ -881,7 +893,7 @@ def test_equivalent_inputs_have_one_canonical_form(tmp_path):
         {
             "x": Param(
                 type=[tl.pointer_type(tl.int32), tl.pointer_type(tl.float64)],
-                spec={RANGE32: ASSUME, DIV16: ASSUME},
+                param_spec={RANGE32: ASSUME, DIV16: ASSUME},
             )
         },
     )
@@ -912,39 +924,45 @@ def test_canonical_baked_values_preserve_python_kind_and_bits(tmp_path):
     [
         ("x", Param(type=tl.float16), "unsupported"),
         ("x: tl.constexpr", Param(type=tl.float32), "unsupported"),
-        ("x", Param(type=None, spec={ONE: ASSUME}), "ONE does not apply"),
+        ("x", Param(type=None, param_spec={ONE: ASSUME}), "ONE does not apply"),
         (
             "x",
-            Param(type=tl.int32, spec={ONE: ASSUME, DIV16: ASSUME}),
+            Param(type=tl.int32, param_spec={ONE: ASSUME, DIV16: ASSUME}),
             "impossible i32",
         ),
         ("x", Param(value=object()), "baked values"),
         ("x", Param(type=tl.pointer_type(tl.int32), value=0), "pointer"),
         (
             "x: tl.constexpr",
-            Param(type=[tl.int32, tl.float64], spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+            Param(
+                type=[tl.int32, tl.float64], param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}
+            ),
             "power_of_two_or_zero",
         ),
         (
             "x",
-            Param(type=tl.int32, spec={PTR_RANGE: RUNTIME}),
+            Param(type=tl.int32, param_spec={PTR_RANGE: RUNTIME}),
             "PTR_RANGE does not apply",
         ),
         (
             "x",
-            Param(spec={RANGE32: RUNTIME, PTR_RANGE: ASSUME}),
+            Param(param_spec={RANGE32: RUNTIME, PTR_RANGE: ASSUME}),
             "choose either RANGE32 or PTR_RANGE",
         ),
-        ("x", Param(value=16, spec={PTR_RANGE: RUNTIME}), "PTR_RANGE does not apply"),
+        (
+            "x",
+            Param(value=16, param_spec={PTR_RANGE: RUNTIME}),
+            "PTR_RANGE does not apply",
+        ),
         pytest.param(
             "x",
-            Param(value=16, spec={ONE: ASSUME, PTR_RANGE: RUNTIME}),
+            Param(value=16, param_spec={ONE: ASSUME, PTR_RANGE: RUNTIME}),
             "PTR_RANGE does not apply",
             id="spec-before-baked-value",
         ),
         (
             "x: tl.constexpr",
-            Param(spec={POWER_OF_TWO_OR_ZERO: RUNTIME}),
+            Param(param_spec={POWER_OF_TWO_OR_ZERO: RUNTIME}),
             "requires ASSUME or NEVER",
         ),
     ],
@@ -961,7 +979,9 @@ def test_baked_values_resolve_exact_types_and_reject_bad_facts(tmp_path):
         kernel,
         {
             "x": Param(
-                type=[tl.int64, tl.int32], value=17, spec={ONE: NEVER, DIV16: NEVER}
+                type=[tl.int64, tl.int32],
+                value=17,
+                param_spec={ONE: NEVER, DIV16: NEVER},
             ),
             "y": Param(type=tl.int64, value=17),
         },
@@ -970,7 +990,7 @@ def test_baked_values_resolve_exact_types_and_reject_bad_facts(tmp_path):
     assert (y.annotation.types, y.annotation.baked_value) == (("i64",), ("int", "17"))
     with pytest.raises(ValueError, match="violates aligned_16"):
         resolve_annotations(
-            kernel, {"x": Param(type=tl.int32, value=17, spec={DIV16: ASSUME})}
+            kernel, {"x": Param(type=tl.int32, value=17, param_spec={DIV16: ASSUME})}
         )
 
 
@@ -1026,9 +1046,9 @@ def test_baked_ints_resolve_runtime_facts_from_their_value(
     tmp_path, params, decorator, spec, value, expected
 ):
     kernel = kernel_with_params(tmp_path, params, f"@triton.jit({decorator})")
-    annotation = resolve_annotations(kernel, {"x": Param(value=value, spec=spec)})[
-        0
-    ].annotation
+    annotation = resolve_annotations(
+        kernel, {"x": Param(value=value, param_spec=spec)}
+    )[0].annotation
     types, equal_to_one, aligned_16 = expected
     assert (annotation.types, annotation.equal_to_one, annotation.aligned_16) == (
         types,
@@ -1062,7 +1082,7 @@ def test_baked_float_beyond_a_declared_fp32_is_refused(tmp_path):
 def test_baked_ints_refuse_facts_their_value_breaks(tmp_path, spec, value, match):
     kernel = kernel_with_params(tmp_path, "x")
     with pytest.raises(ValueError, match=match):
-        resolve_annotations(kernel, {"x": Param(value=value, spec=spec)})
+        resolve_annotations(kernel, {"x": Param(value=value, param_spec=spec)})
 
 
 @pytest.mark.parametrize(
@@ -1086,7 +1106,7 @@ def test_fixed_facts_add_no_key_bytes(tmp_path, ty, fixed, assumed):
     kernel = kernel_with_params(tmp_path, "x")
 
     def key_fields(spec):
-        resolved = resolve_annotations(kernel, {"x": Param(type=ty, spec=spec)})
+        resolved = resolve_annotations(kernel, {"x": Param(type=ty, param_spec=spec)})
         return _cache_key_fields(resolved[0].annotation)
 
     assert key_fields(fixed) == ()
@@ -1140,7 +1160,7 @@ def test_layout_key_fields_are_grouped_by_descending_alignment(
 
 
 def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path):
-    from intj.render.plan import call_layout, key_layout
+    from intj.render.plan import _call_layout, _key_layout
 
     kernel = kernel_with_params(
         tmp_path,
@@ -1151,13 +1171,15 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
         kernel,
         {
             "typed": Param(type=[tl.int16, tl.int32]),
-            "power": Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+            "power": Param(type=tl.int64, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
             "nothing": Param(type=None),
-            "fixed": Param(spec={DIV16: NEVER}),
-            "baked": Param(type=tl.int32, value=4, spec={ONE: NEVER, DIV16: NEVER}),
+            "fixed": Param(param_spec={DIV16: NEVER}),
+            "baked": Param(
+                type=tl.int32, value=4, param_spec={ONE: NEVER, DIV16: NEVER}
+            ),
         },
     )
-    layout = key_layout(call_layout(resolved))
+    layout = _key_layout(_call_layout(resolved))
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
     fields = [tuple((f.kind, f.width, f.offset) for f in p.key_fields) for p in params]
     assert fields == [
@@ -1195,13 +1217,14 @@ def test_compiler_input_applies_fixed_and_automatic_fields(monkeypatch, tmp_path
         kernel,
         {
             "x": Param(
-                type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME, RANGE32: ASSUME}
+                type=tl.pointer_type(tl.float32),
+                param_spec={DIV16: ASSUME, RANGE32: ASSUME},
             ),
-            "n": Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            "n": Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}),
             "BLOCK": Param(type=tl.int32),
         },
     )
-    params = call_layout(resolved)
+    params = _call_layout(resolved)
     monkeypatch.setattr(
         "intj.compiler._triton_specialize",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
@@ -1230,7 +1253,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ("x", Param(), 1, ("constexpr", 1), "constexpr", ("int", "1"), ()),
         (
             "x",
-            Param(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            Param(param_spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
             1,
             ("i32", None),
             "i32",
@@ -1239,7 +1262,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}),
             1,
             None,
             "i32",
@@ -1249,7 +1272,8 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         (
             "x",
             Param(
-                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+                type=tl.pointer_type(tl.float32),
+                param_spec={DIV16: NEVER, RANGE32: NEVER},
             ),
             None,
             None,
@@ -1260,7 +1284,8 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         (
             "x",
             Param(
-                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+                type=tl.pointer_type(tl.float32),
+                param_spec={DIV16: NEVER, RANGE32: NEVER},
             ),
             0,
             None,
@@ -1271,7 +1296,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ("x", Param(type=tl.float64), 1.25, None, "fp64", (), ()),
         (
             "x",
-            Param(type=(tl.int32, tl.int64), spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=(tl.int32, tl.int64), param_spec={ONE: NEVER, DIV16: NEVER}),
             2**31,
             ("i64", None),
             "i64",
@@ -1289,7 +1314,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Param(type=tl.int32, spec={ONE: ASSUME}),
+            Param(type=tl.int32, param_spec={ONE: ASSUME}),
             7,
             None,
             "constexpr",
@@ -1298,7 +1323,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x",
-            Param(type=tl.int32, spec={DIV16: ASSUME}),
+            Param(type=tl.int32, param_spec={DIV16: ASSUME}),
             16,
             ("i32", "D"),
             "i32",
@@ -1326,7 +1351,7 @@ def test_global_pointer_annotation_accepts_both_triton_address_space_abis():
         ),
         (
             "x: tl.constexpr",
-            Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+            Param(type=tl.int64, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
             -(2**32),
             None,
             "constexpr",
@@ -1358,7 +1383,7 @@ def test_compiler_input_canonical_overrides(
     from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, params)
-    params_ = call_layout(resolve_annotations(kernel, {"x": annotation}))
+    params_ = _call_layout(resolve_annotations(kernel, {"x": annotation}))
 
     def specialize(value, **kwargs):
         assert inferred is not None, "fixed input was specialized"
@@ -1369,7 +1394,7 @@ def test_compiler_input_canonical_overrides(
     assert source.signature == (("x", signature),)
     assert source.constants == ((((0,), constant),) if constant else ())
     assert source.attrs == ((((0,), attrs),) if attrs else ())
-    if annotation != Param(type=tl.int32, spec={ONE: ASSUME}) and constant:
+    if annotation != Param(type=tl.int32, param_spec={ONE: ASSUME}) and constant:
         assert source.ast_source(kernel).constants[(0,)] is value
 
 
@@ -1381,13 +1406,13 @@ def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_p
     resolved = resolve_annotations(
         kernel,
         {
-            "a": Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+            "a": Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}),
             "b": Param(value=original),
             "c": Param(type=tl.float64, value=2.5),
             "d": Param(type=tl.int16),
         },
     )
-    params = call_layout(resolved)
+    params = _call_layout(resolved)
     monkeypatch.setattr(
         "intj.compiler._triton_specialize",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
@@ -1416,7 +1441,7 @@ def test_compiler_input_compares_tagged_constants_not_python_equality(tmp_path):
     from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, "x: tl.constexpr")
-    params = call_layout(resolve_annotations(kernel, None))
+    params = _call_layout(resolve_annotations(kernel, None))
     values = (None, False, 0, 0.0, -0.0, float("nan"), float("nan"))
     sources = [
         compiler_input(kernel, params, (value,), CompilerBackendStub())

@@ -325,7 +325,8 @@ def test_grid_cpp_reuses_baked_value_and_prepends_extra():
         no_gpu=True,
         annotations={
             "out": Param(
-                type=tl.pointer_type(tl.int32), spec={DIV16: NEVER, RANGE32: NEVER}
+                type=tl.pointer_type(tl.int32),
+                param_spec={DIV16: NEVER, RANGE32: NEVER},
             ),
             "X": Param(value=3),
         },

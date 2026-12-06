@@ -225,16 +225,16 @@ def main(iters=20000, batches=7, no_gpu=False):
     sync = (lambda: None) if no_gpu else torch.cuda.synchronize
     pointer = tl.pointer_type(tl.float32)
     fixed: dict[str, Param] = {
-        name: Param(type=pointer, spec={DIV16: ASSUME, RANGE32: ASSUME})
+        name: Param(type=pointer, param_spec={DIV16: ASSUME, RANGE32: ASSUME})
         for name in ("x", "y", "o")
     }
     fixed.update(
-        n=Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+        n=Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}),
         a=Param(type=tl.float32),  # a float holds no fact: NEVER already
         BLOCK=Param(type=tl.int32),
     )
     reduced: dict[str, Param] = {
-        name: Param(type=pointer, spec={DIV16: NEVER, RANGE32: NEVER})
+        name: Param(type=pointer, param_spec={DIV16: NEVER, RANGE32: NEVER})
         for name in ("x", "y", "o")
     }
     reduced.update(n=fixed["n"], a=fixed["a"], BLOCK=fixed["BLOCK"])
@@ -281,7 +281,7 @@ def main(iters=20000, batches=7, no_gpu=False):
         "baked",
         {
             **fixed,
-            "n": Param(type=tl.int32, value=n, spec={ONE: NEVER, DIV16: NEVER}),
+            "n": Param(type=tl.int32, value=n, param_spec={ONE: NEVER, DIV16: NEVER}),
             "BLOCK": Param(type=tl.int32, value=128),
         },
         baked_n=True,

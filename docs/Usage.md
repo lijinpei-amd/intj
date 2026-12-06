@@ -325,8 +325,8 @@ make_launcher(
     kernel,
     spec_default=RUNTIME,
     annotations={
-        "x": Param(type=tl.pointer_type(tl.float16), spec={DIV16: ASSUME, PTR_RANGE: RUNTIME}),
-        "n": Param(spec={ONE: NEVER}),
+        "x": Param(type=tl.pointer_type(tl.float16), param_spec={DIV16: ASSUME, PTR_RANGE: RUNTIME}),
+        "n": Param(param_spec={ONE: NEVER}),
         "BLOCK": Param(value=128),
     },
 )
@@ -383,7 +383,7 @@ kind. A fact that applies to the other kind raises `ValueError` at `check()`.
 | field | of | meaning |
 |---|---|---|
 | `type` | both | one dtype, or a tuple allowlist such as `INT_TYPES` (`tl.int32`, `tl.int64`, `tl.uint64`) or `FLOAT_TYPES` (`tl.float32`). Omitted keeps Triton's inference. On a runtime parameter it checks the inferred type; on a constexpr it picks the narrowest type that fits, then the name. Neither converts the value. Refused on a Triton-typed parameter. |
-| `spec` | both | a mapping from [specialization facts](#specialization-facts) to their modes |
+| `param_spec` | both | a mapping from [specialization facts](#specialization-facts) to their modes |
 | `value` | both | bakes the value into the module and removes the parameter from the call |
 
 ### Types
@@ -429,7 +429,7 @@ dtype, `None` or a non-negative int address; a signed integer takes what has
 kernel computes, so:
 
 - `Param(type=...)` raises `ValueError` at `check()`.
-- `ONE` is `NEVER`; a `spec` entry setting it to `RUNTIME` or `ASSUME`
+- `ONE` is `NEVER`; a `param_spec` entry setting it to `RUNTIME` or `ASSUME`
   raises `ValueError`. Triton never folds a typed 1: folded, `n` would become
   a constant Triton types as `int32`, so `tl.program_id(0) * n` would compute
   in 32 bits.
@@ -460,9 +460,9 @@ The resolver applies the runtime modes in this order:
 
 1. Triton's `do_not_specialize` fixes all runtime facts at `NEVER`,
    `do_not_specialize_on_alignment` fixes `DIV16`, and a Triton type fixes
-   `ONE`. A `spec` entry setting a fixed fact to `RUNTIME` or `ASSUME` raises
+   `ONE`. A `param_spec` entry setting a fixed fact to `RUNTIME` or `ASSUME` raises
    `ValueError` at `check()`; `NEVER` agrees.
-2. Otherwise, the fact's `spec` entry.
+2. Otherwise, the fact's `param_spec` entry.
 3. Otherwise, `ONE`, `DIV16`, and `RANGE32` use `spec_default`, which is
    `RUNTIME` by default and also accepts `NEVER`. `ASSUME`
    raises `ValueError` at `check()`: it would compile every integer as the
@@ -482,21 +482,21 @@ passed one.
 @triton.jit(do_not_specialize_on_alignment=["x"])
 def k(x, n): ...
 
-make_launcher(k, annotations={"x": Param(spec={RANGE32: ASSUME})})  # DIV16 stays NEVER
-make_launcher(k, annotations={"x": Param(spec={DIV16: NEVER})})     # fine: agrees
-make_launcher(k, annotations={"x": Param(spec={DIV16: ASSUME})})    # ValueError at check()
+make_launcher(k, annotations={"x": Param(param_spec={RANGE32: ASSUME})})  # DIV16 stays NEVER
+make_launcher(k, annotations={"x": Param(param_spec={DIV16: NEVER})})     # fine: agrees
+make_launcher(k, annotations={"x": Param(param_spec={DIV16: ASSUME})})    # ValueError at check()
 make_launcher(k, spec_default=NEVER)                              # nothing keyed, nothing compiled in
 ```
 
-On an aligned typed pointer, `spec={RANGE32: ASSUME}` still compiles
+On an aligned typed pointer, `param_spec={RANGE32: ASSUME}` still compiles
 `tt.divisibility = 16`, because its `DIV16` is `RUNTIME`. Add `DIV16: NEVER`
 to get what a hand-written `ASTSource` attrs entry states; the pointer's
 `ONE` is `NEVER` already.
 
 ### Pointer range
 
-`Param(spec={RANGE32: RUNTIME})` measures the tensor's storage size directly.
-`Param(spec={PTR_RANGE: RUNTIME})` checks for `ptr_range()` and uses its
+`Param(param_spec={RANGE32: RUNTIME})` measures the tensor's storage size directly.
+`Param(param_spec={PTR_RANGE: RUNTIME})` checks for `ptr_range()` and uses its
 result when available. Storage size is the fallback. The method path uses
 one or two Python attribute lookups per tensor, so `PTR_RANGE` is opt-in.
 
@@ -512,7 +512,7 @@ for verifying the assumption.
 
 ### Compact integer constexpr keys
 
-`Param(spec={POWER_OF_TWO_OR_ZERO: ASSUME})` promises an integer constexpr
+`Param(param_spec={POWER_OF_TWO_OR_ZERO: ASSUME})` promises an integer constexpr
 whose value is zero or `±2**k`. A passed value uses one key byte. Zero is `0`,
 `2**k` is `k+1`, and `-2**k` is `0x80 | (k+1)`. INTJ checks baked values at
 build time and checks passed values with `verify_annotation=True`.

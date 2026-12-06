@@ -121,7 +121,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
     "annotation,groups,field",
     [
         pytest.param(
-            Param(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
+            Param(param_spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}),
             ((2, 3), (2**31, 2**31 + 1), (2**63, 2**63 + 1)),
             "signature",
             id="ordinary-descriptor",
@@ -157,7 +157,9 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
             for width in (8, 16, 32, 64)
         ],
         pytest.param(
-            _OnConstexpr(Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: ASSUME})),
+            _OnConstexpr(
+                Param(type=tl.int64, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME})
+            ),
             ((0, 0), (1, 1), (-1, -1), (2, 2)),
             "constants",
             id="power-payload",
@@ -256,11 +258,18 @@ def _attrs_for_backend(attrs, no_gpu):
 @pytest.mark.parametrize(
     "annotation,values,signature,constants,attrs",
     [
-        (Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), (7, 9), "i32", (), ()),
+        (
+            Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}),
+            (7, 9),
+            "i32",
+            (),
+            (),
+        ),
         (Param(type=tl.float64), (1.25, 2.5), "fp64", (), ()),
         (
             Param(
-                type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME, RANGE32: ASSUME}
+                type=tl.pointer_type(tl.float32),
+                param_spec={DIV16: ASSUME, RANGE32: ASSUME},
             ),
             (None, 0),
             "*fp32",
@@ -322,7 +331,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     import importlib.util
 
     from intj.annotation import resolve_annotations
-    from intj.render.plan import call_layout, key_layout
+    from intj.render.plan import _call_layout, _key_layout
 
     names = [f"p{i}" for i in range(nparams)]
     cxnames = [f"C{i}" for i in range(nconstexpr)]
@@ -337,7 +346,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    layout = key_layout(call_layout(resolve_annotations(module.k, None)))
+    layout = _key_layout(_call_layout(resolve_annotations(module.k, None)))
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
 
     assert [p.name for p in params] == names + cxnames

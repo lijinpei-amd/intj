@@ -139,14 +139,14 @@ def test_template_backend_branches_compile(
 ):
     from intj.annotation import resolve_annotations
     from intj.backend import BACKENDS, HOST
-    from intj.render.plan import call_layout, key_layout
+    from intj.render.plan import _call_layout, _key_layout
 
     backend = BACKENDS.get(backend_name, HOST)
-    layout = key_layout(
-        call_layout(
+    layout = _key_layout(
+        _call_layout(
             resolve_annotations(
                 device_kernel,
-                {"x": Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER})},
+                {"x": Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER})},
             )
         )
     )
@@ -232,23 +232,35 @@ def test_signature_control_names_avoid_kernel_names(
     [
         (
             "x",
-            Param(type=tl.int8, spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=tl.int8, param_spec={ONE: NEVER, DIV16: NEVER}),
             True,
             TypeError,
             "type",
         ),
         (
             "x",
-            Param(type=tl.int8, spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=tl.int8, param_spec={ONE: NEVER, DIV16: NEVER}),
             128,
             OverflowError,
             "range",
         ),
-        ("x", Param(type=tl.int32, spec={ONE: ASSUME}), 2, ValueError, "equal_to_one"),
-        ("x", Param(type=tl.int32, spec={DIV16: ASSUME}), 17, ValueError, "aligned_16"),
+        (
+            "x",
+            Param(type=tl.int32, param_spec={ONE: ASSUME}),
+            2,
+            ValueError,
+            "equal_to_one",
+        ),
+        (
+            "x",
+            Param(type=tl.int32, param_spec={DIV16: ASSUME}),
+            17,
+            ValueError,
+            "aligned_16",
+        ),
         (
             "x: triton.language.constexpr",
-            Param(type=tl.int8, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+            Param(type=tl.int8, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
             3,
             ValueError,
             "power_of_two_or_zero",
@@ -284,14 +296,14 @@ def test_checked_failures_precede_cold_and_hot_lookup(
     [
         (
             "x",
-            Param(type=tl.int8, value=128, spec={ONE: NEVER, DIV16: NEVER}),
+            Param(type=tl.int8, value=128, param_spec={ONE: NEVER, DIV16: NEVER}),
             "fit type",
         ),
-        ("x", Param(type=tl.int32, spec={ONE: ASSUME}, value=2), "equal_to_one"),
-        ("x", Param(type=tl.int32, spec={DIV16: ASSUME}, value=17), "aligned_16"),
+        ("x", Param(type=tl.int32, param_spec={ONE: ASSUME}, value=2), "equal_to_one"),
+        ("x", Param(type=tl.int32, param_spec={DIV16: ASSUME}, value=17), "aligned_16"),
         (
             "x: triton.language.constexpr",
-            Param(type=tl.int8, value=3, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+            Param(type=tl.int8, value=3, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
             "power of two",
         ),
     ],
@@ -319,7 +331,8 @@ def test_hot_fastcall_creates_no_python_frame(pointer_kernel):
         pointer_kernel,
         annotations={
             "x": Param(
-                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+                type=tl.pointer_type(tl.float32),
+                param_spec={DIV16: NEVER, RANGE32: NEVER},
             )
         },
         no_gpu=True,
@@ -356,7 +369,9 @@ def test_power_of_two_or_zero_encoding(power_kernel, value, encoded):
     launch = make_launcher(
         power_kernel,
         annotations={
-            "N": Param(type=(tl.int64, tl.uint64), spec={POWER_OF_TWO_OR_ZERO: ASSUME})
+            "N": Param(
+                type=(tl.int64, tl.uint64), param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}
+            )
         },
         verify_annotation=True,
         no_gpu=True,
@@ -370,8 +385,8 @@ def test_power_of_two_or_zero_encoding(power_kernel, value, encoded):
 @pytest.mark.parametrize(
     "annotation",
     [
-        Param(spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
-        Param(type=(tl.int64, tl.uint64), spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+        Param(param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+        Param(type=(tl.int64, tl.uint64), param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
     ],
 )
 def test_power_of_two_full_signed_domain(power_kernel, annotation):
@@ -617,7 +632,7 @@ def test_constexpr_rejects_lower_precision_float_types(power_kernel, name):
 def test_power_of_two_checked_before_cache_lookup(power_kernel, dtype, bad):
     launch = make_launcher(
         power_kernel,
-        annotations={"N": Param(type=dtype, spec={POWER_OF_TWO_OR_ZERO: ASSUME})},
+        annotations={"N": Param(type=dtype, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -632,7 +647,9 @@ def test_power_of_two_checked_before_cache_lookup(power_kernel, dtype, bad):
 def test_power_of_two_unchecked_can_alias_but_keeps_structural_checks(power_kernel):
     launch = make_launcher(
         power_kernel,
-        annotations={"N": Param(type=tl.int8, spec={POWER_OF_TWO_OR_ZERO: ASSUME})},
+        annotations={
+            "N": Param(type=tl.int8, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME})
+        },
         no_gpu=True,
     )
     module = module_of(launch)
@@ -652,9 +669,9 @@ def test_power_of_two_unchecked_can_alias_but_keeps_structural_checks(power_kern
         Param(value=-(2**63) - 1),
         Param(type=tl.int8, value=128),
         Param(type=tl.uint8, value=-1),
-        Param(type=tl.int8, value=3, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
-        Param(value=True, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
-        Param(value=2**64, spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+        Param(type=tl.int8, value=3, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+        Param(value=True, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
+        Param(value=2**64, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME}),
     ],
 )
 def test_baked_constexpr_invalid_at_creation(power_kernel, annotation, verify):
@@ -674,7 +691,8 @@ def test_constexpr_checked_source_has_one_predicted_branch(power_kernel):
                 power_kernel,
                 annotations={
                     "N": Param(
-                        type=(tl.int8, tl.uint64), spec={POWER_OF_TWO_OR_ZERO: ASSUME}
+                        type=(tl.int8, tl.uint64),
+                        param_spec={POWER_OF_TWO_OR_ZERO: ASSUME},
                     )
                 },
                 verify_annotation=verify,
@@ -710,11 +728,15 @@ def test_constexpr_callback_receives_original_objects(power_kernel):
 @pytest.mark.parametrize(
     "annotation,good,bad",
     [
-        (Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}), 7, 2**31),
+        (Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}), 7, 2**31),
         (Param(type=tl.int1), True, 1),
         (Param(type=tl.float64), 1.25, 1),
         (Param(type=None), None, 0),
-        (Param(type=(tl.int32, tl.float32), spec={ONE: NEVER, DIV16: NEVER}), 7, None),
+        (
+            Param(type=(tl.int32, tl.float32), param_spec={ONE: NEVER, DIV16: NEVER}),
+            7,
+            None,
+        ),
     ],
 )
 def test_checked_ordinary_types(annotation, good, bad, scalar_kernel):
@@ -737,7 +759,7 @@ def test_checked_ordinary_integer_widths(scalar_kernel, signed, width):
     high = (1 << (width - int(signed))) - 1
     launch = make_launcher(
         scalar_kernel,
-        annotations={"x": Param(type=dtype, spec={ONE: NEVER, DIV16: NEVER})},
+        annotations={"x": Param(type=dtype, param_spec={ONE: NEVER, DIV16: NEVER})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -752,7 +774,7 @@ def test_checked_ordinary_integer_widths(scalar_kernel, signed, width):
 def test_checked_ordinary_reports_type_and_range_separately(scalar_kernel):
     launch = make_launcher(
         scalar_kernel,
-        annotations={"x": Param(type=tl.int8, spec={ONE: NEVER, DIV16: NEVER})},
+        annotations={"x": Param(type=tl.int8, param_spec={ONE: NEVER, DIV16: NEVER})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -767,7 +789,8 @@ def test_checked_ordinary_allowlist_is_not_coercion(scalar_kernel):
         scalar_kernel,
         annotations={
             "x": Param(
-                type=(tl.int8, tl.int64, tl.float64), spec={ONE: NEVER, DIV16: NEVER}
+                type=(tl.int8, tl.int64, tl.float64),
+                param_spec={ONE: NEVER, DIV16: NEVER},
             )
         },
         verify_annotation=True,
@@ -782,7 +805,7 @@ def test_checked_ordinary_allowlist_is_not_coercion(scalar_kernel):
 def test_unchecked_ordinary_keeps_only_structural_checks(scalar_kernel):
     launch = make_launcher(
         scalar_kernel,
-        annotations={"x": Param(type=tl.int8, spec={DIV16: ASSUME})},
+        annotations={"x": Param(type=tl.int8, param_spec={DIV16: ASSUME})},
         no_gpu=True,
     )
     for value in (129, 17, None, True):
@@ -797,7 +820,8 @@ def test_checked_ordinary_pointer_null_and_dtype(pointer_kernel):
         pointer_kernel,
         annotations={
             "x": Param(
-                type=tl.pointer_type(tl.float32), spec={DIV16: NEVER, RANGE32: NEVER}
+                type=tl.pointer_type(tl.float32),
+                param_spec={DIV16: NEVER, RANGE32: NEVER},
             )
         },
         verify_annotation=True,
@@ -820,7 +844,7 @@ def test_checked_ordinary_pointer_allowlist_rejects_missing_torch_dtype(pointer_
         annotations={
             "x": Param(
                 type=(tl.pointer_type(tl.float8e4b15), tl.int32),
-                spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER},
+                param_spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER},
             )
         },
         verify_annotation=True,
@@ -836,7 +860,7 @@ def test_ordinary_unannotated_none_and_never(scalar_kernel):
     auto = module_of(launch)
     never_launch = make_launcher(
         scalar_kernel,
-        annotations={"x": Param(spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER})},
+        annotations={"x": Param(param_spec={ONE: NEVER, DIV16: NEVER, RANGE32: NEVER})},
         no_gpu=True,
     )
     never = module_of(never_launch)
@@ -858,7 +882,7 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
     for spec in ({}, {ONE: NEVER, DIV16: NEVER, RANGE32: NEVER}):
         launch = make_launcher(
             pointer_kernel,
-            annotations={"x": Param(spec=spec)},
+            annotations={"x": Param(param_spec=spec)},
             no_gpu=True,
         )
         assert launch.__self__.spec_key(0, small) == launch.__self__.spec_key(0, large)
@@ -866,7 +890,7 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
             ranged_backend.setattr(backends.HOST, "pointer_range", True)
             ranged_launch = make_launcher(
                 pointer_kernel,
-                annotations={"x": Param(spec=spec)},
+                annotations={"x": Param(param_spec=spec)},
                 no_gpu=True,
             )
             small_key = ranged_launch.__self__.spec_key(0, small)
@@ -879,7 +903,7 @@ def test_ordinary_never_omits_pointer_range(pointer_kernel, monkeypatch):
 
 
 def test_ptr_range_annotation_keys_ptr_range_as_triton(pointer_kernel, monkeypatch):
-    """`Param(spec={PTR_RANGE: RUNTIME})`: a tensor's `ptr_range()` decides its range bit."""
+    """`Param(param_spec={PTR_RANGE: RUNTIME})`: a tensor's `ptr_range()` decides its range bit."""
     monkeypatch.setattr(backends.HOST, "pointer_range", True)
     # CPU storage is virtual: neither tensor's bytes are touched
     small = torch.empty(16, dtype=torch.uint8)
@@ -894,7 +918,9 @@ def test_ptr_range_annotation_keys_ptr_range_as_triton(pointer_kernel, monkeypat
     plain, ranged = (
         make_launcher(
             pointer_kernel,
-            annotations={"x": Param(spec={PTR_RANGE if on else RANGE32: RUNTIME})},
+            annotations={
+                "x": Param(param_spec={PTR_RANGE if on else RANGE32: RUNTIME})
+            },
             no_gpu=True,
         )
         for on in (False, True)
@@ -922,12 +948,12 @@ def test_checked_ordinary_assumed_facts(scalar_kernel, pointer_kernel):
     with pytest.raises(ValueError, match="impossible"):
         make_launcher(
             scalar_kernel,
-            annotations={"x": Param(spec={ONE: ASSUME, DIV16: ASSUME})},
+            annotations={"x": Param(param_spec={ONE: ASSUME, DIV16: ASSUME})},
             no_gpu=True,
         ).__self__.check()
     equal = make_launcher(
         scalar_kernel,
-        annotations={"x": Param(type=tl.int32, spec={ONE: ASSUME})},
+        annotations={"x": Param(type=tl.int32, param_spec={ONE: ASSUME})},
         verify_annotation=True,
         no_gpu=True,
     )
@@ -938,7 +964,8 @@ def test_checked_ordinary_assumed_facts(scalar_kernel, pointer_kernel):
         pointer_kernel,
         annotations={
             "x": Param(
-                type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME, RANGE32: ASSUME}
+                type=tl.pointer_type(tl.float32),
+                param_spec={DIV16: ASSUME, RANGE32: ASSUME},
             )
         },
         verify_annotation=True,
@@ -960,7 +987,7 @@ def test_baked_argument_removes_public_value_and_key(bound_kernel, value, slots)
         annotations={
             "p": Param(
                 value=value,
-                spec={ONE: NEVER, DIV16: NEVER} if type(value) is int else {},
+                param_spec={ONE: NEVER, DIV16: NEVER} if type(value) is int else {},
             )
         },
         no_gpu=True,
@@ -991,9 +1018,11 @@ def test_baked_argument_preserves_float_bits(scalar_kernel, value, bits):
 
 def test_annotation_module_identity(scalar_kernel):
     annotations = [
-        Param(type=(tl.int32, tl.float32), spec={ONE: NEVER, DIV16: NEVER}),
-        Param(type=(tl.float32, tl.int32, tl.int32), spec={ONE: NEVER, DIV16: NEVER}),
-        Param(type=tl.int32, spec={ONE: NEVER, DIV16: NEVER}),
+        Param(type=(tl.int32, tl.float32), param_spec={ONE: NEVER, DIV16: NEVER}),
+        Param(
+            type=(tl.float32, tl.int32, tl.int32), param_spec={ONE: NEVER, DIV16: NEVER}
+        ),
+        Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}),
     ]
     paths = [
         module_of(
@@ -1056,7 +1085,7 @@ def test_checked_source_has_one_predicted_branch_per_argument(scalar_kernel):
     for verify in (True, False):
         launch = make_launcher(
             scalar_kernel,
-            annotations={"x": Param(type=tl.int32, spec={DIV16: ASSUME})},
+            annotations={"x": Param(type=tl.int32, param_spec={DIV16: ASSUME})},
             verify_annotation=verify,
             no_gpu=True,
         )

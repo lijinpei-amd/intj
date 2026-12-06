@@ -648,7 +648,7 @@ def annotated_baked(x, BLOCK: tl.constexpr, o, bias):
 def _make_render_key(**overrides):
     """Returns a valid two-parameter `RenderKey` with `overrides` applied."""
     from intj.annotation import ResolvedParam
-    from intj.render.plan import call_layout, key_layout
+    from intj.render.plan import _call_layout, _key_layout
 
     ordinary = CanonicalAnnotation(
         kind="argument",
@@ -667,8 +667,8 @@ def _make_render_key(**overrides):
         aligned_16=NEVER,
         pointer_range_32=NEVER,
     )
-    layout = key_layout(
-        call_layout(
+    layout = _key_layout(
+        _call_layout(
             (ResolvedParam("x", 0, ordinary), ResolvedParam("BLOCK", 1, constexpr))
         )
     )

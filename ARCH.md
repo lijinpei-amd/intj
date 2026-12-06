@@ -70,11 +70,11 @@ PyObject *intj_launcher_base_call(...);  // Runs the build shim and dispatches t
 ```python
 class RenderPlan: ...  # Derived compile options, layout, and grid for one launcher build.
 class Grid: ...  # Grid mode and the data needed to evaluate it.
-class KeyLayout: ...  # Locations of the spec-key fields.
+class KernelSpecKayLayout: ...  # Locations of the spec-key fields.
 
 def build_plan(option: MakeLauncherOptions) -> RenderPlan: ...  # Runs GPU-free checks and derives the plan.
-def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]: ...  # Assigns public argument indices and memo slots.
-def key_layout(call: Sequence[RenderParam], dynamic: Sequence[str] = ()) -> KeyLayout: ...  # Places parameter fields, dynamic values, and the device in the key.
+def _call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]: ...  # Assigns public argument indices and memo slots.
+def _key_layout(call: Sequence[RenderParam], dynamic: Sequence[str] = ()) -> KernelSpecKayLayout: ...  # Places parameter fields, dynamic values, and the device in the key.
 ```
 
 ## Module builder

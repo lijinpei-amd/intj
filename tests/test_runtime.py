@@ -42,7 +42,7 @@ from intj.render import build
 from intj.render import module as render_module
 from intj.render.context import render
 from intj.render.key import RenderKey
-from intj.render.plan import call_layout, key_layout
+from intj.render.plan import _call_layout, _key_layout
 from intj.scalar_types import NDTYPES
 
 _STUB = r"""
@@ -91,8 +91,8 @@ _CONSTEXPR = dataclasses.replace(
     aligned_16=NEVER,
     pointer_range_32=NEVER,
 )
-_LAYOUT = key_layout(
-    call_layout(
+_LAYOUT = _key_layout(
+    _call_layout(
         (
             ResolvedParam("x", 0, _AUTO),
             ResolvedParam("n", 1, _AUTO),

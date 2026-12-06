@@ -61,7 +61,8 @@ def test_quoted_constexpr_annotations_follow_triton(tmp_path, hint):
 def test_pointer_and_allowlist_args_are_hashable_values(tmp_path):
     """A Triton pointer type is unhashable; equal Params still hash equally."""
     one, two = (
-        Param(type=tl.pointer_type(tl.float32), spec={DIV16: ASSUME}) for _ in "ab"
+        Param(type=tl.pointer_type(tl.float32), param_spec={DIV16: ASSUME})
+        for _ in "ab"
     )
     assert one == two and hash(one) == hash(two)
     mixed = [Param(type=(tl.pointer_type(tl.float32), None)) for _ in "ab"]
@@ -84,8 +85,8 @@ def test_pointer_and_allowlist_args_are_hashable_values(tmp_path):
 )
 def test_arg_spec_pairs_are_each_checked(spec):
     """Each pair is checked before any merge could hide a string equal to a member."""
-    with pytest.raises(TypeError, match="spec must map Fact members"):
-        Param(spec=cast(Any, spec))
+    with pytest.raises(TypeError, match="param_spec must map Fact members"):
+        Param(param_spec=cast(Any, spec))
 
 
 _Pair = collections.namedtuple("_Pair", "fact spec")
@@ -109,12 +110,12 @@ class _PairItems(Mapping):
 
 def test_arg_spec_takes_tuple_subclass_pairs():
     """A pair is any 2-tuple of a `Fact` and a `Spec`, a named tuple too."""
-    want = Param(spec={DIV16: ASSUME})
-    assert Param(spec=(_Pair(DIV16, ASSUME),)) == want
-    assert Param(spec=cast(Any, _PairItems())) == want
-    assert dataclasses.replace(Param(), spec=(_Pair(DIV16, ASSUME),)) == want
-    with pytest.raises(TypeError, match="spec must map Fact members"):
-        Param(spec=cast(Any, (_Pair("aligned_16", ASSUME),)))
+    want = Param(param_spec={DIV16: ASSUME})
+    assert Param(param_spec=(_Pair(DIV16, ASSUME),)) == want
+    assert Param(param_spec=cast(Any, _PairItems())) == want
+    assert dataclasses.replace(Param(), param_spec=(_Pair(DIV16, ASSUME),)) == want
+    with pytest.raises(TypeError, match="param_spec must map Fact members"):
+        Param(param_spec=cast(Any, (_Pair("aligned_16", ASSUME),)))
 
 
 class _IterLies(tuple):
@@ -133,21 +134,21 @@ class _IndexLies(tuple):
 @pytest.mark.parametrize("pair", [_IterLies, _IndexLies], ids=["iter", "index"])
 def test_arg_spec_reads_a_pair_from_its_tuple_storage(pair):
     """What is checked is what is stored: the two values the tuple holds."""
-    arg = Param(spec=cast(Any, (pair((DIV16, ASSUME)),)))
-    assert arg.spec == ((DIV16, ASSUME),)
-    ((fact, spec),) = arg.spec
+    arg = Param(param_spec=cast(Any, (pair((DIV16, ASSUME)),)))
+    assert arg.param_spec == ((DIV16, ASSUME),)
+    ((fact, spec),) = arg.param_spec
     assert type(fact) is Fact and type(spec) is Spec
-    with pytest.raises(TypeError, match="spec must map Fact members"):
-        Param(spec=cast(Any, (pair(("aligned_16", ASSUME)),)))
+    with pytest.raises(TypeError, match="param_spec must map Fact members"):
+        Param(param_spec=cast(Any, (pair(("aligned_16", ASSUME)),)))
 
 
 def test_arg_spec_pairs_name_each_fact_once():
-    assert Param(spec=((DIV16, ASSUME), (ONE, NEVER))).spec == (
+    assert Param(param_spec=((DIV16, ASSUME), (ONE, NEVER))).param_spec == (
         (ONE, NEVER),
         (DIV16, ASSUME),
     )
     with pytest.raises(ValueError, match="names DIV16 twice"):
-        Param(spec=((DIV16, ASSUME), (DIV16, NEVER)))
+        Param(param_spec=((DIV16, ASSUME), (DIV16, NEVER)))
 
 
 @pytest.mark.parametrize(

@@ -103,12 +103,12 @@ def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
         type(fact) is Fact and type(spec) is Spec for fact, spec in pairs
     ):
         raise TypeError(
-            "intj: Param spec must map Fact members to RUNTIME, ASSUME or NEVER"
+            "intj: Param.param_spec must map Fact members to RUNTIME, ASSUME or NEVER"
         )
     items: dict[Fact, Spec] = {}
     for fact, spec in cast("list[tuple[Fact, Spec]]", pairs):
         if fact in items:
-            raise ValueError(f"intj: Param spec names {fact.name} twice")
+            raise ValueError(f"intj: Param.param_spec names {fact.name} twice")
         items[fact] = spec
     return tuple((fact, items[fact]) for fact in Fact if fact in items)
 
@@ -125,7 +125,7 @@ class Param:
         type: A dtype, pointer type or `None`, or a nonempty sequence of them
             as an allowlist (`INT_TYPES`); `UNSET` keeps Triton's inference.
             Refused on a parameter with a Triton type annotation.
-        spec: Each listed fact's `Spec`. Given as a mapping, stored as
+        param_spec: Each listed fact's `Spec`. Given as a mapping, stored as
             `((fact, spec), ...)` in `Fact` order. Omitted runtime facts use
             `spec_default` where applicable. `PTR_RANGE` and
             `POWER_OF_TWO_OR_ZERO` are opt-in.
@@ -133,13 +133,14 @@ class Param:
             call.
 
     Raises:
-        TypeError: `spec` does not map `Fact`s to `Spec`s, or `value` is unhashable.
-        ValueError: `type` is an empty sequence, or `spec` names a fact twice.
+        TypeError: `param_spec` does not map `Fact`s to `Spec`s, or `value` is
+            unhashable.
+        ValueError: `type` is an empty sequence, or `param_spec` names a fact twice.
     """
 
     # a Triton pointer type is unhashable: equality compares it, the hash does not
     type: Any = dataclasses.field(default=UNSET, hash=False)
-    spec: Mapping[Fact, Spec] | tuple[tuple[Fact, Spec], ...] = ()
+    param_spec: Mapping[Fact, Spec] | tuple[tuple[Fact, Spec], ...] = ()
     value: object = UNSET
 
     def __post_init__(self) -> None:
@@ -149,7 +150,7 @@ class Param:
             if not value:
                 raise ValueError("intj: type sequence must not be empty")
             object.__setattr__(self, "type", value)
-        object.__setattr__(self, "spec", _spec_items(self.spec))
+        object.__setattr__(self, "param_spec", _spec_items(self.param_spec))
         if self.value is not UNSET:
             hash(self.value)
 
@@ -341,7 +342,7 @@ def _resolve_param(
         else _baked_types(name, kind, declared_types, baked)
     )
 
-    entries = dict(cast("tuple[tuple[Fact, Spec], ...]", arg.spec))
+    entries = dict(cast("tuple[tuple[Fact, Spec], ...]", arg.param_spec))
     power_spec = entries.pop(POWER_OF_TWO_OR_ZERO, None)
     if kind == "constexpr" and entries:
         raise ValueError(
