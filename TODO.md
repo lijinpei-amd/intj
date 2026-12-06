@@ -25,7 +25,7 @@ Ranked. Each line is a known gap in the committed code, not a wishlist.
   measured identical codegen with and without, because intj has no non-trivial
   destructors and so no landing pads to elide.
 - **CPython 3.15.** Every triton intj accepts (`triton>=3.7`) requires
-  `<3.15`, and `check()` refuses 3.15 (`_PYTHONS` in `intj/plan.py`), so the
+  `<3.15`, and `check()` refuses 3.15 (`_PYTHONS` in `intj/render/plan.py`), so the
   3.15/3.15t torch pins in `ci/matrix.json` have no cell. Add it once triton
   ships a wheel and `tests/test_python_compat.py` and `tests/test_runtime.py`
   pass on its default and free-threaded builds.

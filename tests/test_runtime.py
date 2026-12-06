@@ -42,7 +42,7 @@ from intj.render import build
 from intj.render import module as render_module
 from intj.render.context import render
 from intj.render.key import RenderKey
-from intj.specialization import call_layout, key_layout
+from intj.render.plan import call_layout, key_layout
 from intj.scalar_types import NDTYPES
 
 _STUB = r"""
@@ -175,7 +175,6 @@ def _key(driver_path: str = "") -> RenderKey:
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         # rendered and built here directly, so never hashed or read
         template="",
-        cache_key="",
         target=(),
         options="",
         triton=(),
@@ -183,7 +182,6 @@ def _key(driver_path: str = "") -> RenderKey:
         build_flags=(),
         ext_suffix=None,
         intj_sources="",
-        global_values=(),
     )
 
 

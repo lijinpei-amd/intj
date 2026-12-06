@@ -26,24 +26,21 @@ headers: `python -m intj.tools.cpp_detect`.
 
 ## Rendering lives in `intj/render/`
 
+- `plan.py` runs the GPU-free checks in a fixed refusal order and returns a
+  `RenderPlan` with numbered parameters, key layout, and grid.
 - `key.py`: `RenderKey`, everything a module depends on, and the values it holds.
 - `context.py`: `RenderContext.from_key(key)`, what the template renders from.
 - `entry.c.jinja`: the rendered entry point.
 - `build.py`: build flags, compiling, and loading the `.so`.
 - `module.py`: assembling the key, loading a module per launcher, and ABI checks.
 
-`plan.py` runs every GPU-free check, in a fixed refusal order, and returns the
-`BuildPlan` a build needs: the resolved option plus what is derived from it (key
-layout, one `Grid`).
 `launcher.py` owns the launcher object, `make_launcher` and the compile
 callback; it passes its C stub to `module.py` for module initialization. `compiler.py` turns a
 cache miss into the record C launches (`KernelCompiler`), and is the one place
-Triton compiles (`triton_load`, the port tests replace). Both sides of the
-invariant (key fields, call and key layout, compiler input) live in
-`specialization.py`, and every question asked of a scalar type name (its kind,
-key width, narrowness order, whether a value fits it, a torch dtype's name, code
-and key index) in
-`scalar_types.py`. Compile options live in `compile_options.py`: the knob
+Triton compiles (`triton_load`, the port tests replace). Its `compiler_input`
+derives the specialization the spec key must cover. `scalar_types.py` owns
+scalar kinds, key widths, narrowness order, value fit, and the names, codes and
+key indices of torch dtypes. Compile options live in `compile_options.py`: the knob
 table (`KNOBS`, read by every launcher), parameter-fed
 and forbidden options, the Triton compile hooks intj refuses (`COMPILE_HOOKS`),
 and `resolve`, the one merge (base, then a call's
@@ -113,7 +110,7 @@ launcher state defines read-only `c_*` properties and `_c_*` methods.
 `resolve_delayed()` returns a new unbuilt launcher with `delayed` resolved.
 `_resolve_delayed()` resolves it in place under the build lock. The launcher holds
 one `MakeLauncherOptions`, `delayed` included, and nothing derived from it: the
-build resolves `delayed`, checks (`build_plan` -> `BuildPlan`, a
+build resolves `delayed`, checks (`build_plan` -> `RenderPlan`, a
 return value only), renders, and returns `(entry, resolved options, signature)`.
 C prepends the callable's name to the signature and publishes the options and
 signature before swapping the entry in. The module's C state embeds the
@@ -185,7 +182,7 @@ built for, and loaded into, one interpreter, and the stable ABI would turn the
 inline int, float and refcount reads into calls.
 
 intj runs on CPython 3.10 to 3.14, default and free-threaded builds;
-`_PYTHONS` in `plan.py` lists them and `check()` refuses any other. 3.13t is
+`_PYTHONS` in `render/plan.py` lists them and `check()` refuses any other. 3.13t is
 admitted but untested: triton has no wheel for it and no CI cell runs it. To
 add a version, run `tests/test_python_compat.py` and `tests/test_runtime.py` on
 both of its builds, and recheck what the entry swap relies on: CPython reads

@@ -23,7 +23,7 @@ from intj import (
 )
 from intj.annotation import UNSET, Fact, Spec, resolve_annotations
 from intj.errors import UnsupportedKernel
-from intj.specialization import call_layout
+from intj.render.plan import call_layout
 
 
 def kernel_from_source(tmp_path, source):
@@ -272,7 +272,7 @@ def test_range_facts_resolve_one_measurement(tmp_path, spec, default, expected):
 def test_power_of_two_or_zero_selects_the_constexpr_payload_width(
     tmp_path, mode, width
 ):
-    from intj.specialization import _cache_key_fields
+    from intj.render.plan import _cache_key_fields
 
     kernel = kernel_with_params(tmp_path, "N: tl.constexpr")
     annotations = {"N": Param(type=tl.int64, spec={POWER_OF_TWO_OR_ZERO: mode})}
@@ -533,21 +533,22 @@ def test_untyped_triton_annotations_launch_as_unhinted(tmp_path, future, hint):
     ids=["evaluated", "postponed"],
 )
 @pytest.mark.parametrize("hint", ["typing.Optional[tl.tensor]", "Opt[torch.Tensor]"])
-def test_triton_annotation_errors_keep_the_original_kernel_hash_unset(
-    tmp_path, future, hint
-):
-    """Each check lets Triton walk a fresh copy and report the same error."""
+def test_triton_annotation_errors_refuse_retries(tmp_path, future, hint):
+    """A failed dependency walk leaves the kernel unusable at the next check."""
     kernel = kernel_from_source(
         tmp_path,
         future + _HINT_IMPORTS + "G = 3\n\n@triton.jit\n"
         f"def kernel(x: {hint}, n):\n    tl.store(x, n + G)\n",
     )
-    for _ in range(2):
-        with pytest.raises(
-            RuntimeError, match=r"Unsupported function referenced: typing\.Optional"
-        ):
-            _check(kernel)
-    assert kernel.hash is None  # the original was never walked
+    with pytest.raises(
+        RuntimeError, match=r"Unsupported function referenced: typing\.Optional"
+    ):
+        _check(kernel)
+    with pytest.raises(
+        RuntimeError,
+        match=r"Unsupported function referenced: typing\.Optional|dependency walk did not complete",
+    ):
+        _check(kernel)
 
 
 @pytest.mark.parametrize("where", ["parameter", "return"])
@@ -563,13 +564,15 @@ def test_a_helper_s_typing_hint_is_refused_at_check(tmp_path, where):
         _HINT_IMPORTS + f"@triton.jit\ndef helper{signature}:\n    return v + 1\n\n"
         "@triton.jit\ndef kernel(x, o):\n    tl.store(o, helper(tl.load(x)))\n",
     )
-    helper = kernel.fn.__globals__["helper"]
-    for _ in range(2):
-        with pytest.raises(
-            RuntimeError, match=r"Unsupported function referenced: typing\.Optional"
-        ):
-            _check(kernel)
-    assert kernel.hash is None and helper.hash is None
+    with pytest.raises(
+        RuntimeError, match=r"Unsupported function referenced: typing\.Optional"
+    ):
+        _check(kernel)
+    with pytest.raises(
+        RuntimeError,
+        match=r"Unsupported function referenced: typing\.Optional|dependency walk did not complete",
+    ):
+        _check(kernel)
 
 
 def test_a_hint_written_through_a_global_name_is_a_global(tmp_path):
@@ -579,6 +582,22 @@ def test_a_hint_written_through_a_global_name_is_a_global(tmp_path):
     )
     with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['Tensor'\]"):
         _check(kernel)
+
+
+def test_second_launcher_rejects_a_changed_global(tmp_path, monkeypatch):
+    kernel = kernel_from_source(
+        tmp_path,
+        _HINT_IMPORTS + "G = tl.constexpr(7)\n\n"
+        "@triton.jit\ndef kernel(out):\n    tl.store(out, G)\n",
+    )
+    first = intj.make_launcher(kernel, no_gpu=True, assume_constant_globals=True)
+    first.__self__.build()
+    monkeypatch.setitem(kernel.fn.__globals__, "G", tl.constexpr(9))
+    second = intj.make_launcher(kernel, no_gpu=True, assume_constant_globals=True)
+
+    for check in (second.__self__.check, second.__self__.build):
+        with pytest.raises(RuntimeError, match=r"Global variable G has changed"):
+            check()
 
 
 _HELPER = (
@@ -596,23 +615,19 @@ _HELPER = (
     "hint", [": tl.tensor | None", ""], ids=["hinted-helper", "plain-helper"]
 )
 def test_a_helper_reading_a_global_is_refused_every_time(tmp_path, future, hint):
-    """A callee is walked fresh, through its own view.
-
-    Triton 3.7 merges a callee's globals before it walks the callee: that may
-    not hide `G` from a check or a first call, cold or repeated.
-    """
+    """A recorded global in a callee requires the constant globals promise."""
     root = ": torch.Tensor | None"
     kernel = kernel_from_source(
         tmp_path,
         future + _HINT_IMPORTS + _HELPER.format(hint=hint, value="G", root=root),
     )
     helper = kernel.fn.__globals__["helper"]
+    helper.cache_key  # Triton 3.7 merges the callee's snapshot before hashing it.
     for _ in range(2):
         with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
             _check(kernel)
         with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
             intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
-    assert kernel.hash is None and helper.hash is None  # intj walked its views
 
 
 @pytest.mark.parametrize(
@@ -647,8 +662,6 @@ def test_a_hinted_helper_launches_as_the_unhinted_one(tmp_path, future):
         assert launch.__self__.spec_key(0, *args) == unhinted.__self__.spec_key(
             0, *args
         )
-    helper = hinted.fn.__globals__["helper"]
-    assert hinted.hash is None and helper.hash is None
 
 
 _CLOSURE = """
@@ -699,67 +712,24 @@ def kernel(x, o):
 
 @pytest.mark.parametrize(
     "source",
-    [_CLOSURE, _QUALIFIED_READER],
-    ids=["closure-shadows-global", "module-member"],
-)
-def test_the_helper_codegen_compiles_is_the_one_checked(tmp_path, source):
-    """A closure's `helper` shadows the global one, as in codegen's capture scope;
-    `cfg.helper` is walked as codegen calls it. Either reads `G`: refused, every time."""
-    kernel = kernel_from_source(tmp_path, source)
-    for _ in range(2):
-        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
-            _check(kernel)
-        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
-            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
-
-
-_SHARED_GLOBAL = """
-import triton
-import triton.language as tl
-
-G = tl.constexpr(3)
-
-
-def make():
-    @triton.jit
-    def helper(v):
-        return v + G
-
-    @triton.jit
-    def kernel(x, o):
-        tl.store(o, helper(tl.load(x)) + G)
-
-    return kernel
-
-
-kernel = make()
-"""
-
-
-def test_a_global_a_closure_helper_shares_hashes_as_in_triton(tmp_path):
-    """The closure-first lookup records `G` under the module's own dict: once."""
-    from intj.kernel_view import kernel_view
-
-    kernel = kernel_from_source(tmp_path, _SHARED_GLOBAL)
-    view = kernel_view(kernel)
-    assert view.cache_key == kernel.cache_key  # Triton's own, on the user's object
-    assert [name for name, _ in view.used_global_vals] == ["G"]
-
-
-def test_a_module_attribute_a_walked_helper_reads_is_a_global(tmp_path):
-    """`cfg.G` is refused by default, as a named global is."""
-    kernel = kernel_from_source(
-        tmp_path,
+    [
+        _CLOSURE,
+        _QUALIFIED_READER,
         _HINT_IMPORTS
         + "import types\ncfg = types.ModuleType('cfg')\ncfg.G = tl.constexpr(7)\n\n"
         "@triton.jit\ndef helper(v: tl.tensor | None):\n    return v + cfg.G\n\n"
         "@triton.jit\ndef kernel(x, o):\n    tl.store(o, helper(tl.load(x)))\n",
-    )
-    for _ in range(2):
+    ],
+    ids=["closure-shadows-global", "module-member", "module-attribute"],
+)
+def test_check_uses_tritons_global_discovery(tmp_path, source):
+    kernel = kernel_from_source(tmp_path, source)
+    kernel.cache_key  # Populates the snapshot this Triton version discovers.
+    if kernel.used_global_vals:
         with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
             _check(kernel)
-        with pytest.raises(UnsupportedKernel, match=r"global variable\(s\) \['G'\]"):
-            intj.make_launcher(kernel, no_gpu=True)(0, 0, 1, 7, 8)
+    else:
+        _check(kernel)
 
 
 def test_a_keyword_only_hinted_parameter_is_refused_as_keyword_only(tmp_path):
@@ -1111,7 +1081,7 @@ def test_fixed_facts_add_no_key_bytes(tmp_path, ty, fixed, assumed):
 
     Assuming the same fact alone measures the others, in one descriptor byte.
     """
-    from intj.specialization import _cache_key_fields
+    from intj.render.plan import _cache_key_fields
 
     kernel = kernel_with_params(tmp_path, "x")
 
@@ -1156,7 +1126,7 @@ def test_layout_key_fields_are_grouped_by_descending_alignment(
     widths, expected_offsets, device_offset, nwords
 ):
     from intj.render.key import CacheKeyField
-    from intj.specialization import _layout_fields
+    from intj.render.plan import _layout_fields
 
     layout = _layout_fields(
         tuple(
@@ -1170,7 +1140,7 @@ def test_layout_key_fields_are_grouped_by_descending_alignment(
 
 
 def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path):
-    from intj.specialization import call_layout, key_layout
+    from intj.render.plan import call_layout, key_layout
 
     kernel = kernel_with_params(
         tmp_path,
@@ -1218,7 +1188,7 @@ class CompilerBackendStub:
 
 
 def test_compiler_input_applies_fixed_and_automatic_fields(monkeypatch, tmp_path):
-    from intj.specialization import call_layout, compiler_input
+    from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, "x, n, BLOCK: tl.constexpr")
     resolved = resolve_annotations(
@@ -1233,7 +1203,7 @@ def test_compiler_input_applies_fixed_and_automatic_fields(monkeypatch, tmp_path
     )
     params = call_layout(resolved)
     monkeypatch.setattr(
-        "intj.specialization._triton_specialize",
+        "intj.compiler._triton_specialize",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
     )
     source = compiler_input(kernel, params, (object(), 7, 128), CompilerBackendStub())
@@ -1385,7 +1355,7 @@ def test_compiler_input_canonical_overrides(
     constant,
     attrs,
 ):
-    from intj.specialization import call_layout, compiler_input
+    from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, params)
     params_ = call_layout(resolve_annotations(kernel, {"x": annotation}))
@@ -1394,7 +1364,7 @@ def test_compiler_input_canonical_overrides(
         assert inferred is not None, "fixed input was specialized"
         return inferred
 
-    monkeypatch.setattr("intj.specialization._triton_specialize", specialize)
+    monkeypatch.setattr("intj.compiler._triton_specialize", specialize)
     source = compiler_input(kernel, params_, (value,), CompilerBackendStub())
     assert source.signature == (("x", signature),)
     assert source.constants == ((((0,), constant),) if constant else ())
@@ -1404,7 +1374,7 @@ def test_compiler_input_canonical_overrides(
 
 
 def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_path):
-    from intj.specialization import call_layout, compiler_input
+    from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, "a, b: tl.constexpr, c, d: tl.constexpr")
     original = float("-0.0")
@@ -1419,7 +1389,7 @@ def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_p
     )
     params = call_layout(resolved)
     monkeypatch.setattr(
-        "intj.specialization._triton_specialize",
+        "intj.compiler._triton_specialize",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
     )
     source = compiler_input(
@@ -1443,7 +1413,7 @@ def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_p
 
 
 def test_compiler_input_compares_tagged_constants_not_python_equality(tmp_path):
-    from intj.specialization import call_layout, compiler_input
+    from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, "x: tl.constexpr")
     params = call_layout(resolve_annotations(kernel, None))

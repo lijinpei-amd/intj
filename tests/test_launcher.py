@@ -469,8 +469,8 @@ def test_annotated_effective_compile_options_and_identity(
     original_state = launcher.LauncherState._new_compile_state
     original_load = render_module.load
 
-    def capture_state(self, b):
-        state = original_state(self, b)
+    def capture_state(self, option, b):
+        state = original_state(self, option, b)
         assert isinstance(state, compiler.KernelCompiler)
         with pytest.raises(CompilationCaptured):
             state.compile_miss(b"\x00" * 8, 1, torch.cuda.current_device(), 7)
@@ -648,7 +648,7 @@ def annotated_baked(x, BLOCK: tl.constexpr, o, bias):
 def _make_render_key(**overrides):
     """Returns a valid two-parameter `RenderKey` with `overrides` applied."""
     from intj.annotation import ResolvedParam
-    from intj.specialization import call_layout, key_layout
+    from intj.render.plan import call_layout, key_layout
 
     ordinary = CanonicalAnnotation(
         kind="argument",
@@ -691,7 +691,6 @@ def _make_render_key(**overrides):
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         pointer_types=(),
         template="aa",
-        cache_key="c",
         target=("hip", "gfx942", 64),
         options="o",
         triton=("3.8.0", 1, 2.0),
@@ -699,7 +698,6 @@ def _make_render_key(**overrides):
         build_flags=(),
         ext_suffix=".so",
         intj_sources="s",
-        global_values=(),
     )
     return RenderKey(**{**fields, **overrides})
 

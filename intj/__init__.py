@@ -28,8 +28,8 @@ from .annotation import (
     Param,
 )
 from .launcher import make_launcher
-from .plan import ClassGlobalWarning
 from .options import MakeLauncherOptions
+from .render.plan import ClassGlobalWarning
 
 if TYPE_CHECKING:
     from .annotation import FLOAT_TYPES, INT_TYPES

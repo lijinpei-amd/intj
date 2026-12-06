@@ -47,10 +47,12 @@ from intj import (
     RUNTIME,
 )
 from intj import backend as backends
-from intj import specialization
+from intj import compiler
 from intj.annotation import Spec, canonical_value, resolve_annotations
+from intj.compiler import compiler_input
+from intj.render import plan
+from intj.render.plan import call_layout
 from intj.scalar_types import fits, is_pointer, triton_name
-from intj.specialization import call_layout, compiler_input
 
 REFUSALS = (TypeError, ValueError, OverflowError)
 
@@ -302,7 +304,7 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, monkeypatch):
             assert len(seen) == 2, "one hasattr() and one call, as Triton makes"
 
     truth = run(
-        lambda: specialization._triton_specialize(
+        lambda: compiler._triton_specialize(
             x, backend=hip, is_const=False, specialize=True, align=True
         )[1]
     )
@@ -511,7 +513,7 @@ def test_random_annotations_key_as_triton_compiles(seed, tensors, truth):
 
 
 def test_host_invariant_catches_overlapping_key_fields(monkeypatch, tensors, truth):
-    original = specialization._layout_fields
+    original = plan._layout_fields
 
     def overlapping(fields):
         # every descriptor on the first one's byte: the last write wins
@@ -527,7 +529,7 @@ def test_host_invariant_catches_overlapping_key_fields(monkeypatch, tensors, tru
             ),
         )
 
-    monkeypatch.setattr(specialization, "_layout_fields", overlapping)
+    monkeypatch.setattr(plan, "_layout_fields", overlapping)
     with pytest.raises(AssertionError, match="collides"):
         check(axpy, None, axpy_cases(tensors, optional=False), truth)
 
@@ -817,7 +819,7 @@ def test_host_invariant_catches_a_typed_int_compiled_from_its_object(
     monkeypatch, typed, tensors, truth
 ):
     """A 0-dim tensor compiled by its address, not the integer launched."""
-    monkeypatch.setattr(specialization, "_launched_int", lambda value: value)
+    monkeypatch.setattr(compiler, "_launched_int", lambda value: value)
     jit = typed.typed_int
     with pytest.raises(AssertionError, match="unlike Triton"):
         check_binder(jit, None, jit, binder_values(tensors), truth)
@@ -831,13 +833,13 @@ def test_host_invariant_catches_a_wrong_model_of_triton(monkeypatch, typed, tens
     """
     monkeypatch.setattr(backends, "HOST", PointerRangeHost())
     hip = make_backend(PAIRS["range-hip"][1])
-    original = specialization._triton_specialize
+    original = compiler._triton_specialize
 
     def ranged_ints(value, **kwargs):
         ty, desc = original(value, **kwargs)
         return ty, desc + "S" if type(value) is int and isinstance(desc, str) else desc
 
-    monkeypatch.setattr(specialization, "_triton_specialize", ranged_ints)
+    monkeypatch.setattr(compiler, "_triton_specialize", ranged_ints)
     jit = typed.typed_pointer
     with pytest.raises(AssertionError, match="unlike Triton"):
         check_binder(jit, None, jit, binder_values(tensors), hip)

@@ -116,13 +116,14 @@ def test_gluon_launch_matches_triton():
     )
 
 
-def test_gluon_and_triton_share_no_compiled_module():
+def test_gluon_and_triton_reuse_launcher_binary():
     plain = triton.jit(
         gluon_copy.fn  # pyright: ignore[reportFunctionMemberAccess]  # Gluon wraps the function at runtime
     )
     gluon_module = module_of(make_launcher(gluon_copy, no_gpu=True))
     triton_module = module_of(make_launcher(plain, no_gpu=True))
-    assert gluon_module.__file__ != triton_module.__file__
+    assert gluon_module.__file__ == triton_module.__file__
+    assert gluon_module is not triton_module
 
 
 @pytest.mark.parametrize(
@@ -274,10 +275,10 @@ def test_newer_triton_fpsan_knob_is_baked_into_compile_options(
     class Captured(Exception):
         pass
 
-    def capture(b, stub):
+    def capture(option, b, stub):
         seen.update(
             compile_options.knob_options(
-                b.jit_func, dict(b.compile_options), b.knob_values
+                option.jit_func, dict(b.compile_options), b.knob_values
             )
         )
         raise Captured

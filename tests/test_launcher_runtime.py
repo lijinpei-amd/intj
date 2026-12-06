@@ -10,7 +10,6 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import itertools
-import json
 import pathlib
 import subprocess
 import sys
@@ -34,13 +33,12 @@ from knob_helpers import (
     live_knob_values,
     needs_hip,
 )
-from intj import specialization
+from intj.render import plan
 from intj.render import module as render_module
 from intj.scalar_types import NDTYPES, dtype_index_table
 from test_launcher import (
     _gpu_controls,
     _kernel_from_source,
-    _make_render_key,
     _tested_intj_env,
     _thrice,
     _twice,
@@ -141,17 +139,8 @@ def _module_kernel(path, source):
 
 
 @pytest.mark.parametrize("kind", ["plain", "constexpr"])
-def test_different_global_values_never_share_a_module(tmp_path, kind):
-    """Two kernels differing only in a global's value get two modules.
-
-    Triton's `cache_key` hashes a `tl.constexpr` global's value but not a plain
-    one's (a tuple read by a `constexpr_function`, like aiter's
-    `_SUPPORTED_TILES`), so for `plain` only the values in the `RenderKey`
-    keep the second launcher off the first's module.  The binaries are
-    Triton's business: its own compile cache keys on `cache_key` too, so for
-    `plain` it hands both the first kernel compiled, exactly as `kernel[grid]`
-    does -- only `constexpr` can check the outputs.
-    """
+def test_different_global_values_reuse_launcher_binary(tmp_path, kind):
+    """A shared launcher binary gives each launcher its own module instance."""
     template = _TILES_KERNEL if kind == "plain" else _CONSTEXPR_KERNEL
     kernels = []
     for i, tiles in enumerate((((1, 2),), ((1, 2), (3, 4)))):
@@ -166,7 +155,9 @@ def test_different_global_values_never_share_a_module(tmp_path, kind):
         o = torch.zeros(1, device="cuda", dtype=torch.int32)
         launch(0, 0, 1, o)
         out.append(o.item())
-    assert module_of(launches[0]).__file__ != module_of(launches[1]).__file__
+    first, second = (module_of(launch) for launch in launches)
+    assert first.__file__ == second.__file__
+    assert first is not second
     if kind == "constexpr":
         assert out == [1, 2]
 
@@ -174,7 +165,7 @@ def test_different_global_values_never_share_a_module(tmp_path, kind):
 def test_global_values_canonicalize_or_refuse(tmp_path):
     from triton._C.libtriton import ir
 
-    from intj.plan import _canonical_global
+    from intj.render.plan import _canonical_global
 
     assert _canonical_global(tl.constexpr(ir.PROPAGATE_NAN.ALL)) == (
         "constexpr",
@@ -210,9 +201,6 @@ def test_global_values_canonicalize_or_refuse(tmp_path):
         "test_global_values_canonicalize_or_refuse.<locals>._PyEnum",
         "ALL",
     )
-    json.dumps(
-        _make_render_key(global_values=(("G", "m", _canonical_global((1,))),)).digest()
-    )
     opaque = _module_kernel(
         tmp_path / "opaque_global.py", _TILES_KERNEL.format(tiles="object()")
     )
@@ -242,7 +230,7 @@ def kernel(o):
 
 
 def test_class_global_is_keyed_by_name_and_warns_once_per_build(tmp_path):
-    """A class global (the NamedTuple repro) is keyed by its qualified name.
+    """A class global (the NamedTuple repro) needs the constant globals promise.
 
     It is refused by default, and launched under `assume_constant_globals=True`
     with one ClassGlobalWarning per check and per build, and none on a launch.
@@ -272,12 +260,8 @@ def test_class_global_is_keyed_by_name_and_warns_once_per_build(tmp_path):
         ).__self__.check()  # filterable
 
 
-def test_different_class_globals_never_share_a_module(tmp_path):
-    """Kernels differing only in a class global get two modules.
-
-    Same module name, same kernel source (so the same cache_key): only the
-    class's qualified name in the RenderKey tells the two apart.
-    """
+def test_different_class_globals_reuse_launcher_binary(tmp_path):
+    """The C launcher layout is shared across class globals."""
     kernels = []
     for cls in ("A", "B"):
         (tmp_path / cls).mkdir()
@@ -289,8 +273,9 @@ def test_different_class_globals_never_share_a_module(tmp_path):
         launches = [make_launcher(k, assume_constant_globals=True) for k in kernels]
         for launch in launches:
             launch.__self__.check()  # the check and the build both warn
-        modules = [module_of(launch) for launch in launches]
-    assert modules[0].__file__ != modules[1].__file__
+    first, second = (module_of(launch) for launch in launches)
+    assert first.__file__ == second.__file__
+    assert first is not second
 
 
 def test_gluon_layout_class_global_launches():
@@ -832,8 +817,8 @@ def check_dynamic_invariant():
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compile_options import canonical_options, knob_options, live_knobs
-    from intj.compiler import _split_dynamic
-    from intj.specialization import call_layout, compiler_input
+    from intj.compiler import _split_dynamic, compiler_input
+    from intj.render.plan import call_layout
 
     launch = make_launcher(dyn_axpy, dynamic_options=_DYNAMIC)
     module, device = module_of(launch), torch.cuda.current_device()
@@ -872,9 +857,9 @@ def test_dynamic_values_are_never_coarser_than_triton():
 
 @pytest.mark.parametrize("dropped", _DYNAMIC)
 def test_dynamic_invariant_catches_a_dropped_value(monkeypatch, dropped):
-    original = specialization._dynamic_key_fields
+    original = plan._dynamic_key_fields
     monkeypatch.setattr(
-        specialization,
+        plan,
         "_dynamic_key_fields",
         lambda name: () if name == dropped else original(name),
     )
@@ -1032,7 +1017,8 @@ def check_option_parameter_invariant(dynamic=()):
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compile_options import canonical_options, knob_options, live_knobs
-    from intj.specialization import call_layout, compiler_input
+    from intj.compiler import compiler_input
+    from intj.render.plan import call_layout
 
     launch = make_launcher(option_axpy, dynamic_options=dynamic, return_compiled=True)
     module, device = module_of(launch), torch.cuda.current_device()
@@ -1068,9 +1054,9 @@ def test_option_parameters_are_never_coarser_than_triton(dynamic):
 
 
 def test_option_parameter_invariant_catches_a_dropped_dynamic_value(monkeypatch):
-    original = specialization._dynamic_key_fields
+    original = plan._dynamic_key_fields
     monkeypatch.setattr(
-        specialization,
+        plan,
         "_dynamic_key_fields",
         lambda name: () if name == "num_warps" else original(name),
     )

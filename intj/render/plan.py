@@ -15,37 +15,38 @@ import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from . import _imports
-from .annotation import (
+from .. import _imports
+from ..annotation import (
+    CanonicalAnnotation,
     Param,
     ResolvedParam,
     Spec,
     canonical_value,
     resolve_annotations,
 )
-from .kernel_view import kernel_view
-from .compile_options import (
+from ..compile_options import (
     FORBIDDEN_OPTIONS,
     KNOB_OVERWRITES,
     KNOBS,
     live_knobs,
     refuse_compile_hooks,
 )
-from .errors import UnsupportedKernel
-from .options import MakeLauncherOptions
-from .render.build import require_cxx_toolchain
-from .render.key import Param as RenderParam
-from .specialization import KeyLayout, call_layout, key_layout
+from ..errors import UnsupportedKernel
+from ..options import MakeLauncherOptions
+from ..scalar_types import key_bytes
+from .build import require_cxx_toolchain
+from .key import CacheKeyField, DynamicSlot
+from .key import Param as RenderParam
 
 if TYPE_CHECKING:
-    from .grid import GridCode
+    from ..grid import GridCode
 
 # triton ships no type information
 JitFunction = Any
 
 
 class ClassGlobalWarning(RuntimeWarning):
-    """A class global keyed by its qualified name, so replacing it goes undetected.
+    """A class global that the caller promises to keep constant.
 
     Issued by `make_launcher(..., assume_constant_globals=True)`. Silence with
     `warnings.filterwarnings("ignore", category=ClassGlobalWarning)`.
@@ -73,30 +74,26 @@ class Grid:
 
 
 @dataclasses.dataclass(frozen=True)
-class BuildPlan:
-    """Everything a build needs from a resolved `MakeLauncherOptions`.
+class RenderPlan:
+    """The data derived for a build from resolved `MakeLauncherOptions`.
 
     `build_plan` returns it; nothing stores it beyond one build or `check()`.
     The target is not here: reading it is a GPU query, made by the build.
     """
 
-    option: MakeLauncherOptions  # `delayed` already called
-    jit_func: JitFunction  # checked
     params: tuple[ResolvedParam, ...]  # merged, dynamic ones marked
     layout: KeyLayout  # `params` numbered in the call, key fields placed
     compile_options: tuple[tuple[str, Any], ...]  # `options=`, checked and sorted
     #: `options=` naming a tl.constexpr parameter: baked, and only checked to
     #: be a compile option once the target is known
     baked_options: tuple[str, ...]
-    dynamic: tuple[str, ...]  # `dynamic_options`, in call order
     #: the live knobs but the declared ones; None under no_gpu
     knob_values: Mapping[str, object] | None
-    global_values: tuple[tuple[str, str, tuple[object, ...]], ...]
     grid: Grid
     doc: bytes  # C prepends the callable's name before publishing this
 
 
-def build_plan(option: MakeLauncherOptions) -> BuildPlan:
+def build_plan(option: MakeLauncherOptions) -> RenderPlan:
     """Runs every GPU-free check on `option` and returns what the build needs.
 
     In order: the option's own values; `TRITON_INTERPRET=1`, tuner wrappers
@@ -109,10 +106,10 @@ def build_plan(option: MakeLauncherOptions) -> BuildPlan:
             no torch C++ headers to build with.
         TypeError: A malformed option.
         ValueError: A malformed grid option.
+        RuntimeError: A recorded global differs from Triton's saved value.
 
     Warns:
-        ClassGlobalWarning: `assume_constant_globals=True` keyed a class
-            global by its qualified name.
+        ClassGlobalWarning: `assume_constant_globals=True` allows a class global.
     """
     dynamic = _check_values(option)
     kernel = _checked_kernel(option)
@@ -139,16 +136,12 @@ def build_plan(option: MakeLauncherOptions) -> BuildPlan:
         if option.no_gpu
         else {k: v for k, v in live_knobs().items() if k not in dynamic}
     )
-    return BuildPlan(
-        option=option,
-        jit_func=kernel,
+    return RenderPlan(
         params=resolved,
         layout=layout,
         compile_options=tuple(options.items()),
         baked_options=tuple(baked_options),
-        dynamic=dynamic,
         knob_values=knob_values,
-        global_values=global_values,
         grid=grid,
         doc=doc,
     )
@@ -247,7 +240,7 @@ def _checked_kernel(option: MakeLauncherOptions) -> JitFunction:
     if sys.version_info[:2] not in _PYTHONS:
         raise UnsupportedKernel(
             f"intj: python {'%d.%d.%d' % sys.version_info[:3]} is not supported "
-            "(CPython 3.10 to 3.14); add it to `_PYTHONS` in intj/plan.py once "
+            "(CPython 3.10 to 3.14); add it to `_PYTHONS` in intj/render/plan.py once "
             "tests/test_python_compat.py and tests/test_runtime.py pass on it"
         )
     kernel = option.jit_func
@@ -270,7 +263,6 @@ def _checked_kernel(option: MakeLauncherOptions) -> JitFunction:
                     f"intj: parameter {param.name!r} has a Param in the kernel "
                     f"signature. Use make_launcher(annotations={{{param.name!r}: Param(...)}})"
                 )
-        kernel = kernel_view(kernel)
     return kernel
 
 
@@ -366,7 +358,7 @@ def _grid(
         if option.grid_arg_num is None:
             return Grid("object")
         return Grid("dims", dims=option.grid_arg_num)
-    from .grid import compile_grid
+    from ..grid import compile_grid
 
     code = compile_grid(
         option.grid_cpp,
@@ -379,16 +371,15 @@ def _grid(
 
 def _warn_unverifiable(
     kernel: JitFunction,
-    global_values: tuple[tuple[str, str, tuple[object, ...]], ...],
+    global_values: tuple[tuple[object, ...], ...],
 ) -> None:
     classes = sorted(
-        {".".join(c[1:]) for _, _, v in global_values for c in _class_globals(v)}
+        {".".join(c[1:]) for value in global_values for c in _class_globals(value)}
     )
     if classes:
         _warn(
-            f"intj: {kernel.fn.__qualname__} reads class global(s) {classes}; intj "
-            "keys a class by its qualified name and will not detect if it is "
-            "replaced (assume_constant_globals=True)",
+            f"intj: {kernel.fn.__qualname__} reads class global(s) {classes}. "
+            "The caller promises they stay constant (assume_constant_globals=True)",
             ClassGlobalWarning,
         )
 
@@ -416,7 +407,7 @@ def _launch_doc(
     return f"({', '.join(controls + extras + values + public)}, /)\n--\n\n".encode()
 
 
-_PACKAGE = os.path.dirname(__file__) + os.sep
+_PACKAGE = os.path.dirname(os.path.dirname(__file__)) + os.sep
 
 
 def _warn(message: str, category: type[Warning]) -> None:
@@ -506,7 +497,11 @@ def _check_kernel(
         )
     if jit_func.pre_run_hooks:
         raise UnsupportedKernel("intj: kernels with pre-run hooks are not supported")
-    jit_func.cache_key  # populates used_global_vals
+    # Triton leaves its recursion placeholder behind if the dependency walk raises.
+    if jit_func.cache_key.startswith("recursion:"):
+        raise UnsupportedKernel(
+            f"intj: Triton dependency walk did not complete for {jit_func.__qualname__!r}"
+        )
     if jit_func.used_global_vals and not assume_constant_globals:
         names = sorted({name for name, _ in jit_func.used_global_vals})
         raise UnsupportedKernel(
@@ -520,7 +515,7 @@ def _check_kernel(
 
 
 def _canonical_global(value: object) -> tuple[object, ...]:
-    """Canonicalizes one global's value for the `RenderKey`.
+    """Canonicalizes one global value for validation and class warnings.
 
     Beyond `canonical_value`: tl.constexpr wrappers, tuples, enum members (by
     name) and classes (by qualified name).
@@ -550,9 +545,6 @@ def _canonical_global(value: object) -> tuple[object, ...]:
         ):
             return ("enum", kind.__module__, kind.__qualname__, name)
     if isinstance(value, type):
-        # like a JIT callee, by qualified name: the kernel's cache_key already
-        # holds the source using it, and replacing the class is the caller's
-        # promise not to (ClassGlobalWarning says so)
         return ("class", value.__module__, value.__qualname__)
     return canonical_value(value)
 
@@ -569,26 +561,199 @@ def _class_globals(canonical: tuple[object, ...]) -> Iterator[tuple[str, str, st
             yield from _class_globals(cast(tuple[object, ...], item))
 
 
-def _global_values(
-    jit_func: JitFunction,
-) -> tuple[tuple[str, str, tuple[object, ...]], ...]:
-    """Returns the globals `jit_func` reads, canonicalized for the `RenderKey`.
+def _global_values(jit_func: JitFunction) -> tuple[tuple[object, ...], ...]:
+    """Checks Triton's global snapshot and returns canonical values for warnings.
 
     The values are triton's snapshot from when it first computed `cache_key`.
 
     Raises:
         UnsupportedKernel: A global's value cannot be canonicalized.
+        RuntimeError: A global has changed since Triton hashed the function.
     """
-    values: list[tuple[str, str, tuple[object, ...]]] = []
+    values: list[tuple[object, ...]] = []
+    missing = object()
     for (name, _), (value, scope) in jit_func.used_global_vals.items():
         try:
-            canonical = _canonical_global(value)
+            values.append(_canonical_global(value))
         except ValueError:
             raise UnsupportedKernel(
                 f"intj: global variable {name!r} holds a {type(value).__qualname__} "
-                f"({value!r}), which intj cannot canonicalize into a module key "
+                f"({value!r}) outside the supported types for globals "
                 "(supported: tl.constexpr, int, float, bool, str, None, tl.dtype, "
                 "enum members, classes, and tuples of these)"
             ) from None
-        values.append((name, str(scope.get("__name__", "")), canonical))
-    return tuple(sorted(values, key=lambda item: (item[0], item[1])))
+        current = scope.get(name, missing)
+        if current != value:
+            raise RuntimeError(
+                f"Global variable {name} has changed since we compiled this kernel, "
+                f"from {value} to {current}"
+            )
+    return tuple(values)
+
+
+def _cache_key_fields(
+    annotation: CanonicalAnnotation,
+) -> tuple[CacheKeyField, ...]:
+    """Returns the unplaced key fields `annotation` contributes to the spec key."""
+    if annotation.dynamic or annotation.baked_value:
+        return ()
+    types = annotation.types
+    if annotation.kind == "constexpr":
+        if annotation.power_of_two_or_zero:
+            return (CacheKeyField("payload", 1),)
+        descriptor = types is None or len(types) > 1
+        width = 8 if types is None else max(key_bytes(ty) for ty in types)
+        return ((CacheKeyField("descriptor", 1),) if descriptor else ()) + (
+            (CacheKeyField("payload", width),) if width else ()
+        )
+    descriptor = (
+        types is None
+        or len(types) > 1
+        # A RUNTIME fact applies to at least one allowed type.
+        or any(mode is Spec.RUNTIME for _, mode in annotation.fact_modes())
+    )
+    return (CacheKeyField("descriptor", 1),) if descriptor else ()
+
+
+def _dynamic_key_fields(name: str) -> tuple[CacheKeyField, ...]:
+    """Returns one dynamic value's key fields: a kind byte and 8 value bytes.
+
+    `name` picks nothing here; the invariant
+    tests' mutation checks drop one value's fields by name.
+    """
+    del name
+    return (CacheKeyField("exact_kind", 1), CacheKeyField("exact", 8))
+
+
+def _object_capable(annotation: CanonicalAnnotation) -> bool:
+    """Returns whether a public parameter with `annotation` takes objects.
+
+    A constexpr keyed by descriptor + 8-byte payload does: str, tl.dtype and
+    JIT functions key as INTJ_B_CX_OBJECT plus an id.
+    """
+    return (
+        annotation.kind == "constexpr"
+        and annotation.types is None
+        and not annotation.power_of_two_or_zero
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Placement:
+    """Where `_layout_fields` put each key field.
+
+    Attributes:
+        fields: `(parameter index, placed field)` pairs, in the input order.
+        device_offset: The byte offset of the device slot.
+        nwords: The spec-key length, in uint64 words.
+    """
+
+    fields: tuple[tuple[int, CacheKeyField], ...]
+    device_offset: int
+    nwords: int
+
+
+def _layout_fields(fields: tuple[tuple[int, CacheKeyField], ...]) -> _Placement:
+    """Places `fields` in the key, widest first, then the device slot."""
+    ordered = sorted(enumerate(fields), key=lambda item: -item[1][1].width)
+    offsets: dict[int, int] = {}
+    offset = 0
+    for source_index, (_, field) in ordered:
+        offsets[source_index] = offset
+        offset += field.width
+    device_offset = offset
+    offset += 1
+    placed = tuple(
+        (param_index, dataclasses.replace(field, offset=offsets[source_index]))
+        for source_index, (param_index, field) in enumerate(fields)
+    )
+    return _Placement(placed, device_offset, (offset + 7) // 8)
+
+
+def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]:
+    """Numbers the parameters in the public call and gives each object one a memo.
+
+    Places no key field: `key_layout` does, once the whole key is known.
+    """
+    params: list[RenderParam] = []
+    call_index = 0
+    memo = 0
+    for p in resolved:
+        annotation = p.annotation
+        public = not annotation.baked_value and not annotation.dynamic
+        slot = None
+        if public and _object_capable(annotation):
+            slot, memo = memo, memo + 1
+        params.append(
+            RenderParam(
+                p.name, p.index, call_index if public else None, annotation, slot
+            )
+        )
+        if public:
+            call_index += 1
+    return tuple(params)
+
+
+@dataclasses.dataclass(frozen=True)
+class KeyLayout:
+    """The placement of every field in a launcher's spec key.
+
+    Attributes:
+        params: The call layout's parameters, their key fields placed.
+        device_offset: The byte offset of the device slot.
+        nwords: The spec-key length, in uint64 words.
+        dynamic: The dynamic values' slots, in call order.
+    """
+
+    params: tuple[RenderParam, ...]
+    device_offset: int
+    nwords: int
+    dynamic: tuple[DynamicSlot, ...]
+
+
+def key_layout(
+    call: Sequence[RenderParam],
+    dynamic: Sequence[str] = (),
+) -> KeyLayout:
+    """Places the key fields of `call` and of its dynamic values.
+
+    A dynamic value is keyed by its exact value, and its memo follows the
+    parameters'.
+    """
+    fields = tuple(
+        (p.index, field) for p in call for field in _cache_key_fields(p.annotation)
+    )
+    fields += tuple(
+        (-1 - j, field)
+        for j, name in enumerate(dynamic)
+        for field in _dynamic_key_fields(name)
+    )
+    placement = _layout_fields(fields)
+    params = tuple(
+        dataclasses.replace(
+            p,
+            key_fields=tuple(
+                sorted(
+                    (f for index, f in placement.fields if index == p.index),
+                    key=lambda f: f.offset,
+                )
+            ),
+        )
+        for p in call
+    )
+    placed = {
+        (index, field.kind): field.offset
+        for index, field in placement.fields
+        if index < 0
+    }
+    memo = sum(p.memo is not None for p in call)
+    slots = tuple(
+        DynamicSlot(
+            name,
+            placed.get((-1 - j, "exact")),
+            placed.get((-1 - j, "exact_kind")),
+            memo + j,
+        )
+        for j, name in enumerate(dynamic)
+    )
+    return KeyLayout(params, placement.device_offset, placement.nwords, slots)

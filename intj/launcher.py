@@ -16,9 +16,9 @@ from .compiler import KernelCompiler
 from .compiler import override_compile as override_compile
 from .errors import UnsupportedKernel as UnsupportedKernel
 from .options import OPTION_FIELDS, MakeLauncherKwargs, MakeLauncherOptions
-from .plan import BuildPlan, build_plan
 from .render import module as render_module
 from .render.build import compiler_path
+from .render.plan import RenderPlan, build_plan
 
 # triton and torch ship no type information, so everything reaching into them is
 # typed `Any` on purpose.
@@ -155,16 +155,20 @@ class LauncherState:
         """
         option = _resolved(self.c_options)
         b = build_plan(option)
-        module = render_module._build_module(b, _stub())  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
+        module = render_module._build_module(  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
+            option, b, _stub()
+        )
         grid_py = (b.grid.fn, b.grid.hidden) if b.grid.mode == "py" else ()
-        state = self._new_compile_state(b)
+        state = self._new_compile_state(option, b)
         address = module._C_init(self, _Interner(), *grid_py)
         self._compile_state = state
         return address, option, b.doc
 
-    def _new_compile_state(self, b: BuildPlan) -> KernelCompiler:
+    def _new_compile_state(
+        self, option: MakeLauncherOptions, b: RenderPlan
+    ) -> KernelCompiler:
         """Returns the Python compile state stored after initialization succeeds."""
-        return KernelCompiler.for_build(b)
+        return KernelCompiler.for_build(option, b)
 
     def _compile_miss(
         self,
@@ -288,10 +292,9 @@ def make_launcher(
         return_compiled: Return the cached Triton CompiledKernel after a
             successful launch, including on a zero-volume grid. Requires GPU
             mode.
-        assume_constant_globals: Accept a kernel that reads global variables:
-            their values when triton first hashed the kernel become part of
-            the render key, and are never checked again. Changing one
-            afterwards is unsupported and not detected.
+        assume_constant_globals: Accept a kernel that reads global variables.
+            Checks and builds compare recorded values with Triton's snapshot.
+            The caller promises those values stay constant during launches.
         ndebug: Compile the module with `NDEBUG` defined, so `assert()` in
             CPython's headers and intj's runtime is compiled out. False keeps
             them live, for debugging; it builds a separate module.

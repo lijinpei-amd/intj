@@ -65,12 +65,16 @@ int intj_launcher_base_build(...);  // Publishes the generated entry as ml_meth 
 PyObject *intj_launcher_base_call(...);  // Runs the build shim and dispatches the first call.
 ```
 
-## Build plan
+## Render plan
 
 ```python
-class BuildPlan: ...  # Checked kernel, options, layouts, and grid for one launcher build.
+class RenderPlan: ...  # Derived compile options, layout, and grid for one launcher build.
 class Grid: ...  # Grid mode and the data needed to evaluate it.
-def build_plan(option: MakeLauncherOptions) -> BuildPlan: ...  # Runs GPU-free checks and derives the plan.
+class KeyLayout: ...  # Locations of the spec-key fields.
+
+def build_plan(option: MakeLauncherOptions) -> RenderPlan: ...  # Runs GPU-free checks and derives the plan.
+def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]: ...  # Assigns public argument indices and memo slots.
+def key_layout(call: Sequence[RenderParam], dynamic: Sequence[str] = ()) -> KeyLayout: ...  # Places parameter fields, dynamic values, and the device in the key.
 ```
 
 ## Module builder
@@ -79,7 +83,7 @@ def build_plan(option: MakeLauncherOptions) -> BuildPlan: ...  # Runs GPU-free c
 class RenderKey: ...  # Identity of a generated extension and its build inputs.
 class RenderContext: ...  # Slots, checks, and other fields computed for the C++ template.
 
-def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType: ...  # Selects the backend and checks the new module's ABI.
+def _build_module(option: MakeLauncherOptions, b: RenderPlan, stub: types.ModuleType) -> types.ModuleType: ...  # Selects the backend and checks the new module's ABI.
 def load(key: RenderKey, kernel_module: str) -> types.ModuleType: ...  # Loads a new module instance from the cached or newly built binary.
 def build(so_path: Path, key: RenderKey) -> None: ...  # Compiles and installs the rendered source and extension.
 def render(key: RenderKey) -> str: ...  # Renders entry.c.jinja from RenderContext.
@@ -110,24 +114,16 @@ void intj_cache_free(intj_cache *m, void (*release)(intj_kernel *));  // Release
 ## KernelCompiler
 
 ```python
+class CompilerInput: ...  # Signature, constexpr values, and attributes for Triton.
+
 class KernelCompiler:  # Compile options and compiled-kernel cache for one launcher.
     @classmethod
-    def for_build(cls, b: BuildPlan) -> KernelCompiler: ...  # Creates the per-launcher compile state.
+    def for_build(cls, option: MakeLauncherOptions, b: RenderPlan) -> KernelCompiler: ...  # Creates the per-launcher compile state.
     def miss(self, keyblob: bytes, nparams: int, device: int,
              *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Uses the override or compiles the miss.
     def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel: ...  # Reuses or loads a compiled kernel by identity and device.
 
 def record(kernel: CompiledKernel, nparams: int) -> tuple[int, int, int, int]: ...  # Extracts the function handle, block size, shared bytes, and argument count.
-```
-
-## Specialization
-
-```python
-class KeyLayout: ...  # Locations of the spec-key fields.
-class CompilerInput: ...  # Signature, constexpr values, and attributes for Triton.
-
-def call_layout(resolved: Sequence[ResolvedParam]) -> tuple[Param, ...]: ...  # Assigns public argument indices and memo slots.
-def key_layout(call: Sequence[Param], dynamic: Sequence[str] = ()) -> KeyLayout: ...  # Places parameter fields, dynamic values, and the device in the key.
 def compiler_input(
     jit_func: JitFunction, params: Sequence[Param], public_args: Sequence[object],
     backend: Any, *, baked_values: Mapping[int, object] | None = None,

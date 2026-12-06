@@ -155,8 +155,9 @@ def test_host_launcher_builds_with_installed_triton(tmp_path):
 def test_an_unlisted_python_is_refused(monkeypatch):
     import triton
 
-    from intj import make_launcher, plan
+    from intj import make_launcher
     from intj.errors import UnsupportedKernel
+    from intj.render import plan
 
     @triton.jit
     def kernel(x):

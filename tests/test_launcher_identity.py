@@ -67,7 +67,7 @@ def test_hints_triton_accepts_compile_and_launch_as_written(tmp_path, future):
     launch = make_launcher(kernel)
     launch(*_gpu_controls(), o, x, 3.0, 16)
     torch.testing.assert_close(o, x * 3.0)
-    assert kernel.hash is None  # intj walked and compiled the kernel's view
+    assert launch.__self__._compile_state.jit_func is kernel
 
 
 _IDENTITY_STORE = """
@@ -147,7 +147,7 @@ def test_a_module_qualified_helper_compiles_and_launches(tmp_path, default):
     launch = make_launcher(module.qualified_store)
     launch(*_gpu_controls(), o, x, 3.0, 16)
     torch.testing.assert_close(o, x * 3.0)
-    assert module.qualified_store.hash is None
+    assert launch.__self__._compile_state.jit_func is module.qualified_store
 
 
 _GETATTR_DEFAULTS = """

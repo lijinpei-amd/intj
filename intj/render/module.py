@@ -27,10 +27,13 @@ from .context import ENTRY_TEMPLATE
 from .key import Param, RenderKey
 
 if TYPE_CHECKING:
-    from ..plan import BuildPlan
+    from ..options import MakeLauncherOptions
+    from .plan import RenderPlan
 
 
-def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # pyright: ignore[reportUnusedFunction]  # consumed by launcher
+def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launcher
+    option: MakeLauncherOptions, b: RenderPlan, stub: types.ModuleType
+) -> types.ModuleType:
     """Returns the loaded module for this kernel and configuration.
 
     Selects the backend and its target (`no_gpu`'s is `HOST`, with none), and
@@ -42,23 +45,24 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
             compile option name is unknown to it, or a build finds
             torch.utils.cpp_extension cannot give it torch's headers.
     """
+    jit_func = option.jit_func
     options = dict(b.compile_options)
     knob_values = b.knob_values
-    backend, target = backends.select(b.option.no_gpu)
+    backend, target = backends.select(option.no_gpu)
+    layout = b.layout
     canonical_options = None
     if target is not None:
         assert knob_values is not None, "GPU builds read knobs at the first call"
-        canonical_options = resolve(target, b.jit_func, options, {}, knob_values)
+        canonical_options = resolve(target, jit_func, options, {}, knob_values)
         # the names only: each value is canonicalized on its own miss
         refuse_unknown_options(
             canonical_options,
-            [n for n in b.dynamic if not n.startswith("knobs.")]
+            [slot.name for slot in layout.dynamic if not slot.name.startswith("knobs.")]
             + list(b.baked_options),
         )
-    layout = b.layout
     params = layout.params
     # the kernel's own name, unless python allows something C does not
-    module_name = b.jit_func.__name__
+    module_name = jit_func.__name__
     if not (module_name.isidentifier() and module_name.isascii()):
         module_name = "kernel"
     # The rendered source is a pure function of the template, the runtime header,
@@ -66,11 +70,11 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
     # itself.
     key = RenderKey(
         module_name=module_name,
-        kernel_repr=f"{b.jit_func.__module__}.{b.jit_func.__qualname__}",
+        kernel_repr=f"{jit_func.__module__}.{jit_func.__qualname__}",
         params=params,
         nwords=layout.nwords,
         device_offset=layout.device_offset,
-        verify_annotation=b.option.verify_annotation,
+        verify_annotation=option.verify_annotation,
         # Where the backend specializes on it, the pointer-range bit is always in
         # the key, even when the knob that emits it is off: a key that cannot tell
         # a > 2 GiB buffer apart would launch a tt.pointer_range=32 binary on it
@@ -90,11 +94,10 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         grid_py_mode=b.grid.mode == "py",
         grid_cpp=b.grid.code.steps if b.grid.code else None,
         grid_extra=b.grid.code.extras if b.grid.code else (),
-        return_compiled=b.option.return_compiled,
-        ndebug=b.option.ndebug,
+        return_compiled=option.return_compiled,
+        ndebug=option.ndebug,
         dynamic=layout.dynamic,
         template=ENTRY_TEMPLATE.read_bytes().hex(),
-        cache_key=b.jit_func.cache_key + (":gluon" if b.jit_func.is_gluon() else ""),
         target=(target.backend, target.arch, target.warp_size)
         if target is not None
         else ("host-only",),
@@ -106,7 +109,6 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
         build_flags=(),
         ext_suffix=sysconfig.get_config_var("EXT_SUFFIX"),
         intj_sources=intj_sources(),
-        global_values=b.global_values,
     )
 
     flags = digest_flags(key)
@@ -117,7 +119,7 @@ def _build_module(b: BuildPlan, stub: types.ModuleType) -> types.ModuleType:  # 
     )
     # Serialize load so a second caller can reuse the .so installed by the first.
     with _LOAD_LOCK:
-        module = load(key, b.jit_func.__module__)
+        module = load(key, jit_func.__module__)
     if module._C_header_size() != stub._C_header_size():
         raise ImportError(
             f"intj: {module.__file__} disagrees with _intj_launcher_base on the launcher "
@@ -142,7 +144,7 @@ def sources_digest(root: Path) -> str:
     """Returns a hash of every Python source under `root`, by path and content.
 
     The key hashes the template and the headers by content, but the Python that
-    turns a key into C -- `render/context.py`, `specialization.py`,
+    turns a key into C -- `render/context.py`, `render/plan.py`,
     `scalar_types.py` and what they import -- would otherwise be covered by
     intj's version alone, so a fixed renderer would keep loading the module
     its broken predecessor built.  All of intj, rather than a list of the

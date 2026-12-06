@@ -8,21 +8,25 @@ refusals still apply to whatever it returns.
 from __future__ import annotations
 
 import dataclasses
+import operator
+import sys
 import threading
 import weakref
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from . import _imports
 from . import backend as backends
 from . import compile_options
+from .annotation import CanonicalAnnotation, Spec, canonical_value
 from .errors import UnsupportedKernel
 from .render.key import Param
-from .specialization import CompilerInput, compiler_input
+from .scalar_types import fact_applies, is_integer
 
 if TYPE_CHECKING:
     from .launcher import Launcher
-    from .plan import BuildPlan
+    from .options import MakeLauncherOptions
+    from .render.plan import RenderPlan
 
 # triton ships no type information
 JitFunction = Any
@@ -203,21 +207,21 @@ class KernelCompiler:
         return cls(None)
 
     @classmethod
-    def for_build(cls, b: BuildPlan) -> KernelCompiler:
+    def for_build(cls, option: MakeLauncherOptions, b: RenderPlan) -> KernelCompiler:
         """Returns the compiler of a launcher's misses, for its checked build."""
-        _, target = backends.select(b.option.no_gpu)
+        _, target = backends.select(option.no_gpu)
         if target is None:
             return cls.host()
         return cls(
-            b.jit_func,
+            option.jit_func,
             dict(b.compile_options),
             b.knob_values,
-            return_compiled=b.option.return_compiled,
+            return_compiled=option.return_compiled,
             params=b.layout.params,
             baked_values={
                 p.index: p.baked for p in b.params if p.annotation.baked_value
             },
-            dynamic=b.dynamic,
+            dynamic=tuple(slot.name for slot in b.layout.dynamic),
         )
 
     def _canonical(
@@ -347,3 +351,234 @@ def override_compile(launcher: Launcher, fn: Callable[..., Any]) -> Callable[[],
         state.override = previous
 
     return restore
+
+
+@dataclasses.dataclass(frozen=True)
+class CompilerInput:
+    """The final annotated ASTSource identity, with its original Python constants.
+
+    `attrs` holds each parameter's facts; `bare` the parameters Triton's launch
+    lists in its attrs with no facts (`(i,): []`). Both enter
+    `ASTSource.hash()`, so the source hashes as Triton's own does, but an empty
+    entry never changes the binary: only `attrs` is compared. A Triton-typed
+    integer is listed for 3 and not for 1, under one intj key.
+    """
+
+    signature: tuple[tuple[str, str], ...]
+    constants: tuple[tuple[tuple[int, ...], tuple[object, ...]], ...]
+    attrs: tuple[tuple[tuple[int, ...], tuple[tuple[str, int], ...]], ...]
+    values: tuple[tuple[tuple[int, ...], object], ...] = dataclasses.field(
+        compare=False, hash=False, repr=False
+    )
+    bare: tuple[tuple[int, ...], ...] = dataclasses.field(
+        default=(), compare=False, hash=False
+    )
+
+    def ast_source(self, jit_func: JitFunction) -> Any:
+        """Returns the triton `ASTSource` (`GluonASTSource` for Gluon) to compile.
+
+        Its attrs list parameters in Triton's order, empty entries included.
+        """
+        _imports.ensure_triton_imported()
+        source_type = _imports.ASTSource
+        if jit_func.is_gluon():
+            # not cached with the rest: importing gluon costs ~35 ms
+            from triton.experimental.gluon._runtime import GluonASTSource
+
+            source_type = GluonASTSource
+        entries = [
+            *((path, [list(attr) for attr in attrs]) for path, attrs in self.attrs),
+            *((path, []) for path in self.bare),
+        ]
+        return source_type(
+            jit_func,
+            dict(self.signature),
+            dict(self.values),
+            dict(sorted(entries, key=lambda entry: entry[0])),
+        )
+
+
+class _TensorRange:
+    """An exact tensor as Triton sees it, but with the range intj measures.
+
+    `ptr_range()` reads only what the C launcher reads for the same tensor:
+    nothing unless the parameter's pointer-range fact is `RUNTIME` (any other
+    behavior discards Triton's answer), and then the tensor's own `ptr_range()`
+    under `PTR_RANGE` when it has one, else the storage size.
+    Off, the tensor's `ptr_range` attribute is never looked up.
+    """
+
+    def __init__(
+        self, tensor: Any, annotation: CanonicalAnnotation, observed: bool | None
+    ) -> None:
+        self.dtype = tensor.dtype
+        self._tensor = tensor
+        self._pointer: int = tensor.data_ptr()
+        self._measured = annotation.pointer_range_32 is Spec.RUNTIME
+        self._override = annotation.ptr_range
+        self._observed = observed
+
+    def data_ptr(self) -> int:
+        return self._pointer
+
+    def ptr_range(self) -> object:
+        if not self._measured:
+            return 0
+        if self._observed is not None:
+            return 0 if self._observed else 2**31
+        if self._override and hasattr(self._tensor, "ptr_range"):
+            return self._tensor.ptr_range()  # looked up again, as Triton does
+        return self._tensor.untyped_storage().nbytes()
+
+
+def _is_tensor(value: object) -> bool:
+    """Whether the C launcher decodes `value` as a tensor: exact types only."""
+    torch = sys.modules.get("torch")  # a tensor's module is loaded
+    return torch is not None and type(value) in (torch.Tensor, torch.nn.Parameter)
+
+
+def _triton_specialize(
+    value: object, *, backend: Any, is_const: bool, specialize: bool, align: bool
+) -> tuple[str, Any]:
+    _imports.ensure_triton_imported()
+    return _imports.native_specialize_impl(backend, value, is_const, specialize, align)
+
+
+def compiler_input(
+    jit_func: JitFunction,
+    params: Sequence[Param],
+    public_args: Sequence[object],
+    backend: Any,
+    *,
+    baked_values: Mapping[int, object] | None = None,
+    ranges: Mapping[int, bool] | None = None,
+) -> CompilerInput:
+    """Returns the annotated compiler input triton would build for one call.
+
+    `public_args` are the call's public arguments; fixed ones come from
+    `baked_values`. Annotated facts apply as declared; `RUNTIME` ones are
+    specialized the way triton does. `ranges` holds, by parameter index,
+    whether a tensor's range is within 2 GiB as the spec key already measured
+    it; Triton is told that rather than measuring again.
+    """
+    signature: list[tuple[str, str]] = []
+    constants: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
+    attrs: list[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = []
+    values: list[tuple[tuple[int, ...], object]] = []
+    bare: list[tuple[int, ...]] = []
+    for param in params:
+        annotation = param.annotation
+        if param.call_index is None:
+            assert baked_values is not None, (
+                "fixed values must accompany their canonical annotations"
+            )
+            value = baked_values[param.index]
+        else:
+            value = public_args[param.call_index]
+        ty = "constexpr"
+        desc = ""
+        if annotation.kind == "argument":
+            fixed_type = annotation.types is not None and len(annotation.types) == 1
+            effective = annotation.types[0] if fixed_type and annotation.types else None
+            modes = annotation.fact_modes()
+            runtime = any(mode is Spec.RUNTIME for _, mode in modes)
+            if annotation.triton_typed and is_integer(effective):
+                value = _launched_int(value)
+            assumed_one = fixed_type and annotation.equal_to_one is Spec.ASSUME
+            inferred_desc = None
+            if not assumed_one and (not fixed_type or runtime):
+                # A typed value keeps the facts Triton gives the value itself, as
+                # its binder does: `("*fp32",) + specialize_impl(value)[1:]`. An
+                # int address is divisible or not but has no pointer range; None
+                # and a bool have neither.
+                inference_value = value
+                if _is_tensor(value):
+                    inference_value = _TensorRange(
+                        value,
+                        annotation,
+                        None if ranges is None else ranges.get(param.index),
+                    )
+                inferred, inferred_desc = _triton_specialize(
+                    inference_value,
+                    backend=backend,
+                    is_const=jit_func.params[param.index].is_const,
+                    specialize=runtime,
+                    align=annotation.aligned_16 is Spec.RUNTIME,
+                )
+                if not fixed_type:
+                    # The native primitive folds only None and integer 1.
+                    effective = (
+                        (None if value is None else "i32")
+                        if inferred == "constexpr"
+                        else inferred
+                    )
+            ty = effective or "constexpr"
+            if fact_applies(effective, "equal_to_one") and (
+                annotation.equal_to_one is Spec.ASSUME
+                or annotation.equal_to_one is Spec.RUNTIME
+                and value == 1
+            ):
+                ty = "constexpr"
+                if annotation.equal_to_one is Spec.ASSUME:
+                    value = 1
+            if ty != "constexpr":
+                desc = "".join(
+                    char
+                    # aligned_16 and pointer_range_32
+                    for (field, mode), char in zip(modes[1:], "DS")
+                    if fact_applies(effective, field)
+                    and (
+                        mode is Spec.ASSUME
+                        or mode is Spec.RUNTIME
+                        and isinstance(inferred_desc, str)
+                        and char in inferred_desc
+                    )
+                )
+        path = (param.index,)
+        signature.append((param.name, ty))
+        parsed: tuple[tuple[str, int], ...] = ()
+        if ty == "constexpr":
+            constants.append((path, canonical_value(value)))
+            values.append((path, value))
+        elif desc:
+            parsed = tuple((name, amount) for name, amount in backend.parse_attr(desc))
+        if parsed:
+            attrs.append((path, parsed))
+        elif ty == "constexpr" or _lists_attrs(
+            jit_func.params[param.index], annotation, ty, value
+        ):
+            bare.append(path)
+    return CompilerInput(
+        tuple(signature), tuple(constants), tuple(attrs), tuple(values), tuple(bare)
+    )
+
+
+def _lists_attrs(
+    jit_param: Any, annotation: CanonicalAnnotation, ty: str, value: object
+) -> bool:
+    # Triton lists a runtime parameter whose specialize_impl key is a str: not
+    # under do_not_specialize, nor a bool or a float. A Triton-typed one keeps
+    # the key of its value, which is the int 1 for 1 and None for a bool, a
+    # float or None.
+    if jit_param.do_not_specialize or not fact_applies(ty, "aligned_16"):
+        return False
+    if annotation.triton_typed:
+        return not (
+            value is None
+            or type(value) in (bool, float)
+            or type(value) is int
+            and value == 1
+        )
+    return True
+
+
+def _launched_int(value: object) -> object:
+    # What a Triton-typed integer launches, which its C decode converts with
+    # PyLong_AsLongLong (or PyLong_AsUnsignedLongLong, which takes ints only):
+    # an int's own value, else `__index__`'s. A bool stays a bool: neither
+    # Triton nor the key derives a fact from it.
+    if value is None or type(value) is bool or type(value) is int:
+        return value
+    if isinstance(value, int):
+        return int.__index__(value)
+    return operator.index(cast(Any, value))

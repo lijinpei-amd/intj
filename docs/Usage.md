@@ -186,31 +186,29 @@ still compiles or finds the kernel but does not dispatch it. It needs GPU mode.
 
 `assume_constant_globals=True` accepts a kernel that reads global variables
 (`X = tl.constexpr(...)`, or a plain value a `constexpr_function` reads),
-which is refused by default. It is a caller promise: **those globals never
-change after the kernel is first hashed** (at `check()`, the first time
-Triton computes its `cache_key`). Their values then become part of the
-render key, so different values use different extension binaries. A launch never
-reads them again -- no hit-path cost. Changing one afterwards is unsupported
-and **not detected**: the launcher keeps launching what it built, and a later
-cache miss compiles with the new value under the old identity. Triton raises
-instead, on every launch. Values must be `tl.constexpr` wrappers, `int`,
+which is refused by default. The caller promises **those globals stay constant
+after Triton hashes the kernel**. `check()` and first build compare the live
+values with the original JIT function's saved snapshot. A change raises
+`RuntimeError`, including when building a second launcher from that function.
+Launches skip revalidation under the caller's promise.
+A hit after a global changes still uses the cached GPU kernel, and a later miss
+can compile with the new value under the previously computed identity. The
+launcher extension can be reused across different global values when the other
+render inputs match. Values must be `tl.constexpr` wrappers, `int`,
 `float`, `bool`, `str`, `None`, `tl.dtype`, enum members (Gluon's
 `PropagateNan.ALL`), classes, or tuples of these; anything else raises
 `UnsupportedKernel` naming the global and its type. Only the globals `check()`'s
 walk records are covered: see [Globals](#globals).
 
-A class global (a `NamedTuple` the kernel constructs, a Gluon layout class such as
-`AMDWMMALayout`) is keyed by `module.qualname`, like a called `@triton.jit`
-function; the kernel's source is already in the key. Replacing the class under the
-same name is not detected, so each launcher emits an `intj.ClassGlobalWarning`
-(a `RuntimeWarning`) on every `check()` and again at its build, naming the classes;
-launches never warn.
+A class global, such as a `NamedTuple` the kernel constructs or a Gluon layout
+class like `AMDWMMALayout`, is subject to the same promise. Each launcher emits
+an `intj.ClassGlobalWarning` (a `RuntimeWarning`) on every `check()` and at its
+build, naming the classes.
 Silence it with
 `warnings.filterwarnings("ignore", category=intj.ClassGlobalWarning)` or
-`-W ignore::intj.ClassGlobalWarning`. A plain (not `tl.constexpr`) global is not
-in Triton's own compile-cache key, so Triton hands two kernels that differ only
-in one the same binary. intj keeps them in separate modules but compiles under
-Triton's key, so the same holds for intj: see [Globals](#globals).
+`-W ignore::intj.ClassGlobalWarning`. Two kernels that differ only in a plain
+global can receive the same GPU binary from Triton's compile cache. INTJ uses
+that cache for kernel compilation. See [Globals](#globals).
 
 #### `ndebug`
 
@@ -344,26 +342,26 @@ signature. A parameter that Triton leaves untyped uses ordinary runtime
 inference. See [Triton-typed parameters](#triton-typed-parameters) for the
 signature types INTJ supports.
 
-`check()` runs Triton's dependency walk on private copies of the kernel and
-its callees. A signature that the walk rejects, such as one with an
-unquoted `typing.Optional[...]`, raises Triton's error. A reference such as
-`x: Tensor` with `from torch import Tensor` is subject to the same global
-checks as other references the walk records.
+`check()` reads `cache_key` on the supplied Triton JIT function. A signature
+that Triton's dependency walk rejects, such as one with an unquoted
+`typing.Optional[...]`, raises Triton's error. If a failed walk leaves a
+recursion placeholder in the function's cache, subsequent checks refuse it.
+A reference such as `x: Tensor` with `from torch import Tensor` is subject to
+the same global checks as other references the walk records.
 
 #### Globals
 
-`check()`'s walk decides which globals a kernel reads: the kernel and each
-`@triton.jit` function it calls by name, module attribute or closure. The walk
-is Triton's own, with a closure's names shadowing the module's, a direct
-`cfg.G` read counted as a global of `cfg`, and, on Triton 3.7, each callee
-walked before its globals merge. Those globals meet the policy of
-[`assume_constant_globals`](#assume_constant_globals). A default may read
-anything, as Triton allows: `n=cfg.G` and `n=getattr(cfg, "G")` both work.
+The installed Triton version supplies the dependency walk and its recorded
+globals. INTJ applies [`assume_constant_globals`](#assume_constant_globals) to
+that record. Defaults such as `n=cfg.G` and `n=getattr(cfg, "G")` follow
+Triton's handling of values evaluated at function definition time.
 
 Known limitations, as in native Triton:
 - **Reads the walk does not see** are neither refused nor keyed: the value at
-  the first compile is baked into the binary. They are `getattr` and `hasattr`
-  on a module, a module alias (`local: tl.constexpr = cfg`), a function reached
+  the first compile is baked into the binary. These can include direct reads
+  such as `cfg.G`, reads through a shadowed closure name, and globals of a cold
+  callee on Triton 3.7. They also include `getattr` and `hasattr` on a module,
+  a module alias (`local: tl.constexpr = cfg`), a function reached
   through `getattr`, a local alias or an argument (with its globals), and a
   dynamic read in a `triton.constexpr_function` (`getattr(cfg, "G")`,
   `vars(...)`). Keep such state in arguments.
@@ -538,7 +536,7 @@ first launch that hits it:
 - `TRITON_INTERPRET=1` (a kernel decorated while it is on is an
   `InterpretedFunction`, which intj cannot analyze either). Turning it on after
   the build does not stop a built launcher.
-- CPython other than 3.10 to 3.14 (`_PYTHONS` in `intj/plan.py`): the launch
+- CPython other than 3.10 to 3.14 (`_PYTHONS` in `intj/render/plan.py`): the launch
   path reads CPython's int and float objects directly (`runtime/cpython_abi.h`),
   so a version it was not tested on is refused rather than read with a
   neighbour's layout.

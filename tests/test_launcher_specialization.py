@@ -139,7 +139,7 @@ def test_template_backend_branches_compile(
 ):
     from intj.annotation import resolve_annotations
     from intj.backend import BACKENDS, HOST
-    from intj.specialization import call_layout, key_layout
+    from intj.render.plan import call_layout, key_layout
 
     backend = BACKENDS.get(backend_name, HOST)
     layout = key_layout(

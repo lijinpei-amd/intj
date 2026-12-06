@@ -83,8 +83,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
         misses.
     """
     from intj.backend import current_target
-    from intj.compiler import KernelCompiler
-    from intj.specialization import compiler_input
+    from intj.compiler import KernelCompiler, compiler_input
     from triton.backends.compiler import GPUTarget
     from triton.compiler import make_backend
 
@@ -289,7 +288,7 @@ def test_device_only_key_compiler_input_invariant(
     attrs,
 ):
     """A key holding only the device byte compiles once, with the declared input."""
-    from intj.specialization import CompilerInput
+    from intj.compiler import CompilerInput
 
     scalar_kernel, annotation = _unwrap(scalar_kernel, annotation, tmp_path)
     native, compiler_input, calls = _recording_input_launcher(
@@ -323,7 +322,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     import importlib.util
 
     from intj.annotation import resolve_annotations
-    from intj.specialization import call_layout, key_layout
+    from intj.render.plan import call_layout, key_layout
 
     names = [f"p{i}" for i in range(nparams)]
     cxnames = [f"C{i}" for i in range(nconstexpr)]
@@ -396,7 +395,7 @@ _GRID_CPP = (
     [
         {"nwords": 5},
         {"dynamic": (DynamicSlot("num_warps", 8, 16, 0),)},
-        {"cache_key": "d"},
+        {"compiler": ("gcc", "14")},
         {"grid_cpp": (Step("grid_output", a=Operand("int", 2)),)},
     ],
 )

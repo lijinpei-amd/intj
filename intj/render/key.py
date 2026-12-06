@@ -90,16 +90,14 @@ class DynamicSlot:
 class RenderKey:
     """Everything the rendered `.so` depends on, hashed into its digest.
 
-    Anything that changes the generated code, the compiled binary, or which
-    kernel its launchers compile has to appear here: two launchers
-    whose keys match share one `.so`, so a missing field means a stale module.
+    Two launchers whose keys match share one `.so`. Include the inputs that
+    determine the generated launcher code and its compiled extension.
     `RenderContext.from_key` derives what `entry.c.jinja` renders from it.
     """
 
     # What the render does not read: it is a pure function of the template,
     # the runtime headers (hashed into `build_flags`) and the fields after these.
     template: str  # entry.c.jinja bytes, hex
-    cache_key: str  # jit_func.cache_key plus AST language: source and callees
     target: tuple[Any, ...]  # backend, arch, warp size
     options: str  # canonicalized compile options, hashed by triton
     triton: tuple[Any, ...]  # triton version and libtriton identity
@@ -111,11 +109,6 @@ class RenderKey:
     #: `render.module.intj_sources()`: intj's Python sources, by content.  The
     #: render is written in them, and the version is one of them.
     intj_sources: str
-    #: `assume_constant_globals=True`: the globals the kernel reads, by value.
-    #: triton's `cache_key` hashes only the `tl.constexpr` ones; a plain global
-    #: (a tuple read by a `constexpr_function`) would otherwise let two
-    #: different values share a binary despite describing different globals.
-    global_values: tuple[tuple[str, str, tuple[object, ...]], ...]
 
     # What the render reads, through `RenderContext`.
     module_name: str
