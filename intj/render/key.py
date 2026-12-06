@@ -12,14 +12,31 @@ from ..annotation import CanonicalAnnotation
 
 
 @dataclasses.dataclass(frozen=True)
+class CacheKeyField:
+    """One field of a parameter's spec key.
+
+    Attributes:
+        kind: What the field holds (`"descriptor"`, `"payload"`, `"exact_kind"`,
+            `"exact"`, ...).
+        width: The field size in bytes.
+        offset: The byte offset in the key, or -1 until the layout places it.
+    """
+
+    kind: str
+    width: int
+    offset: int = -1
+
+
+@dataclasses.dataclass(frozen=True)
 class Param:
-    """One declared kernel parameter, as the render needs it."""
+    """One kernel parameter with its resolved annotation and placed key fields."""
 
     name: str
     index: int
     call_index: int | None
     annotation: CanonicalAnnotation
     memo: int | None = None  # this slot's intj_memo, if it takes objects
+    key_fields: tuple[CacheKeyField, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)

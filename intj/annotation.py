@@ -61,142 +61,6 @@ class Fact(str, enum.Enum):
     PTR_RANGE = "ptr_range"
     POWER_OF_TWO_OR_ZERO = "power_of_two_or_zero"
 
-    @staticmethod
-    def resolve_one(
-        name: str,
-        types: tuple[str | None, ...],
-        fixed: Mapping[str, str],
-        spec: Spec | None,
-        spec_default: Spec,
-        baked: object,
-    ) -> Spec:
-        """Resolves ONE and folds its mode when the value is baked."""
-        mode = Fact._resolve_spec_imp(name, Fact.ONE, types, fixed, spec, spec_default)
-        if baked is UNSET or mode is Spec.NEVER:
-            return mode
-        return Fact._resolve_baked_spec_impl(name, Fact.ONE, mode, baked == 1)
-
-    @staticmethod
-    def resolve_div16(
-        name: str,
-        types: tuple[str | None, ...],
-        fixed: Mapping[str, str],
-        spec: Spec | None,
-        spec_default: Spec,
-        baked: object,
-    ) -> Spec:
-        """Resolves DIV16 and folds its mode when the value is baked."""
-        mode = Fact._resolve_spec_imp(
-            name, Fact.DIV16, types, fixed, spec, spec_default
-        )
-        if baked is UNSET or mode is Spec.NEVER:
-            return mode
-        return Fact._resolve_baked_spec_impl(
-            name, Fact.DIV16, mode, cast(int, baked) % 16 == 0
-        )
-
-    @staticmethod
-    def resolve_range32(
-        name: str,
-        types: tuple[str | None, ...],
-        fixed: Mapping[str, str],
-        spec: Spec | None,
-        spec_default: Spec,
-    ) -> Spec:
-        """Resolves the storage-size range mode using the launcher default."""
-        return Fact._resolve_spec_imp(
-            name, Fact.RANGE32, types, fixed, spec, spec_default
-        )
-
-    @staticmethod
-    def resolve_ptr_range(
-        name: str,
-        types: tuple[str | None, ...],
-        fixed: Mapping[str, str],
-        entries: Mapping[Fact, Spec],
-    ) -> Spec:
-        """Resolves the opt-in range measurement which shares RANGE32's attribute."""
-        mode = Fact._resolve_spec_imp(
-            name, Fact.PTR_RANGE, types, fixed, entries.get(Fact.PTR_RANGE), Spec.NEVER
-        )
-        if (
-            mode is not Spec.NEVER
-            and entries.get(Fact.RANGE32, Spec.NEVER) is not Spec.NEVER
-        ):
-            raise ValueError(
-                f"intj: parameter {name!r}: choose either RANGE32 or PTR_RANGE"
-            )
-        return mode
-
-    @staticmethod
-    def resolve_power_of_two_or_zero(
-        name: str,
-        kind: str,
-        types: tuple[str | None, ...] | None,
-        spec: Spec | None,
-        baked: object,
-    ) -> bool:
-        """Resolves compact constexpr encoding against the declared type allowlist."""
-        if spec is None:
-            return False
-        if kind != "constexpr":
-            raise ValueError(
-                f"intj: parameter {name!r}: POWER_OF_TWO_OR_ZERO applies to tl.constexpr parameters"
-            )
-        if spec is Spec.RUNTIME:
-            raise ValueError(
-                f"intj: parameter {name!r}: POWER_OF_TWO_OR_ZERO requires ASSUME or NEVER"
-            )
-        if spec is Spec.NEVER:
-            return False
-        if types is not None and not all(is_integer(ty) for ty in types):
-            raise ValueError(
-                f"intj: parameter {name!r} power_of_two_or_zero needs an integer type"
-            )
-        if baked is not UNSET and (
-            type(baked) is not int or not (baked == 0 or abs(baked).bit_count() == 1)
-        ):
-            raise ValueError(
-                f"intj: parameter {name!r} baked value is not a power of two or zero"
-            )
-        return True
-
-    @staticmethod
-    def _resolve_spec_imp(
-        name: str,
-        fact: Fact,
-        types: tuple[str | None, ...],
-        fixed: Mapping[str, str],
-        spec: Spec | None,
-        default: Spec,
-    ) -> Spec:
-        """Resolves the shared mode rules for runtime facts."""
-        field = Fact.RANGE32.value if fact is Fact.PTR_RANGE else fact.value
-        applies = any(fact_applies(ty, field) for ty in types)
-        restriction = fixed.get(field)
-        if spec is None:
-            return default if applies and restriction is None else Spec.NEVER
-        if not applies:
-            raise ValueError(
-                f"intj: parameter {name!r}: {fact.name} does not apply to type {list(types)}"
-            )
-        if restriction is not None and spec is not Spec.NEVER:
-            raise ValueError(
-                f"intj: parameter {name!r}: {restriction} fixes "
-                f"{fact.name} at NEVER; {spec.name} is refused"
-            )
-        return spec
-
-    @staticmethod
-    def _resolve_baked_spec_impl(
-        name: str, fact: Fact, spec: Spec, holds: bool
-    ) -> Spec:
-        if spec is Spec.ASSUME and not holds:
-            raise ValueError(
-                f"intj: parameter {name!r} baked value violates {fact.value}"
-            )
-        return Spec.ASSUME if holds else Spec.NEVER
-
 
 RUNTIME = Spec.RUNTIME
 ASSUME = Spec.ASSUME
@@ -302,24 +166,8 @@ def __getattr__(name: str) -> Any:
 
 
 @dataclasses.dataclass(frozen=True)
-class CacheKeyField:
-    """One field of a parameter's spec key.
-
-    Attributes:
-        kind: What the field holds (`"descriptor"`, `"payload"`, `"exact_kind"`,
-            `"exact"`, ...).
-        width: The field size in bytes.
-        offset: The byte offset in the key, or -1 until the layout places it.
-    """
-
-    kind: str
-    width: int
-    offset: int = -1
-
-
-@dataclasses.dataclass(frozen=True)
 class CanonicalAnnotation:
-    """The resolved, validated annotation of one parameter, as keyed and rendered.
+    """The resolved, validated annotation of one parameter.
 
     `equal_to_one`, `aligned_16` and `pointer_range_32` hold the runtime
     modes. `ptr_range` selects the measurement for the resolved range mode.
@@ -332,7 +180,6 @@ class CanonicalAnnotation:
     pointer_range_32: Spec
     power_of_two_or_zero: bool
     baked_value: tuple[object, ...]
-    key_fields: tuple[CacheKeyField, ...] = ()
     #: a tl.constexpr named in `dynamic_options`: passed and keyed with the
     #: dynamic values, not among the kernel arguments
     dynamic: bool = False
@@ -500,16 +347,36 @@ def _resolve_param(
         raise ValueError(
             f"intj: parameter {name!r}: {next(iter(entries)).name} applies to runtime parameters"
         )
-    power = Fact.resolve_power_of_two_or_zero(
-        name, kind, declared_types, power_spec, baked
-    )
+    if power_spec is not None and kind != "constexpr":
+        raise ValueError(
+            f"intj: parameter {name!r}: POWER_OF_TWO_OR_ZERO applies to tl.constexpr parameters"
+        )
+    if power_spec is Spec.RUNTIME:
+        raise ValueError(
+            f"intj: parameter {name!r}: POWER_OF_TWO_OR_ZERO requires ASSUME or NEVER"
+        )
+    power = power_spec is not None and power_spec is not Spec.NEVER
+    if power:
+        if declared_types is not None and not all(
+            is_integer(ty) for ty in declared_types
+        ):
+            raise ValueError(
+                f"intj: parameter {name!r} power_of_two_or_zero needs an integer type"
+            )
+        if baked is not UNSET and (
+            type(baked) is not int or not (baked == 0 or abs(baked).bit_count() == 1)
+        ):
+            raise ValueError(
+                f"intj: parameter {name!r} baked value is not a power of two or zero"
+            )
     if kind == "constexpr":
         one = aligned = pointer_range = Spec.NEVER
         ptr_range = False
     else:
         one, aligned, pointer_range, ptr_range = _resolve_runtime_facts(
             name,
-            _fixed_facts(param, triton_type),
+            param,
+            triton_type,
             types,
             entries,
             spec_default,
@@ -527,20 +394,6 @@ def _resolve_param(
         ptr_range=ptr_range,
     )
     return ResolvedParam(name, index, annotation, baked)
-
-
-def _fixed_facts(param: Any, triton_type: str) -> dict[str, str]:
-    """Returns the facts Triton fixes at NEVER for a runtime parameter, each with why."""
-    fixed: dict[str, str] = {}
-    if triton_type:
-        # Triton's binder keeps a typed parameter's annotated type and never
-        # folds 1: `("i32",) + specialize_impl(...)[1:]`
-        fixed["equal_to_one"] = f"its Triton type {triton_type}"
-    if param.do_not_specialize_on_alignment:
-        fixed["aligned_16"] = "do_not_specialize_on_alignment"
-    if param.do_not_specialize:  # specialize=False drops the pointer range too
-        fixed.update(dict.fromkeys(FACT_NAMES, "do_not_specialize"))
-    return fixed
 
 
 def _baked_types(
@@ -580,30 +433,86 @@ def _baked_types(
     return types
 
 
+def _resolve_spec_imp(
+    name: str,
+    fact: Fact,
+    types: tuple[str | None, ...],
+    restriction: str | None,
+    spec: Spec | None,
+    default: Spec,
+) -> Spec:
+    """Resolves the shared mode rules for runtime facts."""
+    field = RANGE32.value if fact is PTR_RANGE else fact.value
+    applies = any(fact_applies(ty, field) for ty in types)
+    if spec is None:
+        return default if applies and restriction is None else Spec.NEVER
+    if not applies:
+        raise ValueError(
+            f"intj: parameter {name!r}: {fact.name} does not apply to type {list(types)}"
+        )
+    if restriction is not None and spec is not Spec.NEVER:
+        raise ValueError(
+            f"intj: parameter {name!r}: {restriction} fixes "
+            f"{fact.name} at NEVER; {spec.name} is refused"
+        )
+    return spec
+
+
 def _resolve_runtime_facts(
     name: str,
-    fixed: Mapping[str, str],
+    param: Any,
+    triton_type: str,
     types: tuple[str | None, ...] | None,
     entries: Mapping[Fact, Spec],
     spec_default: Spec,
     baked: object,
 ) -> tuple[Spec, Spec, Spec, bool]:
     """Resolves runtime facts and checks that their modes can coexist."""
+    # Triton's binder keeps the annotated type for an integer equal to 1.
+    fixed_one = f"its Triton type {triton_type}" if triton_type else None
+    fixed_alignment = (
+        "do_not_specialize_on_alignment"
+        if param.do_not_specialize_on_alignment
+        else None
+    )
+    fixed_all = "do_not_specialize" if param.do_not_specialize else None
+
     # An untyped argument may be an integer or a pointer, so every fact applies.
     branches = types if types is not None else ("i32", "*fp32")
-    one = Fact.resolve_one(name, branches, fixed, entries.get(ONE), spec_default, baked)
-    aligned = Fact.resolve_div16(
-        name, branches, fixed, entries.get(DIV16), spec_default, baked
+    one, aligned, storage, method = (
+        _resolve_spec_imp(name, fact, branches, restriction, entries.get(fact), default)
+        for fact, restriction, default in (
+            (ONE, fixed_all or fixed_one, spec_default),
+            (DIV16, fixed_all or fixed_alignment, spec_default),
+            (RANGE32, fixed_all, spec_default),
+            (PTR_RANGE, fixed_all, Spec.NEVER),
+        )
     )
-    storage = Fact.resolve_range32(
-        name, branches, fixed, entries.get(RANGE32), spec_default
-    )
-    method = Fact.resolve_ptr_range(name, branches, fixed, entries)
+    if baked is not UNSET:
+        if one is not Spec.NEVER:
+            holds_one = baked == 1
+            if one is Spec.ASSUME and not holds_one:
+                raise ValueError(
+                    f"intj: parameter {name!r} baked value violates {ONE.value}"
+                )
+            one = Spec.ASSUME if holds_one else Spec.NEVER
+        if aligned is not Spec.NEVER:
+            holds_alignment = cast(int, baked) % 16 == 0
+            if aligned is Spec.ASSUME and not holds_alignment:
+                raise ValueError(
+                    f"intj: parameter {name!r} baked value violates {DIV16.value}"
+                )
+            aligned = Spec.ASSUME if holds_alignment else Spec.NEVER
+
+    use_ptr_range = method is not Spec.NEVER
+    if use_ptr_range and entries.get(RANGE32, Spec.NEVER) is not Spec.NEVER:
+        raise ValueError(
+            f"intj: parameter {name!r}: choose either RANGE32 or PTR_RANGE"
+        )
     if one is Spec.ASSUME and aligned is Spec.ASSUME:
         for branch in branches:
             if is_integer(branch):
                 raise ValueError(
                     f"intj: parameter {name!r} has impossible {branch} branch"
                 )
-    use_ptr_range = method is not Spec.NEVER
     return one, aligned, method if use_ptr_range else storage, use_ptr_range

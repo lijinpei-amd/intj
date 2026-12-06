@@ -966,6 +966,12 @@ def test_canonical_baked_values_preserve_python_kind_and_bits(tmp_path):
             "choose either RANGE32 or PTR_RANGE",
         ),
         ("x", Param(value=16, spec={PTR_RANGE: RUNTIME}), "PTR_RANGE does not apply"),
+        pytest.param(
+            "x",
+            Param(value=16, spec={ONE: ASSUME, PTR_RANGE: RUNTIME}),
+            "PTR_RANGE does not apply",
+            id="spec-before-baked-value",
+        ),
         (
             "x: tl.constexpr",
             Param(spec={POWER_OF_TWO_OR_ZERO: RUNTIME}),
@@ -1149,7 +1155,7 @@ def test_make_launcher_resolves_before_target_discovery(tmp_path, monkeypatch):
 def test_layout_key_fields_are_grouped_by_descending_alignment(
     widths, expected_offsets, device_offset, nwords
 ):
-    from intj.annotation import CacheKeyField
+    from intj.render.key import CacheKeyField
     from intj.specialization import _layout_fields
 
     layout = _layout_fields(
@@ -1183,10 +1189,7 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
     )
     layout = key_layout(call_layout(resolved))
     params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
-    fields = [
-        tuple((f.kind, f.width, f.offset) for f in p.annotation.key_fields)
-        for p in params
-    ]
+    fields = [tuple((f.kind, f.width, f.offset) for f in p.key_fields) for p in params]
     assert fields == [
         (("payload", 8, 0), ("descriptor", 1, 12)),
         (("payload", 4, 8), ("descriptor", 1, 13)),

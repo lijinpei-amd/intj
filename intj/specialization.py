@@ -16,14 +16,8 @@ from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
 from . import _imports
-from .annotation import (
-    CacheKeyField,
-    CanonicalAnnotation,
-    ResolvedParam,
-    Spec,
-    canonical_value,
-)
-from .render.key import DynamicSlot, Param
+from .annotation import CanonicalAnnotation, ResolvedParam, Spec, canonical_value
+from .render.key import CacheKeyField, DynamicSlot, Param
 from .scalar_types import fact_applies, is_integer, key_bytes
 
 # triton ships no type information
@@ -169,14 +163,11 @@ def key_layout(
     params = tuple(
         dataclasses.replace(
             p,
-            annotation=dataclasses.replace(
-                p.annotation,
-                key_fields=tuple(
-                    sorted(
-                        (f for index, f in placement.fields if index == p.index),
-                        key=lambda f: f.offset,
-                    )
-                ),
+            key_fields=tuple(
+                sorted(
+                    (f for index, f in placement.fields if index == p.index),
+                    key=lambda f: f.offset,
+                )
             ),
         )
         for p in call

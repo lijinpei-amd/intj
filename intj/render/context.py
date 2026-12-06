@@ -12,9 +12,9 @@ import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..annotation import CacheKeyField, CanonicalAnnotation, Spec
+from ..annotation import CanonicalAnnotation, Spec
 from ..scalar_types import SCALARS, is_float, is_integer, is_pointer, narrowness
-from .key import DynamicSlot, Param, RenderKey, Step
+from .key import CacheKeyField, DynamicSlot, Param, RenderKey, Step
 
 ENTRY_TEMPLATE = Path(__file__).parent / "entry.c.jinja"
 
@@ -298,7 +298,7 @@ def _auto_parts(key: RenderKey) -> tuple[AutoPart, ...]:
     parts = {
         field.offset // 4
         for p in key.params
-        for field in p.annotation.key_fields
+        for field in p.key_fields
         if field.width == 1
     }
     parts.add(key.device_offset // 4)
@@ -366,7 +366,7 @@ def _param_view(
 ) -> ParamView:
     a = p.annotation
     fields: dict[str, CacheKeyField] = {}
-    for field in a.key_fields:
+    for field in p.key_fields:
         fields.setdefault(field.kind, field)
     constexpr = a.kind == "constexpr"
     types = a.types

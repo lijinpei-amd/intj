@@ -344,10 +344,10 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     assert [p.name for p in params] == names + cxnames
     assert [p.index for p in params] == list(range(nparams + nconstexpr))
     assert [p.call_index for p in params] == list(range(nparams + nconstexpr))
-    assert [p.annotation.key_fields[0].offset for p in params[:nparams]] == [
+    assert [p.key_fields[0].offset for p in params[:nparams]] == [
         8 * nconstexpr + i for i in range(nparams)
     ]
-    assert [p.annotation.key_fields[0].offset for p in params[nparams:]] == [
+    assert [p.key_fields[0].offset for p in params[nparams:]] == [
         8 * i for i in range(nconstexpr)
     ]
     assert device_offset == 8 * nconstexpr + nparams + nconstexpr
@@ -627,11 +627,11 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
 
     assert (len(blob), np_) == (key.nwords * 8, nparams)
     for param in key.params[:nparams]:
-        (field,) = param.annotation.key_fields
+        (field,) = param.key_fields
         assert (field.kind, field.width) == ("descriptor", 1)
         assert blob[field.offset] == b_i32
     for param, value, width in zip(key.params[nparams:], args[nparams:], (8, 4, 2, 1)):
-        (field,) = param.annotation.key_fields
+        (field,) = param.key_fields
         assert (field.kind, field.width) == ("payload", width)
         assert blob[field.offset : field.offset + width] == value.to_bytes(
             width, "little"
@@ -643,7 +643,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
         alt = list(args)
         alt[i] = 16
         other, _ = launch.__self__.spec_key(0, *alt)
-        offset = key.params[i].annotation.key_fields[0].offset
+        offset = key.params[i].key_fields[0].offset
         assert other[offset] == b_i32 + 1
         assert [b for j, b in enumerate(other) if j != offset] == [
             b for j, b in enumerate(blob) if j != offset
