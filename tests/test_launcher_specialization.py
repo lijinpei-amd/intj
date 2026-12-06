@@ -139,21 +139,18 @@ def test_template_backend_branches_compile(
 ):
     from intj.annotation import resolve_annotations
     from intj.backend import BACKENDS, HOST
-    from intj.render.plan import _call_layout, _key_layout
+    from intj.render.plan import _launcher_params, _spec_key
 
     backend = BACKENDS.get(backend_name, HOST)
-    layout = _key_layout(
-        _call_layout(
-            resolve_annotations(
-                device_kernel,
-                {"x": Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER})},
-            )
+    variable_args, _, _ = _launcher_params(
+        resolve_annotations(
+            device_kernel,
+            {"x": Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER})},
         )
     )
     key = _make_render_key(
-        params=layout.params,
-        nwords=layout.nwords,
-        device_offset=layout.device_offset,
+        variable_args=variable_args,
+        spec_key=_spec_key(variable_args),
         driver_path="/intj-test-no-driver.so",
         launch_symbol=backend.launch_symbol,
         error_symbol=backend.error_symbol,

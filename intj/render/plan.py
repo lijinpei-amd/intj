@@ -11,6 +11,7 @@ import dataclasses
 import inspect
 import os
 import sys
+import types
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -28,6 +29,7 @@ from ..compile_options import (
     FORBIDDEN_OPTIONS,
     KNOB_OVERWRITES,
     KNOBS,
+    CompileOptionsPlan,
     live_knobs,
     refuse_compile_hooks,
 )
@@ -35,8 +37,13 @@ from ..errors import UnsupportedKernel
 from ..options import MakeLauncherOptions
 from ..scalar_types import key_bytes
 from .build import require_cxx_toolchain
-from .key import CacheKeyField, DynamicSlot
-from .key import Param as RenderParam
+from .key import (
+    BakedKernelParam,
+    CacheKeyField,
+    KernelSpecKey,
+    LauncherParamDynamicOption,
+    LauncherParamVariableArgument,
+)
 
 if TYPE_CHECKING:
     from ..grid import GridCode
@@ -62,15 +69,13 @@ class Grid:
             `"cpp"` (`grid_cpp`) or `"py"` (`grid_py`).
         dims: `grid_arg_num`, in `"dims"` mode.
         code: `grid_cpp` compiled, in `"cpp"` mode.
-        fn: The `grid_cpp` def or the `grid_py` callable.
-        hidden: `grid_py`'s fixed values: the baked parameters', in signature order.
+        fn: The `grid_py` callable, in `"py"` mode.
     """
 
     mode: Literal["object", "dims", "cpp", "py"]
     dims: int | None = None
     code: GridCode | None = None
     fn: Any = None
-    hidden: tuple[object, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -81,16 +86,20 @@ class RenderPlan:
     The target is not here: reading it is a GPU query, made by the build.
     """
 
-    kernel_params: tuple[ResolvedParam, ...]  # merged, dynamic ones marked
-    layout: KernelSpecKayLayout  # launcher argument positions and spec-key fields
-    compile_options: tuple[tuple[str, Any], ...]  # `options=`, checked and sorted
-    #: `options=` naming a tl.constexpr parameter: baked, and only checked to
-    #: be a compile option once the target is known
-    baked_options: tuple[str, ...]
-    #: the live knobs but the declared ones; None under no_gpu
-    knob_values: Mapping[str, object] | None
+    variable_args: tuple[LauncherParamVariableArgument, ...]
+    dynamic_options: tuple[LauncherParamDynamicOption, ...]
+    baked_params: tuple[BakedKernelParam, ...]
+    spec_key: KernelSpecKey
+    compile_options: CompileOptionsPlan
     grid: Grid
-    doc: bytes  # C prepends the callable's name before publishing this
+
+    @property
+    def doc(self) -> bytes:
+        """The arguments and delimiter for the launcher's C doc string.
+
+        C prepends the callable's name before publishing this.
+        """
+        return _launch_doc(self.variable_args, self.dynamic_options, self.grid)
 
 
 def build_plan(option: MakeLauncherOptions) -> RenderPlan:
@@ -118,30 +127,33 @@ def build_plan(option: MakeLauncherOptions) -> RenderPlan:
     if not option.no_gpu:  # a host build compiles nothing
         refuse_compile_hooks()
     global_values = _global_values(kernel) if option.assume_constant_globals else ()
-    resolved, compile_options, baked_options = _resolve_options(
-        option, kernel, options, dynamic
-    )
-    numbered = _call_layout(resolved)
-    grid = _grid(option, resolved, numbered, dynamic)
+    resolved, base_options = _resolve_options(option, kernel, options, dynamic)
+    variable_args, dynamic_options, baked_params = _launcher_params(resolved, dynamic)
+    grid = _grid(option, variable_args, dynamic_options, baked_params)
     require_cxx_toolchain()
     _warn_unverifiable(kernel, global_values)
-    layout = _key_layout(numbered, dynamic=dynamic)
-    doc = _launch_doc(layout.params, grid, dynamic)
+    spec_key = _spec_key(variable_args, dynamic_options)
     # a declared knob is per call: leaving its live value out keeps it out
     # of the RenderKey, so it cannot build a module per value
-    knob_values = (
-        None
+    compile_options = CompileOptionsPlan(
+        base=types.MappingProxyType(base_options),
+        knobs=None
         if option.no_gpu
-        else {k: v for k, v in live_knobs().items() if k not in dynamic}
+        else types.MappingProxyType(
+            {k: v for k, v in live_knobs().items() if k not in dynamic}
+        ),
+        deferred_names=(
+            *(opt.name for opt in dynamic_options if not opt.name.startswith("knobs.")),
+            *(name for name in options if name not in base_options),
+        ),
     )
     return RenderPlan(
-        kernel_params=resolved,
-        layout=layout,
+        variable_args=variable_args,
+        dynamic_options=dynamic_options,
+        baked_params=baked_params,
+        spec_key=spec_key,
         compile_options=compile_options,
-        baked_options=baked_options,
-        knob_values=knob_values,
         grid=grid,
-        doc=doc,
     )
 
 
@@ -269,8 +281,8 @@ def _resolve_options(
     kernel: JitFunction,
     options: Mapping[str, Any],
     dynamic: tuple[str, ...],
-) -> tuple[tuple[ResolvedParam, ...], tuple[tuple[str, Any], ...], tuple[str, ...]]:
-    """Returns resolved parameters, base compile options, and baked option names.
+) -> tuple[tuple[ResolvedParam, ...], dict[str, Any]]:
+    """Returns resolved parameters and non-parameter base compile options.
 
     Keep the full `options` mapping through dynamic validation so a baked
     option still conflicts with a dynamic declaration. Module building checks
@@ -358,33 +370,35 @@ def _resolve_options(
                 )
             p = dataclasses.replace(p, annotation=dataclasses.replace(a, dynamic=True))
         marked.append(p)
-    base = tuple((name, value) for name, value in options.items() if name not in baked)
-    return tuple(marked), base, tuple(baked)
+    base = {name: value for name, value in options.items() if name not in baked}
+    return tuple(marked), base
 
 
 def _grid(
     option: MakeLauncherOptions,
-    resolved: tuple[ResolvedParam, ...],
-    numbered: tuple[RenderParam, ...],
-    dynamic: tuple[str, ...],
+    variable_args: tuple[LauncherParamVariableArgument, ...],
+    dynamic_options: tuple[LauncherParamDynamicOption, ...],
+    baked_params: tuple[BakedKernelParam, ...],
 ) -> Grid:
     """Returns the launcher's grid, `grid_cpp` compiled."""
     if option.grid_py is not None:
-        baked = tuple(p.baked for p in resolved if p.annotation.baked_value)
-        return Grid("py", fn=option.grid_py, hidden=baked)
+        return Grid("py", fn=option.grid_py)
     if option.grid_cpp is None:
         if option.grid_arg_num is None:
             return Grid("object")
         return Grid("dims", dims=option.grid_arg_num)
     from ..grid import compile_grid
 
-    code = compile_grid(
-        option.grid_cpp,
-        numbered,
-        {p.index: p.baked for p in resolved if p.annotation.baked_value},
-        dynamic,
-    )
-    return Grid("cpp", code=code, fn=option.grid_cpp)
+    arg_offsets = {
+        **{
+            opt.name: i
+            for i, opt in enumerate(dynamic_options)
+            if opt.kernel_param_index is not None
+        },
+        **{p.name: len(dynamic_options) + p.call_index for p in variable_args},
+    }
+    baked_by_name = {p.name: p.value for p in baked_params}
+    return Grid("cpp", code=compile_grid(option.grid_cpp, arg_offsets, baked_by_name))
 
 
 def _warn_unverifiable(
@@ -403,15 +417,17 @@ def _warn_unverifiable(
 
 
 def _launch_doc(
-    params: Sequence[RenderParam], grid: Grid, dynamic: Sequence[str]
+    variable_args: Sequence[LauncherParamVariableArgument],
+    dynamic_options: Sequence[LauncherParamDynamicOption],
+    grid: Grid,
 ) -> bytes:
     """Returns the arguments and delimiter for the launcher's C doc string.
 
     Its controls (`device`, `stream`, grid) are renamed away from kernel names.
     """
-    public = [p.name for p in params if p.call_index is not None]
+    public = [p.name for p in variable_args]
     extras = list(grid.code.extras) if grid.code else []
-    values = [name.replace(".", "_") for name in dynamic]
+    values = [opt.name.replace(".", "_") for opt in dynamic_options]
     grid_names = {
         "object": ["grid"],
         "dims": ["grid_x", "grid_y", "grid_z"][: grid.dims or 0],
@@ -597,22 +613,7 @@ def _object_capable(annotation: CanonicalAnnotation) -> bool:
     )
 
 
-@dataclasses.dataclass(frozen=True)
-class _Placement:
-    """Where `_layout_fields` put each key field.
-
-    Attributes:
-        fields: `(parameter index, placed field)` pairs, in the input order.
-        device_offset: The byte offset of the device slot.
-        nwords: The spec-key length, in uint64 words.
-    """
-
-    fields: tuple[tuple[int, CacheKeyField], ...]
-    device_offset: int
-    nwords: int
-
-
-def _layout_fields(fields: tuple[tuple[int, CacheKeyField], ...]) -> _Placement:
+def _layout_fields(fields: tuple[tuple[int, CacheKeyField], ...]) -> KernelSpecKey:
     """Places `fields` in the key, widest first, then the device slot."""
     ordered = sorted(enumerate(fields), key=lambda item: -item[1][1].width)
     offsets: dict[int, int] = {}
@@ -626,93 +627,56 @@ def _layout_fields(fields: tuple[tuple[int, CacheKeyField], ...]) -> _Placement:
         (param_index, dataclasses.replace(field, offset=offsets[source_index]))
         for source_index, (param_index, field) in enumerate(fields)
     )
-    return _Placement(placed, device_offset, (offset + 7) // 8)
+    return KernelSpecKey(placed, device_offset, (offset + 7) // 8)
 
 
-def _call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]:
-    """Numbers the parameters in the public call and gives each object one a memo.
-
-    Places no key field: `_key_layout` does, once the whole key is known.
-    """
-    params: list[RenderParam] = []
-    call_index = 0
+def _launcher_params(
+    resolved: Sequence[ResolvedParam],
+    dynamic: Sequence[str] = (),
+) -> tuple[
+    tuple[LauncherParamVariableArgument, ...],
+    tuple[LauncherParamDynamicOption, ...],
+    tuple[BakedKernelParam, ...],
+]:
+    """Splits `resolved` into launcher variable arguments, dynamic options, and baked params."""
+    variable_args: list[LauncherParamVariableArgument] = []
+    baked_params: list[BakedKernelParam] = []
+    dynamic_indices: dict[str, int] = {}
     memo = 0
     for p in resolved:
-        annotation = p.annotation
-        public = not annotation.baked_value and not annotation.dynamic
-        slot = None
-        if public and _object_capable(annotation):
-            slot, memo = memo, memo + 1
-        params.append(
-            RenderParam(
-                p.name, p.index, call_index if public else None, annotation, slot
-            )
-        )
-        if public:
-            call_index += 1
-    return tuple(params)
-
-
-@dataclasses.dataclass(frozen=True)
-class KernelSpecKayLayout:
-    """The placement of every field in a launcher's spec key.
-
-    Attributes:
-        params: The call layout's parameters, their key fields placed.
-        device_offset: The byte offset of the device slot.
-        nwords: The spec-key length, in uint64 words.
-        dynamic: The dynamic values' slots, in call order.
-    """
-
-    params: tuple[RenderParam, ...]
-    device_offset: int
-    nwords: int
-    dynamic: tuple[DynamicSlot, ...]
-
-
-def _key_layout(
-    call: Sequence[RenderParam],
-    dynamic: Sequence[str] = (),
-) -> KernelSpecKayLayout:
-    """Places the key fields of `call` and of its dynamic values.
-
-    A dynamic value is keyed by its exact value, and its memo follows the
-    parameters'.
-    """
-    fields = tuple(
-        (p.index, field) for p in call for field in _cache_key_fields(p.annotation)
-    )
-    fields += tuple(
-        (-1 - j, field)
-        for j, name in enumerate(dynamic)
-        for field in _dynamic_key_fields(name)
-    )
-    placement = _layout_fields(fields)
-    params = tuple(
-        dataclasses.replace(
-            p,
-            key_fields=tuple(
-                sorted(
-                    (f for index, f in placement.fields if index == p.index),
-                    key=lambda f: f.offset,
+        a = p.annotation
+        if a.dynamic:
+            dynamic_indices[p.name] = p.index
+        elif a.baked_value:
+            baked_params.append(BakedKernelParam(p.name, p.index, a, p.baked))
+        else:
+            slot = None
+            if _object_capable(a):
+                slot, memo = memo, memo + 1
+            variable_args.append(
+                LauncherParamVariableArgument(
+                    p.name, p.index, len(variable_args), a, slot
                 )
-            ),
-        )
-        for p in call
-    )
-    placed = {
-        (index, field.kind): field.offset
-        for index, field in placement.fields
-        if index < 0
-    }
-    memo = sum(p.memo is not None for p in call)
-    slots = tuple(
-        DynamicSlot(
-            name,
-            placed.get((-1 - j, "exact")),
-            placed.get((-1 - j, "exact_kind")),
-            memo + j,
-        )
+            )
+    dynamic_options = tuple(
+        LauncherParamDynamicOption(name, memo + j, dynamic_indices.get(name))
         for j, name in enumerate(dynamic)
     )
-    return KernelSpecKayLayout(params, placement.device_offset, placement.nwords, slots)
+    return tuple(variable_args), dynamic_options, tuple(baked_params)
+
+
+def _spec_key(
+    variable_args: Sequence[LauncherParamVariableArgument],
+    dynamic_options: Sequence[LauncherParamDynamicOption] = (),
+) -> KernelSpecKey:
+    """Places the key fields of `variable_args` and `dynamic_options`."""
+    fields = tuple(
+        (p.index, field)
+        for p in variable_args
+        for field in _cache_key_fields(p.annotation)
+    ) + tuple(
+        (-1 - j, field)
+        for j, opt in enumerate(dynamic_options)
+        for field in _dynamic_key_fields(opt.name)
+    )
+    return _layout_fields(fields)

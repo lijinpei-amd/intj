@@ -818,11 +818,11 @@ def check_dynamic_invariant():
     from intj.backend import current_target
     from intj.compile_options import canonical_options, knob_options, live_knobs
     from intj.compiler import _split_dynamic, compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
 
     launch = make_launcher(dyn_axpy, dynamic_options=_DYNAMIC)
     module, device = module_of(launch), torch.cuda.current_device()
-    params = _call_layout(resolve_annotations(dyn_axpy, None))
+    params, _, _ = _launcher_params(resolve_annotations(dyn_axpy, None))
     target = current_target()
     backend, knobs_now = make_backend(target), live_knobs()
     x = torch.randn(64, device="cuda")
@@ -1018,11 +1018,11 @@ def check_option_parameter_invariant(dynamic=()):
     from intj.backend import current_target
     from intj.compile_options import canonical_options, knob_options, live_knobs
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
 
     launch = make_launcher(option_axpy, dynamic_options=dynamic, return_compiled=True)
     module, device = module_of(launch), torch.cuda.current_device()
-    params = _call_layout(resolve_annotations(option_axpy, None))
+    params, _, _ = _launcher_params(resolve_annotations(option_axpy, None))
     names = option_axpy.arg_names
     target = current_target()
     backend, knobs_now = make_backend(target), live_knobs()

@@ -17,7 +17,7 @@ from .errors import UnsupportedKernel
 
 if TYPE_CHECKING:
     from .annotation import ResolvedParam
-    from .render.key import Param
+    from .render.key import BakedKernelParam, LauncherParamVariableArgument
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,8 +157,38 @@ def refuse_unknown_options(parsed: Any, names: Iterable[str]) -> None:
         raise UnsupportedKernel(f"intj: unknown compile option(s) {sorted(unknown)}")
 
 
+@dataclasses.dataclass(frozen=True)
+class CompileOptionsPlan:
+    """How a launcher resolves Triton compile options for its build and misses."""
+
+    base: Mapping[str, Any]  # fixed non-parameter `options=`, checked and sorted
+    knobs: (
+        Mapping[str, object] | None
+    )  # live knobs minus dynamic ones; None under no_gpu
+    deferred_names: tuple[str, ...] = ()  # option names validated once target is known
+
+    def resolve_for_module(self, target: Any, jit_func: Any) -> Any:
+        assert self.knobs is not None, "GPU builds read knobs at the first call"
+        canonical = resolve(target, jit_func, self.base, {}, self.knobs)
+        refuse_unknown_options(canonical, self.deferred_names)
+        return canonical
+
+    def resolve_miss(
+        self,
+        target: Any,
+        jit_func: Any,
+        overlay: Mapping[str, Any],
+        dyn_knobs: Mapping[str, object],
+    ) -> Any:
+        assert self.knobs is not None, "GPU misses have build-time knobs"
+        return resolve(
+            target, jit_func, self.base, overlay, {**self.knobs, **dyn_knobs}
+        )
+
+
 def parameter_options(
-    backend: Any, params: Iterable[ResolvedParam | Param]
+    backend: Any,
+    params: Iterable[ResolvedParam | LauncherParamVariableArgument | BakedKernelParam],
 ) -> tuple[str, ...]:
     """Returns the tl.constexpr parameters that double as compile options.
 

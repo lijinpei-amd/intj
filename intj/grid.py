@@ -9,16 +9,13 @@ import dataclasses
 import inspect
 import textwrap
 import types
-from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, cast
+from collections.abc import Mapping
+from typing import cast
 
 from . import _imports
 from .errors import UnsupportedKernel
 from .render.key import Operand, Step
 from .scalar_types import fits
-
-if TYPE_CHECKING:
-    from .render.key import Param
 
 _BUILTIN_MIN = builtins.min
 
@@ -39,18 +36,16 @@ class GridCode:
 
 def compile_grid(
     fn: object,
-    params: Sequence[Param],
-    baked: Mapping[int, object],
-    dynamic: Sequence[str] = (),
+    arg_offsets: Mapping[str, int],
+    baked: Mapping[str, object],
 ) -> GridCode:
     """Validates `fn` without executing it and emits one checked native evaluator.
 
     Args:
         fn: The annotated grid function.
-        params: The launcher's kernel parameters.
-        baked: Baked values by parameter index.
-        dynamic: The `dynamic_options` names: their values sit between the
-            grid extras and the public arguments.
+        arg_offsets: Non-baked kernel parameter names mapped to their call
+            position after `extras` (dynamic options, then variable arguments).
+        baked: Baked kernel parameter values by name.
 
     Raises:
         UnsupportedKernel: `fn` is outside the native subset.
@@ -95,7 +90,7 @@ def compile_grid(
     ):
         raise fail(body, "grid_cpp source does not match the function parameters")
 
-    by_name = {param.name: param for param in params}
+    kernel_names = set(arg_offsets) | set(baked)
     kinds: dict[str, str] = {}
     extras: list[str] = []
     for arg in ordered_args:
@@ -113,12 +108,12 @@ def compile_grid(
             )
         kinds[arg.arg] = kind
         if arg in signature.kwonlyargs:
-            if arg.arg in by_name:
+            if arg.arg in kernel_names:
                 raise fail(
                     arg, f"grid_cpp extra {arg.arg!r} must not name a kernel parameter"
                 )
             extras.append(arg.arg)
-        elif arg.arg not in by_name:
+        elif arg.arg not in kernel_names:
             raise fail(
                 arg, f"grid_cpp parameter {arg.arg!r} must name a kernel parameter"
             )
@@ -157,12 +152,10 @@ def compile_grid(
         bound[name] = var, kind
         if name in extras:
             index = extras.index(name)
-        elif (param := by_name[name]).annotation.dynamic:
-            index = len(extras) + list(dynamic).index(name)
-        elif param.call_index is not None:
-            index = len(extras) + len(dynamic) + param.call_index
+        elif name in arg_offsets:
+            index = len(extras) + arg_offsets[name]
         else:
-            value = baked[param.index]
+            value = baked[name]
             if (
                 kind == "int"
                 and type(value) is not int

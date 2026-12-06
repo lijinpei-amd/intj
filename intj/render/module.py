@@ -20,11 +20,10 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _imports
 from .. import backend as backends
-from ..compile_options import refuse_unknown_options, resolve
 from ..scalar_types import dtype_index_table, is_pointer, live_dtypes, triton_name
 from .build import compiler_identity, digest_flags, load
 from .context import ENTRY_TEMPLATE
-from .key import Param, RenderKey
+from .key import BakedKernelParam, LauncherParamVariableArgument, RenderKey
 
 if TYPE_CHECKING:
     from ..options import MakeLauncherOptions
@@ -46,21 +45,12 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
             torch.utils.cpp_extension cannot give it torch's headers.
     """
     jit_func = option.jit_func
-    options = dict(b.compile_options)
-    knob_values = b.knob_values
     backend, target = backends.select(option.no_gpu)
-    layout = b.layout
-    canonical_options = None
-    if target is not None:
-        assert knob_values is not None, "GPU builds read knobs at the first call"
-        canonical_options = resolve(target, jit_func, options, {}, knob_values)
-        # the names only: each value is canonicalized on its own miss
-        refuse_unknown_options(
-            canonical_options,
-            [slot.name for slot in layout.dynamic if not slot.name.startswith("knobs.")]
-            + list(b.baked_options),
-        )
-    params = layout.params
+    canonical_options = (
+        b.compile_options.resolve_for_module(target, jit_func)
+        if target is not None
+        else None
+    )
     # the kernel's own name, unless python allows something C does not
     module_name = jit_func.__name__
     if not (module_name.isidentifier() and module_name.isascii()):
@@ -71,9 +61,10 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
     key = RenderKey(
         module_name=module_name,
         kernel_repr=f"{jit_func.__module__}.{jit_func.__qualname__}",
-        params=params,
-        nwords=layout.nwords,
-        device_offset=layout.device_offset,
+        variable_args=b.variable_args,
+        baked_params=tuple(dataclasses.replace(p, value=None) for p in b.baked_params),
+        dynamic_options=b.dynamic_options,
+        spec_key=b.spec_key,
         verify_annotation=option.verify_annotation,
         # Where the backend specializes on it, the pointer-range bit is always in
         # the key, even when the knob that emits it is off: a key that cannot tell
@@ -89,14 +80,13 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
         cxx_abi=_cxx_abi(),
         python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
-        pointer_types=_pointer_types(params),
+        pointer_types=_pointer_types((*b.variable_args, *b.baked_params)),
         grid_arg_num=b.grid.dims,
         grid_py_mode=b.grid.mode == "py",
         grid_cpp=b.grid.code.steps if b.grid.code else None,
         grid_extra=b.grid.code.extras if b.grid.code else (),
         return_compiled=option.return_compiled,
         ndebug=option.ndebug,
-        dynamic=layout.dynamic,
         template=ENTRY_TEMPLATE.read_bytes().hex(),
         target=(target.backend, target.arch, target.warp_size)
         if target is not None
@@ -178,7 +168,9 @@ def _torch_version() -> str:
     return str(_imports.torch.__version__)
 
 
-def _pointer_types(params: Sequence[Param]) -> tuple[tuple[str, int], ...]:
+def _pointer_types(
+    params: Sequence[LauncherParamVariableArgument | BakedKernelParam],
+) -> tuple[tuple[str, int], ...]:
     """Resolves explicit pointer names to the live torch dtype codes `dtype_index_table` maps."""
     wanted = {
         ty[1:]

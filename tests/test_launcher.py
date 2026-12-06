@@ -648,7 +648,7 @@ def annotated_baked(x, BLOCK: tl.constexpr, o, bias):
 def _make_render_key(**overrides):
     """Returns a valid two-parameter `RenderKey` with `overrides` applied."""
     from intj.annotation import ResolvedParam
-    from intj.render.plan import _call_layout, _key_layout
+    from intj.render.plan import _launcher_params, _spec_key
 
     ordinary = CanonicalAnnotation(
         kind="argument",
@@ -667,18 +667,15 @@ def _make_render_key(**overrides):
         aligned_16=NEVER,
         pointer_range_32=NEVER,
     )
-    layout = _key_layout(
-        _call_layout(
-            (ResolvedParam("x", 0, ordinary), ResolvedParam("BLOCK", 1, constexpr))
-        )
+    variable_args, _, _ = _launcher_params(
+        (ResolvedParam("x", 0, ordinary), ResolvedParam("BLOCK", 1, constexpr))
     )
-    params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
+    spec_key = _spec_key(variable_args)
     fields = dict(
         module_name="m",
         kernel_repr="a.b",
-        params=params,
-        nwords=nwords,
-        device_offset=device_offset,
+        variable_args=variable_args,
+        spec_key=spec_key,
         verify_annotation=False,
         spec_pointer_range=1,
         driver_path="/driver.so",

@@ -68,13 +68,17 @@ PyObject *intj_launcher_base_call(...);  // Runs the build shim and dispatches t
 ## Render plan
 
 ```python
-class RenderPlan: ...  # Derived compile options, layout, and grid for one launcher build.
+class RenderPlan: ...  # Derived launcher params, spec key, compile options plan, and grid for one build.
 class Grid: ...  # Grid mode and the data needed to evaluate it.
-class KernelSpecKayLayout: ...  # Locations of the spec-key fields.
+class LauncherParamDynamicOption: ...  # One dynamic option parameter of a launcher.
+class LauncherParamVariableArgument: ...  # One variable kernel-argument parameter of a launcher.
+class BakedKernelParam: ...  # One kernel parameter whose value is baked into the launcher.
+class KernelSpecKey: ...  # Placed spec-key fields, device byte offset, and word count.
+class CompileOptionsPlan: ...  # Base options, build-time knobs, and deferred names for resolving compile options.
 
 def build_plan(option: MakeLauncherOptions) -> RenderPlan: ...  # Runs GPU-free checks and derives the plan.
-def _call_layout(resolved: Sequence[ResolvedParam]) -> tuple[RenderParam, ...]: ...  # Assigns public argument indices and memo slots.
-def _key_layout(call: Sequence[RenderParam], dynamic: Sequence[str] = ()) -> KernelSpecKayLayout: ...  # Places parameter fields, dynamic values, and the device in the key.
+def _launcher_params(resolved: Sequence[ResolvedParam], dynamic: Sequence[str] = ()) -> tuple[tuple[LauncherParamVariableArgument, ...], tuple[LauncherParamDynamicOption, ...], tuple[BakedKernelParam, ...]]: ...  # Splits resolved kernel params into launcher params and baked params.
+def _spec_key(variable_args: Sequence[LauncherParamVariableArgument], dynamic_options: Sequence[LauncherParamDynamicOption] = ()) -> KernelSpecKey: ...  # Places parameter fields, dynamic values, and the device in the spec key.
 ```
 
 ## Module builder
@@ -125,8 +129,9 @@ class KernelCompiler:  # Compile options and compiled-kernel cache for one launc
 
 def record(kernel: CompiledKernel, nparams: int) -> tuple[int, int, int, int]: ...  # Extracts the function handle, block size, shared bytes, and argument count.
 def compiler_input(
-    jit_func: JitFunction, params: Sequence[Param], public_args: Sequence[object],
-    backend: Any, *, baked_values: Mapping[int, object] | None = None,
+    jit_func: JitFunction, variable_args: Sequence[LauncherParamVariableArgument], public_args: Sequence[object],
+    backend: Any, *, baked_params: Sequence[BakedKernelParam] = (),
+    dynamic_params: Mapping[int, object] | None = None,
     ranges: Mapping[int, bool] | None = None,
 ) -> CompilerInput: ...  # Derives the compiler input for the same specialization keyed by the native entry.
 ```

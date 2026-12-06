@@ -13,13 +13,13 @@ from ..annotation import CanonicalAnnotation
 
 @dataclasses.dataclass(frozen=True)
 class CacheKeyField:
-    """One field of a parameter's spec key.
+    """One field of the kernel spec key.
 
     Attributes:
         kind: What the field holds (`"descriptor"`, `"payload"`, `"exact_kind"`,
-            `"exact"`, ...).
+            `"exact"`).
         width: The field size in bytes.
-        offset: The byte offset in the key, or -1 until the layout places it.
+        offset: The byte offset in the key, or -1 until placed.
     """
 
     kind: str
@@ -28,15 +28,54 @@ class CacheKeyField:
 
 
 @dataclasses.dataclass(frozen=True)
-class Param:
-    """One kernel parameter with its resolved annotation and placed key fields."""
+class KernelSpecKey:
+    """Placed fields of a launcher's kernel spec key (`owner >= 0` param, `< 0` dynamic)."""
+
+    fields: tuple[tuple[int, CacheKeyField], ...]
+    device_offset: int
+    nwords: int
+
+    def fields_of(self, owner: int) -> tuple[CacheKeyField, ...]:
+        return tuple(
+            sorted((f for i, f in self.fields if i == owner), key=lambda f: f.offset)
+        )
+
+    def field_map(self, owner: int) -> dict[str, CacheKeyField]:
+        return {f.kind: f for i, f in self.fields if i == owner}
+
+
+@dataclasses.dataclass(frozen=True)
+class LauncherParamDynamicOption:
+    """One `dynamic_options` parameter of a launcher, in call order."""
+
+    name: str  # compile option or `knobs.<group>.<name>`
+    memo: int  # its intj_memo in the launcher's trailing arrays
+    kernel_param_index: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class LauncherParamVariableArgument:
+    """One variable kernel-argument parameter of a launcher, in call order."""
+
+    name: str
+    index: int  # position in the @triton.jit kernel signature
+    call_index: int  # position among the launcher's variable arguments
+    annotation: CanonicalAnnotation
+    memo: int | None = None  # this slot's intj_memo, if it takes objects
+
+
+@dataclasses.dataclass(frozen=True)
+class BakedKernelParam:
+    """One kernel parameter whose value is baked into the launcher.
+
+    `value` holds the live Python object on `RenderPlan`; `RenderKey` strips it
+    to `None` (the canonical JSON-serializable tag lives in `annotation.baked_value`).
+    """
 
     name: str
     index: int
-    call_index: int | None
     annotation: CanonicalAnnotation
-    memo: int | None = None  # this slot's intj_memo, if it takes objects
-    key_fields: tuple[CacheKeyField, ...] = ()
+    value: object = dataclasses.field(default=None, compare=False, hash=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -77,26 +116,15 @@ class Step:
 
 
 @dataclasses.dataclass(frozen=True)
-class DynamicSlot:
-    """One `dynamic_options` entry, as the render needs it."""
-
-    name: str  # compile option or `knobs.<group>.<name>`
-    value_offset: int | None  # None only under an invariant test's mutation
-    kind_offset: int | None
-    memo: int  # its intj_memo in the launcher's trailing arrays
-
-
-@dataclasses.dataclass(frozen=True)
 class RenderKey:
     """Everything the rendered `.so` depends on, hashed into its digest.
 
     Two launchers whose keys match share one `.so`. Include the inputs that
     determine the generated launcher code and its compiled extension.
-    `RenderContext.from_key` derives what `entry.c.jinja` renders from it.
+    `RenderContext.from_key` derives the remaining values `entry.c.jinja` reads.
     """
 
-    # What the render does not read: it is a pure function of the template,
-    # the runtime headers (hashed into `build_flags`) and the fields after these.
+    # Build / cache identity, not read by entry.c.jinja.
     template: str  # entry.c.jinja bytes, hex
     target: tuple[Any, ...]  # backend, arch, warp size
     options: str  # canonicalized compile options, hashed by triton
@@ -110,12 +138,11 @@ class RenderKey:
     #: render is written in them, and the version is one of them.
     intj_sources: str
 
-    # What the render reads, through `RenderContext`.
+    # Render inputs (passed directly to entry.c.jinja or derived via RenderContext).
     module_name: str
     kernel_repr: str
-    params: tuple[Param, ...]
-    nwords: int  # spec-key length, in uint64 words
-    device_offset: int  # the device byte's offset in the key
+    variable_args: tuple[LauncherParamVariableArgument, ...]
+    spec_key: KernelSpecKey
     verify_annotation: bool
     spec_pointer_range: int  # 1 if the backend specializes pointers on a 2 GiB range
     driver_path: str
@@ -133,6 +160,8 @@ class RenderKey:
     #: against any other `Python.h`.  ABI flags (`t`, `d`) are also in `ext_suffix`.
     python_version: tuple[int, int, int]
     free_threaded: bool
+    baked_params: tuple[BakedKernelParam, ...] = ()
+    dynamic_options: tuple[LauncherParamDynamicOption, ...] = ()
     # Explicit pointer names -> live torch ScalarType codes; their compact key
     # indices come from the table `_C_set_torch_abi` installs.
     pointer_types: tuple[tuple[str, int], ...] = ()
@@ -142,8 +171,6 @@ class RenderKey:
     grid_extra: tuple[str, ...] = ()
     return_compiled: bool = False
     ndebug: bool = True  # NDEBUG for the whole translation unit
-    #: `dynamic_options`, in call order: they shape the call and the key
-    dynamic: tuple[DynamicSlot, ...] = ()
 
     @functools.lru_cache(maxsize=128)
     def digest(self) -> str:

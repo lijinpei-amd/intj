@@ -119,11 +119,11 @@ def test_spec_key_is_never_coarser_than_triton(kernel):
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
     from triton.compiler import make_backend
 
-    params = _call_layout(resolve_annotations(jit, extra))
-    plain_params = _call_layout(resolve_annotations(axpy, extra))
+    params, _, _ = _launcher_params(resolve_annotations(jit, extra))
+    plain_params, _, _ = _launcher_params(resolve_annotations(axpy, extra))
     backend = make_backend(current_target())
     base = torch.randn(4096, device="cuda")
     tensors = [
@@ -177,12 +177,12 @@ def test_python_annotated_params_compile_like_triton():
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
     from triton.compiler import make_backend
 
     launch = make_launcher(python_annotated)
     module = module_of(launch)
-    params = _call_layout(resolve_annotations(python_annotated, None))
+    params, _, _ = _launcher_params(resolve_annotations(python_annotated, None))
     backend = make_backend(current_target())
     o = torch.zeros(1, device="cuda")
     seen = {}
@@ -292,13 +292,13 @@ def test_ast_source_hashes_as_triton_launch(kernel):
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
 
     jit = PARITY_KERNELS[kernel]
     backend = make_backend(current_target())
     for args in _parity_calls():
         for extra in _parity_annotations(jit, _triton_facts(jit, args)):
-            params = _call_layout(resolve_annotations(jit, extra))
+            params, _, _ = _launcher_params(resolve_annotations(jit, extra))
             source = compiler_input(jit, params, args, backend)
             check_same_ast_source(jit, source, args)
 
@@ -371,7 +371,7 @@ def test_baked_int_specializes_like_triton(kernel):
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
 
     jit = {**PARITY_KERNELS, "i64": parity_i64, "u8": parity_u8}[kernel]
     backend = make_backend(current_target())
@@ -379,9 +379,15 @@ def test_baked_int_specializes_like_triton(kernel):
     for value in BAKED_VALUES[kernel]:
         args = (o, x, value, 1.5, 4)
         for annotation in _baked_annotations(jit, args):
-            params = _call_layout(resolve_annotations(jit, {"s": annotation}))
+            variable_args, _, baked_params = _launcher_params(
+                resolve_annotations(jit, {"s": annotation})
+            )
             source = compiler_input(
-                jit, params, (o, x, 1.5, 4), backend, baked_values={2: value}
+                jit,
+                variable_args,
+                (o, x, 1.5, 4),
+                backend,
+                baked_params=baked_params,
             )
             check_same_ast_source(jit, source, args)
 
@@ -539,12 +545,12 @@ def test_object_constexpr_key_is_never_coarser_than_triton():
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
     from triton.compiler import make_backend
 
     launch = make_launcher(act_store)
     module = module_of(launch)
-    params = _call_layout(resolve_annotations(act_store, None))
+    params, _, _ = _launcher_params(resolve_annotations(act_store, None))
     backend = make_backend(current_target())
     o = torch.zeros(1, device="cuda")
     values = [
@@ -842,7 +848,7 @@ def test_object_table_references_die_with_the_launcher():
 def test_annotated_cuda_compile_only():
     from intj.annotation import resolve_annotations
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
     from triton.backends.compiler import GPUTarget
     from triton.compiler import compile as triton_compile, make_backend
 
@@ -856,13 +862,13 @@ def test_annotated_cuda_compile_only():
             "bias": Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER}),
         },
     )
-    params = _call_layout(resolved)
+    variable_args, _, baked_params = _launcher_params(resolved)
     source = compiler_input(
         annotated_baked,
-        params,
+        variable_args,
         (None, 7),
         make_backend(target),
-        baked_values={p.index: p.baked for p in resolved if p.annotation.baked_value},
+        baked_params=baked_params,
     )
     compiled = triton_compile(source.ast_source(annotated_baked), target=target)
     assert compiled.asm["ptx"]
@@ -1075,12 +1081,12 @@ def test_annotated_spec_key_is_never_coarser_than_triton(
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
     from triton.compiler import make_backend
 
     scalar_kernel, annotation = _unwrap(scalar_kernel, annotation, tmp_path)
     extra = {"x": annotation}
-    params = _call_layout(resolve_annotations(scalar_kernel, extra))
+    params, _, _ = _launcher_params(resolve_annotations(scalar_kernel, extra))
     backend = make_backend(current_target())
     launch = make_launcher(
         scalar_kernel,
@@ -1115,13 +1121,13 @@ def test_annotated_pointer_spec_key_is_never_coarser_than_triton(
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compiler import compiler_input
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
     from triton.compiler import make_backend
 
     base = torch.empty(16, device="cuda")
     large = torch.empty(2**29 + 8, device="cuda")
     extra = {"x": Param(type=tl.pointer_type(tl.float32), param_spec=specialize)}
-    params = _call_layout(resolve_annotations(pointer_kernel, extra))
+    params, _, _ = _launcher_params(resolve_annotations(pointer_kernel, extra))
     backend = make_backend(current_target())
     launch = make_launcher(
         pointer_kernel,
@@ -1143,8 +1149,9 @@ def test_annotated_cold_invariant_checks_final_compiler_input(
     power_kernel, key, monkeypatch
 ):
     from intj.annotation import resolve_annotations
+    from intj.compile_options import CompileOptionsPlan
     from intj.compiler import KernelCompiler
-    from intj.render.plan import _call_layout
+    from intj.render.plan import _launcher_params
 
     def fake_load(jit_func, source, target, canonical_options):
         # stands in for Triton: this test checks identities, not binaries
@@ -1160,9 +1167,13 @@ def test_annotated_cold_invariant_checks_final_compiler_input(
         return types.SimpleNamespace(metadata=md, src=src, function=0)
 
     monkeypatch.setattr(compiler, "triton_load", fake_load)
-    params = _call_layout(resolve_annotations(power_kernel, {"N": Param()}))
+    variable_args, _, _ = _launcher_params(
+        resolve_annotations(power_kernel, {"N": Param()})
+    )
     state = KernelCompiler(
-        power_kernel, {}, compile_options.live_knobs(), params=params
+        power_kernel,
+        CompileOptionsPlan({}, compile_options.live_knobs()),
+        variable_args=variable_args,
     )
     device = torch.cuda.current_device()
     state.compile_miss(key, 0, device, 1)

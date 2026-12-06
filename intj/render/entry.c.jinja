@@ -32,7 +32,7 @@
 #endif
 
 #define INTJ_NMEMO {{ nmemo }}
-#define INTJ_NWORDS {{ nwords }}
+#define INTJ_NWORDS {{ spec_key.nwords }}
 #define INTJ_KEY_BYTES {{ key_bytes }}
 {% if return_compiled %}#define INTJ_RETURN_COMPILED 1
 {% endif %}
@@ -266,7 +266,7 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
                                        PyObject *const *args, uint64_t *key, uint64_t *vals, int *nparams,
                                        uint32_t device, intj_bound_launcher *bound, int8_t *ranges) {
   (void)ranges;
-{% for word in range(nwords) %}  uint64_t key_word_{{ word }} = 0;
+{% for word in range(spec_key.nwords) %}  uint64_t key_word_{{ word }} = 0;
 {% endfor %}
 {% for part in auto_parts %}  uint32_t key_part_{{ part.part }} = 0;
 {% endfor %}
@@ -413,7 +413,7 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
 {% for part in auto_parts %}  key_word_{{ part.word }} |=
       (uint64_t)key_part_{{ part.part }}{% if part.shift %} << {{ part.shift }}{% endif %};
 {% endfor %}
-{% for word in range(nwords) %}  intj_key_store64(key + {{ word }}, key_word_{{ word }});
+{% for word in range(spec_key.nwords) %}  intj_key_store64(key + {{ word }}, key_word_{{ word }});
 {% endfor %}
   *nparams = np;
   return 0;
@@ -499,7 +499,7 @@ static int intj_grid_py(intj_bound_launcher *bound, PyObject *const *dyn,
 {% endif %}
 
 /* Lists the references a stored record owns, in room reserved for them. */
-#define INTJ_KERNEL_REFS {{ final_refs }}
+#define INTJ_KERNEL_REFS {{ 1 if return_compiled else 0 }}
 static inline void intj_kernel_list(intj_refs *refs, const intj_kernel *k) {
   (void)refs; (void)k;
 {% if return_compiled %}
@@ -792,7 +792,7 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
   uint64_t stream;
   if (intj_parse_call(args, nargs, &device, &stream) != 0)
     return NULL;
-{% if guarded %}
+{% if grid_py_mode %}
   /* CPython's specialized builtin call bypasses its vectorcall recursion guard. */
   if (Py_EnterRecursiveCall(" while calling an intj launcher"))
     return NULL;
@@ -800,7 +800,7 @@ static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
   /* No try/catch: nothing this module calls throws (intj_runtime.h reads
    * torch's fields rather than its throwing accessors). */
   PyObject *result = intj_call(st, device, stream, args + 2, &st->bound, self);
-{% if guarded %}
+{% if grid_py_mode %}
   Py_LeaveRecursiveCall();
 {% endif %}
   return result;

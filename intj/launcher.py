@@ -158,7 +158,11 @@ class LauncherState:
         module = render_module._build_module(  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
             option, b, _stub()
         )
-        grid_py = (b.grid.fn, b.grid.hidden) if b.grid.mode == "py" else ()
+        grid_py = (
+            (b.grid.fn, tuple(p.value for p in b.baked_params))
+            if b.grid.mode == "py"
+            else ()
+        )
         state = self._new_compile_state(option, b)
         address = module._C_init(self, _Interner(), *grid_py)
         self._compile_state = state

@@ -23,7 +23,7 @@ from intj import (
 )
 from intj.annotation import UNSET, Fact, Spec, resolve_annotations
 from intj.errors import UnsupportedKernel
-from intj.render.plan import _call_layout
+from intj.render.plan import _launcher_params
 
 
 def kernel_from_source(tmp_path, source):
@@ -257,7 +257,9 @@ def test_arg_value_bakes_runtime_and_constexpr_parameters(tmp_path):
     # holds no RANGE32
     assert _modes(n.annotation) == (NEVER, ASSUME, NEVER)
     assert (block.baked, block.annotation.baked_value) == (128, ("int", "128"))
-    assert [p.call_index for p in _call_layout(resolved)] == [0, None, None]
+    variable_args, _, baked_params = _launcher_params(resolved)
+    assert [(p.index, p.call_index) for p in variable_args] == [(0, 0)]
+    assert [p.index for p in baked_params] == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -1160,7 +1162,7 @@ def test_layout_key_fields_are_grouped_by_descending_alignment(
 
 
 def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path):
-    from intj.render.plan import _call_layout, _key_layout
+    from intj.render.plan import _launcher_params, _spec_key
 
     kernel = kernel_with_params(
         tmp_path,
@@ -1179,9 +1181,12 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
             ),
         },
     )
-    layout = _key_layout(_call_layout(resolved))
-    params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
-    fields = [tuple((f.kind, f.width, f.offset) for f in p.key_fields) for p in params]
+    variable_args, _, baked_params = _launcher_params(resolved)
+    spec_key = _spec_key(variable_args)
+    fields = [
+        tuple((f.kind, f.width, f.offset) for f in spec_key.fields_of(i))
+        for i in range(len(resolved))
+    ]
     assert fields == [
         (("payload", 8, 0), ("descriptor", 1, 12)),
         (("payload", 4, 8), ("descriptor", 1, 13)),
@@ -1191,9 +1196,12 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
         (("descriptor", 1, 15),),
         (),
     ]
-    assert (device_offset, nwords) == (16, 3)
-    assert tuple(p.call_index for p in params) == (0, 1, 2, 3, 4, 5, None)
-    assert hash(params) and json.dumps(dataclasses.asdict(params[0]), sort_keys=True)
+    assert (spec_key.device_offset, spec_key.nwords) == (16, 3)
+    assert tuple(p.call_index for p in variable_args) == (0, 1, 2, 3, 4, 5)
+    assert [p.index for p in baked_params] == [6]
+    assert hash(variable_args) and hash(spec_key)
+    assert json.dumps(dataclasses.asdict(variable_args[0]), sort_keys=True)
+    assert json.dumps(dataclasses.asdict(spec_key), sort_keys=True)
 
 
 class CompilerBackendStub:
@@ -1224,7 +1232,7 @@ def test_compiler_input_applies_fixed_and_automatic_fields(monkeypatch, tmp_path
             "BLOCK": Param(type=tl.int32),
         },
     )
-    params = _call_layout(resolved)
+    params, _, _ = _launcher_params(resolved)
     monkeypatch.setattr(
         "intj.compiler._triton_specialize",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
@@ -1383,7 +1391,7 @@ def test_compiler_input_canonical_overrides(
     from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, params)
-    params_ = _call_layout(resolve_annotations(kernel, {"x": annotation}))
+    params_, _, _ = _launcher_params(resolve_annotations(kernel, {"x": annotation}))
 
     def specialize(value, **kwargs):
         assert inferred is not None, "fixed input was specialized"
@@ -1412,17 +1420,17 @@ def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_p
             "d": Param(type=tl.int16),
         },
     )
-    params = _call_layout(resolved)
+    variable_args, _, baked_params = _launcher_params(resolved)
     monkeypatch.setattr(
         "intj.compiler._triton_specialize",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
     )
     source = compiler_input(
         kernel,
-        params,
+        variable_args,
         (3, 1024),
         CompilerBackendStub(),
-        baked_values={p.index: p.baked for p in resolved if p.annotation.baked_value},
+        baked_params=baked_params,
     )
     assert source.signature == (
         ("a", "i32"),
@@ -1441,7 +1449,7 @@ def test_compiler_input_compares_tagged_constants_not_python_equality(tmp_path):
     from intj.compiler import compiler_input
 
     kernel = kernel_with_params(tmp_path, "x: tl.constexpr")
-    params = _call_layout(resolve_annotations(kernel, None))
+    params, _, _ = _launcher_params(resolve_annotations(kernel, None))
     values = (None, False, 0, 0.0, -0.0, float("nan"), float("nan"))
     sources = [
         compiler_input(kernel, params, (value,), CompilerBackendStub())

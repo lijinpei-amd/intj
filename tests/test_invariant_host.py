@@ -51,7 +51,7 @@ from intj import compiler
 from intj.annotation import Spec, canonical_value, resolve_annotations
 from intj.compiler import compiler_input
 from intj.render import plan
-from intj.render.plan import _call_layout
+from intj.render.plan import _launcher_params
 from intj.scalar_types import fits, is_pointer, triton_name
 
 REFUSALS = (TypeError, ValueError, OverflowError)
@@ -115,8 +115,7 @@ def check(jit, extra, cases, truth, compiled_extra=None):
     resolved = resolve_annotations(
         jit, extra if compiled_extra is None else compiled_extra
     )
-    params = _call_layout(resolved)
-    baked = {p.index: p.baked for p in resolved if p.annotation.baked_value}
+    variable_args, _, baked_params = _launcher_params(resolved)
     seen, keyed = {}, 0
     for args in cases:
         try:
@@ -124,7 +123,13 @@ def check(jit, extra, cases, truth, compiled_extra=None):
         except REFUSALS:
             continue  # verify_annotation refused it: nothing launches
         keyed += 1
-        source = compiler_input(jit, params, args, truth, baked_values=baked)
+        source = compiler_input(
+            jit,
+            variable_args,
+            args,
+            truth,
+            baked_params=baked_params,
+        )
         assert seen.setdefault(key, source) == source, f"intj key collides for {args!r}"
         assert nparams == sum(ty != "constexpr" for _, ty in source.signature)
     return keyed
@@ -283,7 +288,7 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, monkeypatch):
         annotations={"p": annotation},
         no_gpu=True,
     )
-    params = _call_layout(resolve_annotations(one_pointer, {"p": annotation}))
+    params, _, _ = _launcher_params(resolve_annotations(one_pointer, {"p": annotation}))
     x = torch.empty(4, dtype=torch.uint8)
     # CPU storage is virtual: the wide tensor's bytes are never touched
     narrow, wide = (
@@ -363,7 +368,7 @@ def test_ptr_range_reads_only_what_it_keys(case, monkeypatch):
     )
     key = launch.__self__.spec_key(0, x)
     assert key == launch.__self__.spec_key(0, torch.empty(4))
-    params = _call_layout(resolve_annotations(one_pointer, {"p": annotation}))
+    params, _, _ = _launcher_params(resolve_annotations(one_pointer, {"p": annotation}))
     attrs = str(compiler_input(one_pointer, params, [x], hip).attrs)
     assert ("tt.pointer_range" in attrs) == (case != "NEVER skips storage")
 
@@ -728,7 +733,7 @@ def check_binder(jit, extra, reference, cases, truth, spec_default=Spec.RUNTIME)
     launch = make_launcher(
         jit, annotations=extra, spec_default=spec_default, no_gpu=True
     )
-    params = _call_layout(resolve_annotations(jit, extra, spec_default))
+    params, _, _ = _launcher_params(resolve_annotations(jit, extra, spec_default))
     specialize = tritons_binder(reference, truth)
     seen, keyed = {}, 0
     for args in cases:
@@ -771,7 +776,7 @@ def test_one_assumed_under_do_not_specialize_on_alignment(typed, truth):
     launch = make_launcher(jit, annotations=annotations, no_gpu=True)
     _, nparams = launch.__self__.spec_key(0, 7)
     assert nparams == 0
-    source = compiler_input(jit, _call_layout((n,)), (7,), truth)
+    source = compiler_input(jit, _launcher_params((n,))[0], (7,), truth)
     assert source.signature == (("n", "constexpr"),)
     assert source.constants == (((0,), ("int", "1")),)
 

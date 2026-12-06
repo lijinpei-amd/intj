@@ -42,7 +42,7 @@ from intj.render import build
 from intj.render import module as render_module
 from intj.render.context import render
 from intj.render.key import RenderKey
-from intj.render.plan import _call_layout, _key_layout
+from intj.render.plan import _launcher_params, _spec_key
 from intj.scalar_types import NDTYPES
 
 _STUB = r"""
@@ -91,19 +91,17 @@ _CONSTEXPR = dataclasses.replace(
     aligned_16=NEVER,
     pointer_range_32=NEVER,
 )
-_LAYOUT = _key_layout(
-    _call_layout(
-        (
-            ResolvedParam("x", 0, _AUTO),
-            ResolvedParam("n", 1, _AUTO),
-            ResolvedParam("m", 2, _NEVER),
-            ResolvedParam("f", 3, _AUTO),
-            ResolvedParam("flag", 4, _AUTO),
-            ResolvedParam("BLOCK", 5, _CONSTEXPR),
-        )
+_VARIABLE_ARGS, _, _ = _launcher_params(
+    (
+        ResolvedParam("x", 0, _AUTO),
+        ResolvedParam("n", 1, _AUTO),
+        ResolvedParam("m", 2, _NEVER),
+        ResolvedParam("f", 3, _AUTO),
+        ResolvedParam("flag", 4, _AUTO),
+        ResolvedParam("BLOCK", 5, _CONSTEXPR),
     )
 )
-_PARAMS, _DEVICE_OFFSET, _NWORDS = _LAYOUT.params, _LAYOUT.device_offset, _LAYOUT.nwords
+_SPEC_KEY = _spec_key(_VARIABLE_ARGS)
 
 
 def _cc(language: str) -> str:
@@ -160,9 +158,8 @@ def _key(driver_path: str = "") -> RenderKey:
     return RenderKey(
         module_name="rt_kernel",
         kernel_repr="test_runtime.kernel",
-        params=_PARAMS,
-        nwords=_NWORDS,
-        device_offset=_DEVICE_OFFSET,
+        variable_args=_VARIABLE_ARGS,
+        spec_key=_SPEC_KEY,
         verify_annotation=False,
         spec_pointer_range=1,
         driver_path=driver_path,

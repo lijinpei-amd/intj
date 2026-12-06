@@ -49,7 +49,12 @@ from knob_helpers import (
 )
 from intj.render import module as render_module
 from intj.render.build import build, compiler_identity
-from intj.render.key import DynamicSlot, Operand, Step
+from intj.render.key import (
+    KernelSpecKey,
+    LauncherParamDynamicOption,
+    Operand,
+    Step,
+)
 from intj.scalar_types import NDTYPES, dtype_code, dtype_index_table
 from test_launcher import (
     _OnConstexpr,
@@ -94,7 +99,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
         verify_annotation=True,
     )
     module_of(native)
-    params = render_keys[-1].params
+    key = render_keys[-1]
     backend = make_backend(
         GPUTarget("hip", "gfx942", 64) if no_gpu else current_target()
     )
@@ -104,7 +109,9 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
     calls = []
 
     def input_of(*args):
-        return compiler_input(kernel, params, args, backend)
+        return compiler_input(
+            kernel, key.variable_args, args, backend, baked_params=key.baked_params
+        )
 
     def record(key, slots, device, *args):
         source = input_of(*args)
@@ -331,7 +338,7 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     import importlib.util
 
     from intj.annotation import resolve_annotations
-    from intj.render.plan import _call_layout, _key_layout
+    from intj.render.plan import _launcher_params, _spec_key
 
     names = [f"p{i}" for i in range(nparams)]
     cxnames = [f"C{i}" for i in range(nconstexpr)]
@@ -346,20 +353,20 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    layout = _key_layout(_call_layout(resolve_annotations(module.k, None)))
-    params, device_offset, nwords = layout.params, layout.device_offset, layout.nwords
+    params, _, _ = _launcher_params(resolve_annotations(module.k, None))
+    spec_key = _spec_key(params)
 
     assert [p.name for p in params] == names + cxnames
     assert [p.index for p in params] == list(range(nparams + nconstexpr))
     assert [p.call_index for p in params] == list(range(nparams + nconstexpr))
-    assert [p.key_fields[0].offset for p in params[:nparams]] == [
+    assert [spec_key.fields_of(p.index)[0].offset for p in params[:nparams]] == [
         8 * nconstexpr + i for i in range(nparams)
     ]
-    assert [p.key_fields[0].offset for p in params[nparams:]] == [
+    assert [spec_key.fields_of(p.index)[0].offset for p in params[nparams:]] == [
         8 * i for i in range(nconstexpr)
     ]
-    assert device_offset == 8 * nconstexpr + nparams + nconstexpr
-    assert nwords == (device_offset + 8) // 8
+    assert spec_key.device_offset == 8 * nconstexpr + nparams + nconstexpr
+    assert spec_key.nwords == (spec_key.device_offset + 8) // 8
 
 
 def test_package_version_has_one_source():
@@ -402,8 +409,8 @@ _GRID_CPP = (
 @pytest.mark.parametrize(
     "differing",
     [
-        {"nwords": 5},
-        {"dynamic": (DynamicSlot("num_warps", 8, 16, 0),)},
+        {"spec_key": KernelSpecKey((), 0, 5)},
+        {"dynamic_options": (LauncherParamDynamicOption("num_warps", 0),)},
         {"compiler": ("gcc", "14")},
         {"grid_cpp": (Step("grid_output", a=Operand("int", 2)),)},
     ],
@@ -621,7 +628,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
     ]
     assert "((uint8_t *)key)" not in pack
     assert "intj_key_store16" not in pack and "intj_key_store32" not in pack
-    for word in range(key.nwords):
+    for word in range(key.spec_key.nwords):
         assert pack.count(f"intj_key_store64(key + {word}, key_word_{word});") == 1
 
     b_i32 = 128  # INTJ_B_I32, +1 when the value is divisible by 16
@@ -633,25 +640,29 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
     ]
     blob, np_ = launch.__self__.spec_key(0, *args)
 
-    assert (len(blob), np_) == (key.nwords * 8, nparams)
-    for param in key.params[:nparams]:
-        (field,) = param.key_fields
+    assert (len(blob), np_) == (key.spec_key.nwords * 8, nparams)
+    for param in key.variable_args[:nparams]:
+        (field,) = key.spec_key.fields_of(param.index)
         assert (field.kind, field.width) == ("descriptor", 1)
         assert blob[field.offset] == b_i32
-    for param, value, width in zip(key.params[nparams:], args[nparams:], (8, 4, 2, 1)):
-        (field,) = param.key_fields
+    for param, value, width in zip(
+        key.variable_args[nparams:], args[nparams:], (8, 4, 2, 1)
+    ):
+        (field,) = key.spec_key.fields_of(param.index)
         assert (field.kind, field.width) == ("payload", width)
         assert blob[field.offset : field.offset + width] == value.to_bytes(
             width, "little"
         )
-    assert blob[key.device_offset] == 0
-    assert blob[key.device_offset + 1 :] == bytes(len(blob) - key.device_offset - 1)
+    assert blob[key.spec_key.device_offset] == 0
+    assert blob[key.spec_key.device_offset + 1 :] == bytes(
+        len(blob) - key.spec_key.device_offset - 1
+    )
 
     for i in range(nparams):
         alt = list(args)
         alt[i] = 16
         other, _ = launch.__self__.spec_key(0, *alt)
-        offset = key.params[i].key_fields[0].offset
+        offset = key.spec_key.fields_of(key.variable_args[i].index)[0].offset
         assert other[offset] == b_i32 + 1
         assert [b for j, b in enumerate(other) if j != offset] == [
             b for j, b in enumerate(blob) if j != offset

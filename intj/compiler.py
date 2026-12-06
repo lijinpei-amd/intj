@@ -19,8 +19,13 @@ from . import _imports
 from . import backend as backends
 from . import compile_options
 from .annotation import CanonicalAnnotation, Spec, canonical_value
+from .compile_options import CompileOptionsPlan
 from .errors import UnsupportedKernel
-from .render.key import Param
+from .render.key import (
+    BakedKernelParam,
+    LauncherParamDynamicOption,
+    LauncherParamVariableArgument,
+)
 from .scalar_types import fact_applies, is_integer
 
 if TYPE_CHECKING:
@@ -147,13 +152,12 @@ class KernelCompiler:
     def __init__(
         self,
         jit_func: JitFunction,
-        options: Mapping[str, Any] | None = None,
-        knob_values: Mapping[str, object] | None = None,
+        compile_options_plan: CompileOptionsPlan | None = None,
         *,
         return_compiled: bool = False,
-        params: Sequence[Param] = (),
-        baked_values: Mapping[int, object] | None = None,
-        dynamic: Sequence[str] = (),
+        variable_args: Sequence[LauncherParamVariableArgument] = (),
+        dynamic_options: Sequence[LauncherParamDynamicOption] = (),
+        baked_params: Sequence[BakedKernelParam] = (),
     ) -> None:
         self.jit_func = jit_func
         self.target = backends.current_target() if jit_func is not None else None
@@ -162,8 +166,7 @@ class KernelCompiler:
             if self.target is not None
             else backends.HOST
         )
-        self._options = dict(options or {})
-        self._knob_values = dict(knob_values or {})
+        self._compile_options = compile_options_plan or CompileOptionsPlan({}, {})
         # weak where the records own their CompiledKernel (return_compiled):
         # the cache must not keep it alive past them
         self._compiled: MutableMapping[tuple[object, ...], CompiledKernel] = (
@@ -174,30 +177,33 @@ class KernelCompiler:
         self._lock = threading.RLock()
         self.seen: dict[bytes, object] = {}
         self.override: Callable[..., Any] | None = None
-        self._params = params
-        self._baked_values = baked_values
+        self._variable_args = variable_args
+        self._baked_params = baked_params
         self._return_compiled = return_compiled
-        self._dynamic = dynamic
-        # empty for a host compiler: `host()` has no params
-        fed = {
-            p.name: p
-            for p in params
-            if p.name in compile_options.parameter_options(self.backend, params)
-        }
+        self._dynamic = tuple(opt.name for opt in dynamic_options)
+        fed = (
+            set(
+                compile_options.parameter_options(
+                    self.backend, (*variable_args, *baked_params)
+                )
+            )
+            if self.target is not None
+            else set()
+        )
         # a dynamic option parameter's value comes with each miss's dynamic values
-        self._dynamic_params = {p.name: p.index for p in params if p.annotation.dynamic}
-        self._fixed = {
-            n: (baked_values or {})[p.index]
-            for n, p in fed.items()
-            if p.call_index is None and n not in self._dynamic_params
+        self._dynamic_params = {
+            opt.name: opt.kernel_param_index
+            for opt in dynamic_options
+            if opt.kernel_param_index is not None
         }
-        self._per_call = {
-            n: p.call_index for n, p in fed.items() if p.call_index is not None
-        }
+        self._fixed = {p.name: p.value for p in baked_params if p.name in fed}
+        self._per_call = {p.name: p.call_index for p in variable_args if p.name in fed}
         # Without per-call values every record has the same options.
         self._fixed_options = (
-            self._canonical(self._fixed, {})
-            if self.target is not None and not (dynamic or self._per_call)
+            self._compile_options.resolve_miss(
+                self.target, self.jit_func, self._fixed, {}
+            )
+            if self.target is not None and not (self._dynamic or self._per_call)
             else None
         )
 
@@ -214,26 +220,11 @@ class KernelCompiler:
             return cls.host()
         return cls(
             option.jit_func,
-            dict(b.compile_options),
-            b.knob_values,
+            b.compile_options,
             return_compiled=option.return_compiled,
-            params=b.layout.params,
-            baked_values={
-                p.index: p.baked for p in b.kernel_params if p.annotation.baked_value
-            },
-            dynamic=tuple(slot.name for slot in b.layout.dynamic),
-        )
-
-    def _canonical(
-        self, options: Mapping[str, Any], knobs: Mapping[str, object]
-    ) -> Any:
-        """Returns the target's options: `options` over the base ones, then knobs."""
-        return compile_options.resolve(
-            self.target,
-            self.jit_func,
-            self._options,
-            options,
-            {**self._knob_values, **knobs},
+            variable_args=b.variable_args,
+            dynamic_options=b.dynamic_options,
+            baked_params=b.baked_params,
         )
 
     def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel:
@@ -296,7 +287,9 @@ class KernelCompiler:
         canonical = (
             self._fixed_options
             if self._fixed_options is not None
-            else self._canonical(
+            else self._compile_options.resolve_miss(
+                self.target,
+                self.jit_func,
                 {
                     **self._fixed,
                     **dyn_options,
@@ -305,18 +298,14 @@ class KernelCompiler:
                 dyn_knobs,
             )
         )
-        baked_values = self._baked_values
-        if self._dynamic_params:
-            baked_values = {
-                **(baked_values or {}),
-                **{i: dyn_options[n] for n, i in self._dynamic_params.items()},
-            }
+        dynamic_params = {i: dyn_options[n] for n, i in self._dynamic_params.items()}
         source = compiler_input(
             self.jit_func,
-            self._params,
+            self._variable_args,
             args,
             self.backend,
-            baked_values=baked_values,
+            baked_params=self._baked_params,
+            dynamic_params=dynamic_params,
             ranges=ranges,
         )
         identity = _Identity(source, canonical.hash(), tuple(sorted(dyn_knobs.items())))
@@ -446,38 +435,41 @@ def _triton_specialize(
 
 def compiler_input(
     jit_func: JitFunction,
-    params: Sequence[Param],
+    variable_args: Sequence[LauncherParamVariableArgument],
     public_args: Sequence[object],
     backend: Any,
     *,
-    baked_values: Mapping[int, object] | None = None,
+    baked_params: Sequence[BakedKernelParam] = (),
+    dynamic_params: Mapping[int, object] | None = None,
     ranges: Mapping[int, bool] | None = None,
 ) -> CompilerInput:
     """Returns the annotated compiler input triton would build for one call.
 
-    `public_args` are the call's public arguments; fixed ones come from
-    `baked_values`. Annotated facts apply as declared; `RUNTIME` ones are
-    specialized the way triton does. `ranges` holds, by parameter index,
-    whether a tensor's range is within 2 GiB as the spec key already measured
-    it; Triton is told that rather than measuring again.
+    `public_args` are the call's variable arguments; baked ones come from
+    `baked_params` and dynamic `tl.constexpr` parameters from `dynamic_params`.
+    Annotated facts apply as declared; `RUNTIME` ones are specialized the way
+    triton does. `ranges` holds, by parameter index, whether a tensor's range
+    is within 2 GiB as the spec key already measured it; Triton is told that
+    rather than measuring again.
     """
     signature: list[tuple[str, str]] = []
     constants: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
     attrs: list[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = []
     values: list[tuple[tuple[int, ...], object]] = []
     bare: list[tuple[int, ...]] = []
-    for param in params:
-        annotation = param.annotation
-        if param.call_index is None:
-            assert baked_values is not None, (
-                "fixed values must accompany their canonical annotations"
-            )
-            value = baked_values[param.index]
-        else:
-            value = public_args[param.call_index]
+    by_index: dict[int, tuple[str, CanonicalAnnotation | None, object]] = {
+        p.index: (p.name, p.annotation, public_args[p.call_index])
+        for p in variable_args
+    }
+    for p in baked_params:
+        by_index[p.index] = (p.name, p.annotation, p.value)
+    for index, value in (dynamic_params or {}).items():
+        by_index[index] = (jit_func.arg_names[index], None, value)
+    for index in sorted(by_index):
+        name, annotation, value = by_index[index]
         ty = "constexpr"
         desc = ""
-        if annotation.kind == "argument":
+        if annotation is not None and annotation.kind == "argument":
             fixed_type = annotation.types is not None and len(annotation.types) == 1
             effective = annotation.types[0] if fixed_type and annotation.types else None
             modes = annotation.fact_modes()
@@ -496,12 +488,12 @@ def compiler_input(
                     inference_value = _TensorRange(
                         value,
                         annotation,
-                        None if ranges is None else ranges.get(param.index),
+                        None if ranges is None else ranges.get(index),
                     )
                 inferred, inferred_desc = _triton_specialize(
                     inference_value,
                     backend=backend,
-                    is_const=jit_func.params[param.index].is_const,
+                    is_const=jit_func.params[index].is_const,
                     specialize=runtime,
                     align=annotation.aligned_16 is Spec.RUNTIME,
                 )
@@ -534,18 +526,19 @@ def compiler_input(
                         and char in inferred_desc
                     )
                 )
-        path = (param.index,)
-        signature.append((param.name, ty))
+        path = (index,)
+        signature.append((name, ty))
         parsed: tuple[tuple[str, int], ...] = ()
         if ty == "constexpr":
             constants.append((path, canonical_value(value)))
             values.append((path, value))
         elif desc:
-            parsed = tuple((name, amount) for name, amount in backend.parse_attr(desc))
+            parsed = tuple((attr, amount) for attr, amount in backend.parse_attr(desc))
         if parsed:
             attrs.append((path, parsed))
-        elif ty == "constexpr" or _lists_attrs(
-            jit_func.params[param.index], annotation, ty, value
+        elif ty == "constexpr" or (
+            annotation is not None
+            and _lists_attrs(jit_func.params[index], annotation, ty, value)
         ):
             bare.append(path)
     return CompilerInput(
