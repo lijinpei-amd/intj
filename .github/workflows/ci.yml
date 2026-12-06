@@ -5,7 +5,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, develop]
+    branches: [main, develop, simplified]
   workflow_dispatch:
 
 permissions:
