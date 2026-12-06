@@ -414,29 +414,35 @@ def test_a_failed_set_torch_abi_changes_nothing():
     assert len(set(before.values())) == 2, "two dtypes must key apart to begin with"
 
     index = dtype_index_table()
+    stub = launcher._stub()
+    unbuilt = make_launcher(scale)
     for table in (
         b"\xff" * (NDTYPES - 1),  # wrong length
         bytes([32]) + index[1:],  # an index past five bits
     ):
         with pytest.raises(ValueError):
-            module._C_set_torch_abi(table)
+            module._C_init(unbuilt.__self__, stub._CLauncherState, table, print)
         # per case, not once at the end: each rejection has its own way of
         # committing early, and one masks the next
         assert keys() == before
-    # a valid all-zero table, refused only because one is installed
-    with pytest.raises(RuntimeError, match="already installed"):
-        module._C_set_torch_abi(bytes(NDTYPES))
+    # a valid all-zero table, refused only because this module is already bound
+    with pytest.raises(RuntimeError, match="already has a launcher"):
+        module._C_init(unbuilt.__self__, stub._CLauncherState, bytes(NDTYPES), print)
     assert keys() == before
 
 
 def test_set_torch_abi_needs_the_dtype_index():
-    """`_C_set_torch_abi(dtype_index)`: the one table every tensor key reads."""
+    """`_C_init(..., dtype_index, ...)`: validates the dtype index table."""
     module = module_of(make_launcher(scale))
-    for args in ((), (None, dtype_index_table())):
-        with pytest.raises(TypeError, match="dtype_index"):
-            module._C_set_torch_abi(*args)
+    stub = launcher._stub()
+    unbuilt = make_launcher(scale)
+    for args in ((), (unbuilt.__self__, stub._CLauncherState)):
+        with pytest.raises(TypeError, match="_C_init takes"):
+            module._C_init(*args)
     with pytest.raises(ValueError, match="dtype index table"):
-        module._C_set_torch_abi(b"\xff" * (NDTYPES - 1))
+        module._C_init(
+            unbuilt.__self__, stub._CLauncherState, b"\xff" * (NDTYPES - 1), print
+        )
 
 
 def test_storageless_tensor_is_refused():
@@ -740,7 +746,7 @@ def check_dynamic_invariant():
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
     from intj.compile_options import canonical_options, knob_options, live_knobs
-    from intj.compiler import _split_dynamic, compiler_input
+    from intj.compiler import compiler_input
     from intj.render.plan import _launcher_params
 
     launch = make_launcher(dyn_axpy, dynamic_options=_DYNAMIC)
@@ -753,7 +759,8 @@ def check_dynamic_invariant():
     seen = {}
     per_value = [(2, 4)] + [(False, True)] * (len(_DYNAMIC) - 1)
     for dyn in itertools.product(*per_value):
-        options, dyn_knobs = _split_dynamic(_DYNAMIC, dyn)
+        options = {n: v for n, v in zip(_DYNAMIC, dyn) if not n.startswith("knobs.")}
+        dyn_knobs = {n: v for n, v in zip(_DYNAMIC, dyn) if n.startswith("knobs.")}
         knob_values = {**knobs_now, **dyn_knobs}
         with live_knob_values(dyn_knobs):
             canonical = canonical_options(

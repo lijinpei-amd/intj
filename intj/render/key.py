@@ -163,7 +163,7 @@ class RenderKey:
     baked_params: tuple[BakedKernelParam, ...] = ()
     dynamic_options: tuple[LauncherParamDynamicOption, ...] = ()
     # Explicit pointer names -> live torch ScalarType codes; their compact key
-    # indices come from the table `_C_set_torch_abi` installs.
+    # indices come from the table `_C_init` installs.
     pointer_types: tuple[tuple[str, int], ...] = ()
     grid_arg_num: int | None = None
     grid_py_mode: bool = False

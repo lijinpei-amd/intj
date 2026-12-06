@@ -18,8 +18,9 @@ sync" with a header; that copy goes stale silently. Nothing crosses the boundary
 so there is no `_python.h` and no nanobind dependency in the tree — add both with the
 first thing that actually needs sharing.
 
-`intj/runtime/` also holds the launcher runtime itself: `intj_runtime.h`, the helpers
-included by every rendered module, and `cpython_abi.h`, the CPython layer it includes.
+`intj/runtime/` also holds the launcher runtime itself: `intj_runtime.h` and
+`intj_module_body.h`, the helpers and static module body included by every rendered
+module, and `cpython_abi.h`, the CPython layer they include.
 
 `intj/tools/cpp_detect.py` checks the THPVariable layout against Torch's C++
 headers: `python -m intj.tools.cpp_detect`.
@@ -117,9 +118,9 @@ signature before swapping the entry in. The module's C state embeds the
 launcher cache, cache lock and other native launch data. `_C_init` binds that
 state to one launcher and caches its address in `state`. The launcher holds the
 module reference and uses the `traverse`/`release` ops for the bound data, so
-its cache and Python references follow the launcher's lifetime. CPython frees
-the C storage with the module. `_C_set_launcher_type` installs the stub's C
-base type so `_C_init` can validate the subtype before reading its fields.
+its cache and Python references follow the launcher's lifetime. CPython frees the C storage with the module. `_C_init` takes the stub's C base
+type and dtype index table, validates the launcher subtype and table, and binds
+the state in one call.
 
 The rendered C miss path calls `LauncherState._compile_miss(keyblob, nparams,
 device, *dynamic, *args)` by name through the Python C API, the same call from

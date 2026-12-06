@@ -56,17 +56,6 @@ def triton_load(
     return kernel
 
 
-def _split_dynamic(
-    names: Sequence[str], values: Sequence[object]
-) -> tuple[dict[str, object], dict[str, object]]:
-    """Splits one call's dynamic values into (compile options, knob paths)."""
-    pairs = list(zip(names, values))
-    return (
-        {n: v for n, v in pairs if not n.startswith("knobs.")},
-        {n: v for n, v in pairs if n.startswith("knobs.")},
-    )
-
-
 @dataclasses.dataclass(frozen=True)
 class _Identity:
     """What one compile is cached and self-checked by.
@@ -241,7 +230,10 @@ class KernelCompiler:
             )
 
         dynamic = self._dynamic
-        dyn_options, dyn_knobs = _split_dynamic(dynamic, args[: len(dynamic)])
+        dyn_options: dict[str, object] = {}
+        dyn_knobs: dict[str, object] = {}
+        for name, value in zip(dynamic, args):
+            (dyn_knobs if name.startswith("knobs.") else dyn_options)[name] = value
         # The keyed values must agree with the live knobs used by the compile.
         _imports.ensure_triton_imported()
         for path, passed in dyn_knobs.items():

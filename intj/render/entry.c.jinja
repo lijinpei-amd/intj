@@ -31,55 +31,49 @@
 #error "intj: compiling against headers of the wrong GIL build"
 #endif
 
+#define INTJ_MODULE_NAME "{{ module_name }}"
+#define INTJ_KERNEL_REPR "{{ kernel_repr }}"
+#define INTJ_DRIVER_PATH "{{ driver_path }}"
+#define INTJ_LAUNCH_SYMBOL "{{ launch_symbol }}"
+#define INTJ_ERROR_SYMBOL "{{ error_symbol }}"
+#define INTJ_ERROR_STYLE_RETURN {{ 1 if error_style == 'return' else 0 }}
 #define INTJ_NMEMO {{ nmemo }}
 #define INTJ_NWORDS {{ spec_key.nwords }}
-#define INTJ_KEY_BYTES {{ key_bytes }}
-{% if return_compiled %}#define INTJ_RETURN_COMPILED 1
-{% endif %}
-#include "intj_map.h"
-
-/* Outside any lock: dropping a CompiledKernel may run a finalizer. */
-static void intj_kernel_release(intj_kernel *k) {
-{% if return_compiled %}
-  Py_XDECREF(k->compiled);
-{% endif %}
-  (void)k;
-}
-
-/* One compiled kernel's record, stored by value in the kernel cache. */
-INTJ_DEFINE_CACHE(intj_kernel)
-/* the key, the hash above two words, and the record with no padding */
-static_assert(sizeof(intj_cache_slot) == 8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
-              "kernel-cache slot layout");
-
-#include "intj_runtime.h"
-static_assert(sizeof(intj_cache) <= sizeof(((intj_bound_launcher *)0)->cache),
-              "intj: intj_cache fits the state block's storage");
-
 #define INTJ_NPARAMS {{ nparams }}
 #define INTJ_NDYN {{ ndyn }}
 #define INTJ_NSLOTS {{ nslots }}
-
-typedef struct {
-  intj_bound_launcher bound;
-  int bound_active;
-  void *driver;
-  PyTypeObject *launcher_type;
-  PyObject *compile_name;
-  intj_torch torch;
-  intj_launch_t launch;
-{% if error_style == 'return' %}  intj_error_string_ret_t error_string;
-{% else %}  intj_error_string_out_t error_string;
+#define INTJ_NRANGES {{ nranges }}
+#define INTJ_NCONTROLS {{ ncontrols }}
+#define INTJ_CONTROLS_DOC "{{ controls_doc }}"
+#define INTJ_GRID_COUNT {{ grid_count }}
+#define INTJ_NHIDDEN {{ nhidden }}
+{% if return_compiled %}#define INTJ_RETURN_COMPILED 1
 {% endif %}
-} intj_state;
+{% if grid_mode == 'dims' %}#define INTJ_GRID_DIMS 1
+{% elif grid_mode == 'cpp' %}#define INTJ_GRID_CPP 1
+{% elif grid_mode == 'py' %}#define INTJ_GRID_PY 1
+{% else %}#define INTJ_GRID_OBJECT 1
+{% endif %}
 
-static inline intj_state *intj_module_state(PyObject *module) {
-  return (intj_state *)((char *)module + intj_module_state_offset(alignof(intj_state)));
-}
+#include "intj_runtime.h"
 
 static const char *const intj_param_names[] = {
 {% for p in params %}    "{{ p.name }}",
 {% endfor %}    NULL};
+{% if nranges %}
+static const int intj_range_params[] = {
+{% for idx in range_params %}    {{ idx }},
+{% endfor %}};
+{% endif %}
+{% if grid_mode == 'py' %}
+static const intj_grid_py_entry intj_grid_py_map[] = {
+{% for p in params %}
+{% if p.call_index is not none %}    {INTJ_GRID_SRC_KARG, {{ p.call_index }}},
+{% elif p.dyn_slot is not none %}    {INTJ_GRID_SRC_DYN, {{ p.dyn_slot }}},
+{% else %}    {INTJ_GRID_SRC_HIDDEN, {{ p.hidden_slot }}},
+{% endif %}
+{% endfor %}    {INTJ_GRID_SRC_END, 0}};
+{% endif %}
 
 {# o: an Operand of a lowered Step; t: the function's temp prefix #}
 {% macro operand(o, t) -%}
@@ -94,10 +88,12 @@ static const char *const intj_param_names[] = {
 {% elif s.op == 'assign' -%}
 {{ pad }}{{ operand(s.out, t) }} = {{ operand(s.a, t) }};
 {% elif s.op == 'min' -%}
-{{ pad }}{{ operand(s.out, t) }} = {{ operand(s.a, t) }} < {{ operand(s.b, t) }} ? {{ operand(s.a, t) }} : {{ operand(s.b, t) }};
+{{ pad }}int64_t {{ operand(s.out, t) }} = {{ operand(s.a, t) }} < {{ operand(s.b, t) }} ? {{ operand(s.a, t) }} : {{ operand(s.b, t) }};
 {% elif s.op == 'checked' -%}
+{{ pad }}int64_t {{ operand(s.out, t) }};
 {{ pad }}if (intj_grid_{{ s.fn }}({{ operand(s.a, t) }}, {{ operand(s.b, t) }}, &{{ operand(s.out, t) }}) != 0) return -1;
 {% elif s.op == 'grid_input' -%}
+{{ pad }}int64_t {{ operand(s.out, t) }};
 {{ pad }}if (intj_grid_input_{{ s.fn }}({{ operand(s.a, t) }}, "{{ s.name }}", &{{ operand(s.out, t) }}) != 0) return -1;
 {% elif s.op == 'grid_output' -%}
 {{ pad }}if (intj_grid_output({{ operand(s.a, t) }}, &dims[{{ s.index }}]) != 0) return -1;
@@ -154,154 +150,44 @@ INTJ_B_PTR({% if t.dtype is not none %}st->torch.abi.dtype_index[{{ t.dtype }}]{
 
 {# w: a KeyWrite #}
 {% macro key_accumulate(w, value) -%}
+{% if w.bits == 8 %}
+  key_{{ w.half }}_{{ w.word }} |=
+      (uint32_t)(uint8_t)({{ value }}){% if w.half_shift %} << {{ w.half_shift }}{% endif %};
+{% else %}
   key_word_{{ w.word }} |=
       (uint64_t)(uint{{ w.bits }}_t)({{ value }}){% if w.shift %} << {{ w.shift }}{% endif %};
-{%- endmacro %}
-
-{% macro auto_key_accumulate(w, value) -%}
-  key_part_{{ w.word }} |=
-      (uint32_t)(uint{{ w.bits }}_t)({{ value }}){% if w.shift %} << {{ w.shift }}{% endif %};
-{%- endmacro %}
-
-{% macro decode_auto_argument(p) %}
-  {
-    PyObject *o = args[{{ p.call_index }}];
-    uint32_t code;
-    if (intj_is_tensor(&st->torch, o)) {
-      void *pointer = NULL;
-      int32_t dtype = -1;
-      int64_t storage_nbytes = 0;
-      if (INTJ_UNLIKELY(intj_read_tensor(o, &pointer, &dtype,
-                                         {{ spec_pointer_range }}, &storage_nbytes) != 0)) {
-        intj_note_param(intj_param_names[{{ p.index }}]);
-        return -1;
-      }
-      uint32_t index = (dtype >= 0 && dtype < INTJ_NDTYPES)
-                           ? st->torch.abi.dtype_index[dtype] : 0xFFu;
-      if (INTJ_UNLIKELY(index == 0xFFu)) {
-        PyErr_Format(PyExc_RuntimeError,
-                     "intj: tensor argument '%s' has dtype code %d, which triton does not take",
-                     intj_param_names[{{ p.index }}], (int)dtype);
-        return -1;
-      }
-      code = INTJ_B_PTR(index, ((uintptr_t)pointer & 15u) == 0,
-                        {{ spec_pointer_range }} && storage_nbytes <= 2147483647LL);
-      vals[np++] = (uint64_t)(uintptr_t)pointer;
-    } else if (o == Py_True || o == Py_False) {
-      code = INTJ_B_U1;
-      vals[np++] = (uint64_t)(o == Py_True);
-    } else if (PyLong_CheckExact(o)) {
-      uint64_t bits;
-      int kind = intj_as_int(o, &bits);
-      if (INTJ_UNLIKELY(kind == INTJ_INT_TOO_BIG)) {
-        PyErr_Format(PyExc_OverflowError, "intj: integer argument '%s' is too large",
-                     intj_param_names[{{ p.index }}]);
-        return -1;
-      }
-      int64_t value = (int64_t)bits;
-      if (kind == INTJ_INT_I64 && value == 1) {
-        code = INTJ_B_ONE;
-      } else {
-        uint32_t aligned = (bits & 15u) == 0;
-        code = (kind == INTJ_INT_U64 ? INTJ_B_U64
-                : value >= INT32_MIN && value <= INT32_MAX ? INTJ_B_I32
-                                                            : INTJ_B_I64) + aligned;
-        vals[np++] = bits;
-      }
-    } else if (PyFloat_CheckExact(o)) {
-      float value = (float)INTJ_FLOAT_VALUE(o);
-      uint32_t bits;
-      memcpy(&bits, &value, sizeof(bits));
-      code = INTJ_B_FP32;
-      vals[np++] = bits;
-    } else if (o == Py_None) {
-      code = INTJ_B_NONE;
-    } else {
-      PyErr_Format(PyExc_TypeError,
-                   "intj: unsupported argument '%s' of type %s; pass a "
-                   "scalar int, float, bool or None",
-                   intj_param_names[{{ p.index }}], Py_TYPE(o)->tp_name);
-      return -1;
-    }
-{{ auto_key_accumulate(p.descriptor_part, 'code') }}
-  }
-{%- endmacro %}
-
-{% macro decode_auto_constexpr(p) %}
-  {
-    PyObject *o = args[{{ p.call_index }}];
-    uint32_t code;
-    uint64_t bits = 0;
-    if (o == Py_True || o == Py_False) {
-      code = INTJ_B_CX_BOOL;
-      bits = (uint64_t)(o == Py_True);
-    } else if (PyLong_CheckExact(o)) {
-      int kind = intj_as_int(o, &bits);
-      if (INTJ_UNLIKELY(kind == INTJ_INT_TOO_BIG)) {
-        PyErr_Format(PyExc_OverflowError, "intj: integer argument '%s' is too large",
-                     intj_param_names[{{ p.index }}]);
-        return -1;
-      }
-      code = kind == INTJ_INT_U64 ? INTJ_B_CX_UINT : INTJ_B_CX_INT;
-    } else if (PyFloat_CheckExact(o)) {
-      double value = INTJ_FLOAT_VALUE(o);
-      code = INTJ_B_CX_FLOAT;
-      memcpy(&bits, &value, sizeof(bits));
-    } else if (o == Py_None) {
-      code = INTJ_B_CX_NONE;
-    } else {
-      /* every auto-path constexpr is untyped and public, so it has a memo */
-      code = INTJ_B_CX_OBJECT;
-      if (intj_object_id(bound, &bound->memo[{{ p.memo }}], o,
-                         intj_param_names[{{ p.index }}], &bits) != 0)
-        return -1;
-    }
-{{ key_accumulate(p.payload, 'bits') }}
-{{ auto_key_accumulate(p.descriptor_part, 'code') }}
-  }
+{% endif %}
 {%- endmacro %}
 
 /* The launch and diagnostic entry points use exactly the same packing path. */
 static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
                                        PyObject *const *args, uint64_t *key, uint64_t *vals, int *nparams,
                                        uint32_t device, intj_bound_launcher *bound, int8_t *ranges) {
-  (void)ranges;
+  (void)st; (void)args; (void)vals; (void)bound; (void)ranges;
 {% for word in range(spec_key.nwords) %}  uint64_t key_word_{{ word }} = 0;
-{% endfor %}
-{% for part in auto_parts %}  uint32_t key_part_{{ part.part }} = 0;
+  uint32_t key_lo_{{ word }} = 0, key_hi_{{ word }} = 0;
 {% endfor %}
   int np = 0;
-{% if auto_decode %}
-{% for p in params if p.decoded %}
-{% if p.constexpr %}
-{{ decode_auto_constexpr(p) }}
-{% else %}
-{{ decode_auto_argument(p) }}
-{% endif %}
-{% endfor %}
-{% else %}
 {% for p in params if p.decoded %}
 {% set i = p.index %}
 {% set d = 'decoded_' ~ i %}
-  uint32_t code_{{ i }} = 0;
+{% if p.decoder == 'auto_argument' %}
+  {
+    uint32_t code_{{ i }};
+    if (intj_pack_auto_argument(&st->torch, args[{{ p.call_index }}], {{ spec_pointer_range }},
+                                intj_param_names[{{ i }}], vals, &np, &code_{{ i }}) != 0)
+      return -1;
+{{ key_accumulate(p.descriptor, 'code_' ~ i) }}
+  }
+{% else %}
 {% if p.decoder == 'baked' %}
-  intj_decoded {{ d }} = {INTJ_VALUE_NONE, 0, NULL, 0, 0};
-  {{ d }}.kind = INTJ_VALUE_{{ p.baked_kind }};
-{% if p.baked_tag == 'float64' %}
-  {{ d }}.bits = UINT64_C(0x{{ p.baked_bits }});
-{% elif p.baked_tag == 'int' %}
-  {{ d }}.bits = {{ p.baked_bits }}ULL{{ ' * (uint64_t)-1' if p.baked_negative else '' }};
-{% elif p.baked_tag == 'bool' %}
-  {{ d }}.bits = {{ p.baked_bits }};
-{% endif %}
+  intj_decoded {{ d }} = {INTJ_VALUE_{{ p.baked_kind }}, UINT64_C({{ p.baked_bits }}), 0, 0};
 {% else %}
   intj_decoded {{ d }};
-{% if p.decoder == 'constexpr_memo' %}
-  if (intj_decode_value(args[{{ p.call_index }}], intj_param_names[{{ i }}], bound,
-                        &bound->memo[{{ p.memo }}], &{{ d }}) != 0)
-    return -1;
-{% elif p.decoder == 'constexpr' %}
-  if (intj_decode_constexpr(args[{{ p.call_index }}], intj_param_names[{{ i }}], &{{ d }}) != 0)
+{% if p.decoder == 'constexpr' %}
+  if (intj_decode_constexpr(args[{{ p.call_index }}], intj_param_names[{{ i }}],
+                            {% if p.memo is not none %}bound, &bound->memo[{{ p.memo }}]{% else %}NULL, NULL{% endif %},
+                            &{{ d }}) != 0)
     return -1;
 {% elif p.decoder == 'typed_float' %}
   if (intj_decode_typed_float(args[{{ p.call_index }}], &{{ d }}) != 0)
@@ -309,15 +195,9 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
 {% elif p.decoder == 'typed_int' %}
   if (intj_decode_typed_int(args[{{ p.call_index }}], {{ 1 if p.typed_unsigned else 0 }}, &{{ d }}) != 0)
     return -1;
-{% elif p.decoder == 'pointer' %}
-  if (intj_decode_pointer_argument(&st->torch, args[{{ p.call_index }}],
-                                   {{ 'INTJ_WANT_PTR_RANGE' if p.ptr_range else 1 if p.range_check else 0 }},
-                                   intj_param_names[{{ i }}], &{{ d }}) != 0)
-    return -1;
 {% else %}
-  if (intj_decode_argument(&st->torch, args[{{ p.call_index }}],
-                           {{ 'INTJ_WANT_PTR_RANGE' if p.ptr_range else 1 if p.range_check else 0 }},
-                           intj_param_names[{{ i }}], &{{ d }}) != 0)
+  if (intj_decode_argument(&st->torch, args[{{ p.call_index }}], {{ p.want_size }},
+                           {{ 1 if p.pointer_only else 0 }}, intj_param_names[{{ i }}], &{{ d }}) != 0)
     return -1;
 {% endif %}
 {% endif %}
@@ -337,20 +217,14 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
   int negative_{{ i }} = {{ d }}.kind == INTJ_VALUE_I64 && (int64_t){{ d }}.bits < 0;
   uint64_t magnitude_{{ i }} = negative_{{ i }} ? -{{ d }}.bits : {{ d }}.bits;
 {% endif %}
-{% if p.checks %}
-  int valid_{{ i }} = {% for c in p.checks %}({{ check_expr(c, i) }}){{ ' && ' if not loop.last }}{% endfor %};
-  if (INTJ_UNLIKELY(!valid_{{ i }})) {
 {% for c in p.checks %}
-    if (!({{ check_expr(c, i) }})) {
-      PyErr_Format(PyExc_{{ c.error }}, "intj: argument '%s' violates {{ c.message }}",
-                   intj_param_names[{{ i }}]);
-      return -1;
-    }
-{% endfor %}
+  if (INTJ_UNLIKELY(!({{ check_expr(c, i) }}))) {
+    PyErr_Format(PyExc_{{ c.error }}, "intj: argument '%s' violates {{ c.message }}",
+                 intj_param_names[{{ i }}]);
+    return -1;
   }
-  INTJ_ASSUME(valid_{{ i }});
-{% endif %}
-  code_{{ i }} = type_{{ i }};
+{% endfor %}
+  uint32_t code_{{ i }} = type_{{ i }};
 {% if p.constexpr %}
 {% if p.payload is none %}
 {% elif p.pow2_code %}
@@ -389,13 +263,13 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
                                    ? -1
                                    : {{ d }}.storage_nbytes <= 2147483647LL;
 {% endif %}
-{% endfor %}
 {% endif %}
+{% endfor %}
 {% for slot in dynamic %}
   {
     intj_decoded dv;
-    if (intj_decode_value(dyn[{{ loop.index0 }}], "{{ slot.name }}", bound,
-                          &bound->memo[{{ slot.memo }}], &dv) != 0)
+    if (intj_decode_constexpr(dyn[{{ loop.index0 }}], "{{ slot.name }}", bound,
+                              &bound->memo[{{ slot.memo }}], &dv) != 0)
       return -1;
 {% if slot.value is not none %}
 {{ key_accumulate(slot.kind, 'dv.kind') }}
@@ -407,251 +281,11 @@ static INTJ_ALWAYS_INLINE int intj_pack(intj_state *st, PyObject *const *dyn,
 {% endfor %}
 {% if not ndyn %}  (void)dyn;
 {% endif %}
-{% if auto_decode %}{{ auto_key_accumulate(device_write, 'device') }}
-{% else %}{{ key_accumulate(device_write, 'device') }}
-{% endif %}
-{% for part in auto_parts %}  key_word_{{ part.word }} |=
-      (uint64_t)key_part_{{ part.part }}{% if part.shift %} << {{ part.shift }}{% endif %};
-{% endfor %}
-{% for word in range(spec_key.nwords) %}  intj_key_store64(key + {{ word }}, key_word_{{ word }});
+{{ key_accumulate(device_write, 'device') }}
+{% for word in range(spec_key.nwords) %}  key_word_{{ word }} |= (uint64_t)key_lo_{{ word }} | ((uint64_t)key_hi_{{ word }} << 32);
+  intj_key_store64(key + {{ word }}, key_word_{{ word }});
 {% endfor %}
   *nparams = np;
-  return 0;
-}
-
-/* Parse one grid dimension. Returns -1 on error. */
-static int intj_grid_dim(PyObject *o, uint32_t *out) {
-  int64_t v;
-  if (INTJ_UNLIKELY(!PyLong_CheckExact(o) || intj_as_i64(o, &v) != 0))
-    v = -1; /* refused below, with every other out-of-range dimension */
-  return intj_grid_output(v, out);
-}
-
-{% if grid_object %}
-static int intj_grid_object(PyObject *g, uint32_t *gx, uint32_t *gy, uint32_t *gz) {
-  if (PyLong_CheckExact(g))
-    return intj_grid_dim(g, gx);
-  if (!PyTuple_CheckExact(g) && !PyList_CheckExact(g)) {
-    PyErr_SetString(PyExc_TypeError,
-                    "intj: grid must be an int, tuple or list of ints");
-    return -1;
-  }
-{% if free_threaded %}
-  /* Own a coherent snapshot if another thread can resize the list. */
-  PyObject *snapshot = NULL;
-  if (PyList_CheckExact(g)) {
-    snapshot = PyList_AsTuple(g);
-    if (!snapshot)
-      return -1;
-    g = snapshot;
-  }
-{% endif %}
-  int is_tuple = PyTuple_CheckExact(g);
-  Py_ssize_t n = is_tuple ? PyTuple_GET_SIZE(g) : PyList_GET_SIZE(g);
-  if (n < 1 || n > 3) {
-{% if free_threaded %}    Py_XDECREF(snapshot);
-{% endif %}
-    PyErr_SetString(PyExc_ValueError,
-                    "intj: grid must have between 1 and 3 dimensions");
-    return -1;
-  }
-  PyObject **items = is_tuple ? ((PyTupleObject *)g)->ob_item : ((PyListObject *)g)->ob_item;
-  uint32_t *dims[3] = {gx, gy, gz};
-  for (Py_ssize_t i = 0; i < n; i++) {
-    if (intj_grid_dim(items[i], dims[i]) != 0) {
-{% if free_threaded %}      Py_XDECREF(snapshot);
-{% endif %}
-      return -1;
-    }
-  }
-{% if free_threaded %}  Py_XDECREF(snapshot);
-{% endif %}
-  return 0;
-}
-{% endif %}
-{% if grid_mode == 'py' %}
-
-/* grid_py(meta), where meta maps every parameter's name to its value: the
- * call's, a dynamic value, or a fixed one. */
-static int intj_grid_py(intj_bound_launcher *bound, PyObject *const *dyn,
-                        PyObject *const *kargs,
-                        uint32_t *gx, uint32_t *gy, uint32_t *gz) {
-  (void)dyn;
-  PyObject *meta = PyDict_New();
-  if (!meta)
-    return -1;
-{% for p in params %}
-  if (PyDict_SetItemString(meta, intj_param_names[{{ p.index }}],
-                           {% if p.call_index is not none %}kargs[{{ p.call_index }}]{% elif p.dyn_slot is not none %}dyn[{{ p.dyn_slot }}]{% else %}PyTuple_GET_ITEM(bound->grid_hidden, {{ p.hidden_slot }}){% endif %}) != 0) {
-    Py_DECREF(meta);
-    return -1;
-  }
-{% endfor %}
-  PyObject *grid_args[1] = {meta};
-  PyObject *g = PyObject_Vectorcall(bound->grid_py, grid_args, 1, NULL);
-  Py_DECREF(meta);
-  if (!g)
-    return -1;
-  int status = intj_grid_object(g, gx, gy, gz);
-  Py_DECREF(g);
-  return status;
-}
-{% endif %}
-
-/* Lists the references a stored record owns, in room reserved for them. */
-#define INTJ_KERNEL_REFS {{ 1 if return_compiled else 0 }}
-static inline void intj_kernel_list(intj_refs *refs, const intj_kernel *k) {
-  (void)refs; (void)k;
-{% if return_compiled %}
-  intj_refs_push(refs, k->compiled);
-{% endif %}
-}
-
-/* Two trailing scratch slots are mandatory on AMD; intj refuses kernels that
- * need non-empty scratch, so they are always null. */
-static INTJ_ALWAYS_INLINE int32_t intj_launch(intj_state *st, const intj_kernel *k,
-                                              uint32_t gx, uint32_t gy, uint32_t gz,
-                                              uint64_t stream, uint64_t *vals, int np) {
-  void *params[INTJ_NSLOTS + 2];
-  for (int i = 0; i < np; i++)
-    params[i] = &vals[i];
-  uint64_t scratch[2] = {0, 0};
-  params[np] = &scratch[0];
-  params[np + 1] = &scratch[1];
-  return st->launch(k->function, gx, gy, gz, k->block_dim, 1, 1, k->shared,
-                    (void *)(uintptr_t)stream, params, NULL);
-}
-
-/* Raises RuntimeError for a failed driver call, with the driver's message. */
-static PyObject *intj_driver_error(intj_state *st, const char *call, int32_t status) {
-  const char *message = NULL;
-{% if error_style == 'return' %}
-  if (st->error_string)
-    message = st->error_string(status);
-{% else %}
-  if (st->error_string)
-    st->error_string(status, &message);
-{% endif %}
-  PyErr_Format(PyExc_RuntimeError, "intj: %s failed: %s", call,
-               message ? message : "unknown error");
-  return NULL;
-}
-
-/* The key's record with the read lock held, or NULL with the lock released. */
-static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup(intj_bound_launcher *bound, const uint64_t *key) {
-  INTJ_RDLOCK(&bound->lock);
-  intj_kernel *s0 = intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key);
-  if (INTJ_UNLIKELY(!s0))
-    INTJ_RWUNLOCK(&bound->lock);
-  return s0;
-}
-
-/* Miss: Python returns the record, stored unless another thread stored one for
- * this key first -- no lock is held while Python runs, so the put rechecks.
- * Returns 0, or -1 with an exception set; the caller then launches the stored
- * record. */
-static int intj_fill(intj_state *st, intj_bound_launcher *bound, const uint64_t *key,
-                     int np, int64_t device_ordinal, PyObject *const *dyn,
-                     const int8_t *ranges, PyObject *launcher) {
-  PyObject *blob = PyBytes_FromStringAndSize((const char *)key, INTJ_KEY_BYTES);
-  PyObject *nparams_obj = blob ? PyLong_FromLong(np) : NULL;
-  PyObject *device_obj = nparams_obj ? PyLong_FromLongLong(device_ordinal) : NULL;
-  if (!device_obj) {
-    Py_XDECREF(blob); Py_XDECREF(nparams_obj);
-    return -1;
-  }
-  (void)ranges;
-  PyObject *kwnames = NULL;
-{% if nranges %}
-  /* `ranges=`: what the key's range bits measured, by parameter index.  The
-   * compile reuses it rather than calling a `ptr_range()` again, which may
-   * answer differently. */
-  PyObject *observed = PyDict_New();
-  int unbuilt = !observed;
-{% for p in params if p.range_slot is not none %}
-  if (!unbuilt && ranges[{{ p.range_slot }}] >= 0) {
-    PyObject *index = PyLong_FromLong({{ p.index }});
-    unbuilt = !index || PyDict_SetItem(observed, index,
-                                       ranges[{{ p.range_slot }}] ? Py_True : Py_False) != 0;
-    Py_XDECREF(index);
-  }
-{% endfor %}
-  kwnames = unbuilt ? NULL : Py_BuildValue("(s)", "ranges");
-  if (!kwnames) {
-    Py_XDECREF(observed);
-    Py_DECREF(blob); Py_DECREF(nparams_obj); Py_DECREF(device_obj);
-    return -1;
-  }
-{% endif %}
-  /* after the device: the dynamic values, then the public kernel arguments */
-  PyObject *cb_args[5 + INTJ_NDYN + INTJ_NPARAMS];
-  cb_args[0] = launcher;
-  cb_args[1] = blob; cb_args[2] = nparams_obj; cb_args[3] = device_obj;
-  for (int i = 0; i < INTJ_NDYN + INTJ_NPARAMS; i++)
-    cb_args[4 + i] = dyn[i];
-{% if nranges %}
-  cb_args[4 + INTJ_NDYN + INTJ_NPARAMS] = observed;
-{% endif %}
-  PyObject *res = PyObject_VectorcallMethod(st->compile_name, cb_args,
-                                            4 + INTJ_NDYN + INTJ_NPARAMS, kwnames);
-  Py_DECREF(blob); Py_DECREF(nparams_obj); Py_DECREF(device_obj);
-{% if nranges %}
-  Py_DECREF(observed); Py_DECREF(kwnames);
-{% endif %}
-  if (!res)
-    return -1;
-  /* (function, block_dim, shared, nparams[, compiled]) */
-  unsigned long long function;
-  unsigned int block_dim, shared, nparams;
-  PyObject *compiled = NULL;
-  if (!PyArg_ParseTuple(res, "KIII|O", &function, &block_dim, &shared, &nparams,
-                        &compiled)) {
-    Py_DECREF(res);
-    return -1;
-  }
-  if (INTJ_UNLIKELY(block_dim == 0)) { /* marks an empty map slot */
-    Py_DECREF(res);
-    PyErr_SetString(PyExc_ValueError, "intj: compile callback returned block_dim 0");
-    return -1;
-  }
-{% if return_compiled %}
-  if (!compiled) {
-    Py_DECREF(res);
-    PyErr_SetString(PyExc_TypeError,
-                    "intj: with return_compiled, a record's fifth item is its CompiledKernel");
-    return -1;
-  }
-{% endif %}
-  intj_kernel fresh;
-  memset(&fresh, 0, sizeof(fresh));
-  fresh.function = (void *)(uintptr_t)function;
-  fresh.block_dim = block_dim;
-  fresh.shared = shared;
-  fresh.nparams = nparams;
-{% if return_compiled %}
-  fresh.compiled = Py_NewRef(compiled);
-{% endif %}
-  Py_DECREF(res);
-  int taken = 0, failed = 0;
-  intj_cache *cache = INTJ_BOUND_CACHE_OF(bound);
-  INTJ_WRLOCK(&bound->lock);
-  intj_kernel *stored = intj_cache_lookup(cache, key);
-  if (!stored) {
-    stored = intj_refs_reserve(&bound->refs, INTJ_KERNEL_REFS) == 0
-                 ? intj_cache_put(cache, key, &fresh)
-                 : NULL;
-    taken = stored != NULL;
-    failed = stored == NULL;
-    if (taken)
-      intj_kernel_list(&bound->refs, stored);
-  }
-  INTJ_RWUNLOCK(&bound->lock);
-  if (!taken)
-    intj_kernel_release(&fresh);
-  if (failed) {
-    PyErr_NoMemory();
-    return -1;
-  }
   return 0;
 }
 
@@ -661,484 +295,7 @@ static int intj_eval_grid(PyObject *const *args, uint32_t dims[3]) {
 }
 {% endif %}
 
-static INTJ_ALWAYS_INLINE int intj_parse_call(PyObject *const *args, Py_ssize_t nargs,
-                                              int64_t *device, uint64_t *stream) {
-  /* No `torch.abi.ready` test: this entry exists only once `_C_init` has
-   * checked it, and it is never reset. */
-  if (INTJ_UNLIKELY(nargs != {{ ncontrols }} + INTJ_NDYN + INTJ_NPARAMS)) {
-    PyErr_Format(PyExc_TypeError,
-                 "intj: %s takes exactly %d arguments ({{ controls_doc }}, "
-                 "%d dynamic values and %d kernel arguments), got %zd",
-                 "{{ kernel_repr }}", {{ ncontrols }} + INTJ_NDYN + INTJ_NPARAMS, INTJ_NDYN,
-                 INTJ_NPARAMS, nargs);
-    return -1;
-  }
-
-  /* device / stream */
-  /* One byte of the key holds this, so the upper bound is load-bearing: device
-   * 256 would alias device 0 and launch on the wrong context.  It is checked
-   * here, with the parse, rather than beside the key build -- a zero-volume
-   * grid returns below, before any key exists. */
-  if (INTJ_UNLIKELY(!PyLong_CheckExact(args[0]) ||
-                    intj_as_i64(args[0], device) != 0 || *device < 0 ||
-                    *device > 255)) {
-    PyErr_SetString(PyExc_TypeError, "intj: device must be an int in [0, 256)");
-    return -1;
-  }
-  {
-    int64_t s;
-    if (INTJ_UNLIKELY(!PyLong_CheckExact(args[1]) ||
-                      intj_as_i64(args[1], &s) != 0 || s < 0)) {
-      PyErr_SetString(PyExc_TypeError,
-                      "intj: stream must be a non-negative int handle");
-      return -1;
-    }
-    *stream = (uint64_t)s;
-  }
-  return 0;
-}
-
-/* args starts at grid controls, then dynamic values, then the public kernel arguments. */
-static PyObject *intj_call(intj_state *st,
-                           int64_t device_ordinal, uint64_t stream,
-                           PyObject *const *args,
-                           intj_bound_launcher *bound, PyObject *launcher) {
-  PyObject *const *dyn = args + {{ grid_count }};
-  PyObject *const *kargs = dyn + INTJ_NDYN;
-  /* grid */
-  uint32_t gx = 1, gy = 1, gz = 1;
-{% if grid_mode == 'dims' %}
-  uint32_t *dims[3] = {&gx, &gy, &gz};
-  for (int i = 0; i < {{ grid_count }}; i++) {
-    if (intj_grid_dim(args[i], dims[i]) != 0)
-      return NULL;
-  }
-{% elif grid_mode == 'cpp' %}
-  uint32_t dims[3] = {1, 1, 1};
-  if (intj_eval_grid(args, dims) != 0)
-    return NULL;
-  gx = dims[0]; gy = dims[1]; gz = dims[2];
-{% elif grid_mode == 'py' %}
-  if (intj_grid_py(bound, dyn, kargs, &gx, &gy, &gz) != 0)
-    return NULL;
-{% else %}
-  if (intj_grid_object(args[0], &gx, &gy, &gz) != 0)
-    return NULL;
-{% endif %}
-{% if not return_compiled %}
-  if (INTJ_UNLIKELY(gx == 0 || gy == 0 || gz == 0))
-    Py_RETURN_NONE;
-{% endif %}
-
-  /* Key words are accumulated in registers and written once after decoding. */
-  uint64_t key[INTJ_NWORDS];
-  uint64_t vals[INTJ_NSLOTS];
-  int np = 0;
-  int8_t ranges[{{ range_len }}];
-  if (intj_pack(st, dyn, kargs, key, vals, &np, (uint32_t)device_ordinal, bound, ranges) != 0)
-    return NULL;
-
-  intj_kernel *kernel = intj_lookup(bound, key);
-  if (INTJ_UNLIKELY(!kernel)) {
-    if (intj_fill(st, bound, key, np, device_ordinal, dyn, ranges, launcher) != 0)
-      return NULL;
-    kernel = intj_lookup(bound, key);
-  }
-
-  /* Held through the launch: `kernel` lives in the map.  Errors are raised
-   * after the unlock, because raising allocates and can run Python. */
-{% if return_compiled %}
-  PyObject *out = NULL;
-{% endif %}
-  uint32_t recorded_np = kernel->nparams;
-  int32_t status = 0;
-  if (INTJ_LIKELY((uint32_t)np == recorded_np)) {
-{% if return_compiled %}
-    if (gx && gy && gz)
-{% endif %}
-      status = intj_launch(st, kernel, gx, gy, gz, stream, vals, np);
-{% if return_compiled %}
-    if (!status)
-      out = Py_NewRef(kernel->compiled);
-{% endif %}
-  }
-  INTJ_RWUNLOCK(&bound->lock);
-  if (INTJ_UNLIKELY((uint32_t)np != recorded_np)) {
-    PyErr_Format(PyExc_RuntimeError,
-                 "intj: kernel argument count changed for an identical spec "
-                 "key (%d vs %u); this is an intj bug",
-                 np, recorded_np);
-    return NULL;
-  }
-  if (INTJ_UNLIKELY(status != 0))
-    return intj_driver_error(st, "{{ launch_symbol }}", status);
-{% if return_compiled %}
-  return out;
-{% else %}
-  /* Not Py_NewRef(Py_None) under the lock: from 3.12 None is immortal and
-   * Py_RETURN_NONE is a plain return, where Py_NewRef still tests the count. */
-  Py_RETURN_NONE;
-{% endif %}
-}
-
-static PyObject *intj_bound_entry(PyObject *self, PyObject *const *args,
-                                 Py_ssize_t nargs) {
-  intj_state *st = (intj_state *)((intj_launcher *)self)->state;
-  if (INTJ_UNLIKELY(!st)) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: bound launcher has been cleared");
-    return NULL;
-  }
-  int64_t device;
-  uint64_t stream;
-  if (intj_parse_call(args, nargs, &device, &stream) != 0)
-    return NULL;
-{% if grid_py_mode %}
-  /* CPython's specialized builtin call bypasses its vectorcall recursion guard. */
-  if (Py_EnterRecursiveCall(" while calling an intj launcher"))
-    return NULL;
-{% endif %}
-  /* No try/catch: nothing this module calls throws (intj_runtime.h reads
-   * torch's fields rather than its throwing accessors). */
-  PyObject *result = intj_call(st, device, stream, args + 2, &st->bound, self);
-{% if grid_py_mode %}
-  Py_LeaveRecursiveCall();
-{% endif %}
-  return result;
-}
-
-static int intj_traverse_state(void *state, visitproc visit, void *arg) {
-  intj_state *st = (intj_state *)state;
-  intj_bound_launcher *bound = &st->bound;
-  /* `_intj_launcher_base` visits the type and the object's members; never twice */
-  Py_VISIT(bound->grid_py);
-  Py_VISIT(bound->grid_hidden);
-  Py_VISIT(bound->intern);
-  Py_VISIT(bound->dtype_name);
-  for (int k = 0; k < INTJ_NMEMO; k++)
-    Py_VISIT(bound->memo[k].obj);
-  /* dtype_type: set by _C_init, dropped only by release */
-  Py_VISIT(bound->objtab.dtype_type);
-  /* the kernel cache's and the object table's */
-  return intj_refs_visit(bound, visit, arg);
-}
-
-static void intj_release(void *state) {
-  intj_state *st = (intj_state *)state;
-  intj_bound_launcher *bound = &st->bound;
-  Py_CLEAR(bound->grid_py);
-  Py_CLEAR(bound->grid_hidden);
-  Py_CLEAR(bound->intern);
-  Py_CLEAR(bound->dtype_name);
-  for (int k = 0; k < INTJ_NMEMO; k++)
-    Py_CLEAR(bound->memo[k].obj);
-  intj_objtab_clear(&bound->objtab);
-  intj_cache_free(INTJ_BOUND_CACHE_OF(bound), intj_kernel_release);
-  intj_refs_free(&bound->refs);
-  INTJ_RWLOCK_DESTROY(&bound->lock);
-  memset(bound, 0, sizeof *bound);
-  __atomic_store_n(&st->bound_active, 0, __ATOMIC_RELEASE);
-}
-
-static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t nargs);
-static const intj_launcher_ops intj_ops = {intj_traverse_state, intj_release, intj_spec_key};
-
-/* _C_init(launcher, interner, [grid_py, fixed values])
- * -> the entry's address. Initializes the launcher's module state and publishes
- * it. A failure leaves the launcher unbuilt so its next call retries.
- * `interner` is the launcher's own intern table: object value -> id, or None
- * if unsupported. */
-static PyObject *intj_init(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
-  intj_state *st = intj_module_state(self);
-  intj_bound_launcher *bound = &st->bound;
-  PyObject *entry = NULL;
-  if (nargs != 2 + {{ grid_py_offset }}) {
-    PyErr_Format(PyExc_TypeError, "intj: _C_init takes %d arguments, got %zd",
-                 2 + {{ grid_py_offset }}, nargs);
-    return NULL;
-  }
-  PyTypeObject *type = Py_TYPE(args[0]);
-  if (!st->launcher_type || !PyType_IsSubtype(type, st->launcher_type) ||
-      type->tp_itemsize != 0) {
-    PyErr_SetString(PyExc_TypeError, "intj: _C_init needs an unbuilt launcher");
-    return NULL;
-  }
-  intj_launcher *h = (intj_launcher *)args[0];
-  if (h->state || h->module) {
-    PyErr_SetString(PyExc_TypeError, "intj: _C_init needs an unbuilt launcher");
-    return NULL;
-  }
-  PyObject *interner = args[1];
-  if (!PyCallable_Check(interner)) {
-    PyErr_SetString(PyExc_TypeError, "intj: _C_init needs the launcher's interner");
-    return NULL;
-  }
-  args += 2;
-  if (!st->torch.abi.ready) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: _C_set_torch_abi has not been called");
-    return NULL;
-  }
-{% if grid_mode == 'py' %}
-  if (!PyCallable_Check(args[0]) || !PyTuple_CheckExact(args[1]) ||
-      PyTuple_GET_SIZE(args[1]) != {{ nhidden }}) {
-    PyErr_SetString(PyExc_TypeError,
-                    "intj: _C_init needs a callable grid_py and a fixed-value tuple");
-    return NULL;
-  }
-{% endif %}
-  if (__atomic_exchange_n(&st->bound_active, 1, __ATOMIC_ACQ_REL)) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: module already has a launcher");
-    return NULL;
-  }
-  INTJ_RWLOCK_INIT(&bound->lock);
-  bound->intern = Py_NewRef(interner);
-  bound->dtype_name = PyUnicode_InternFromString("name");
-  if (!bound->dtype_name)
-    goto fail;
-  {
-    /* optional: the type the object table keys by `name` (tl.dtype) */
-    PyObject *dtype_type = PyObject_GetAttrString(interner, "dtype_type");
-    if (dtype_type && PyType_Check(dtype_type))
-      bound->objtab.dtype_type = dtype_type;
-    else if (dtype_type)
-      Py_DECREF(dtype_type);
-    else if (PyErr_ExceptionMatches(PyExc_AttributeError))
-      PyErr_Clear();
-    else
-      goto fail;
-  }
-{% if grid_mode == 'py' %}
-  bound->grid_py = Py_NewRef(args[0]);
-  bound->grid_hidden = Py_NewRef(args[1]);
-{% endif %}
-  if (intj_cache_init(INTJ_BOUND_CACHE_OF(bound)) != 0) {
-    PyErr_NoMemory();
-    goto fail;
-  }
-  entry = PyLong_FromVoidPtr((void *)intj_bound_entry);
-  if (!entry)
-    goto fail;
-  h->ops = &intj_ops;
-  Py_BEGIN_CRITICAL_SECTION((PyObject *)h);
-  h->module = Py_NewRef(self);
-  Py_END_CRITICAL_SECTION();
-  /* Last: the entry reads it with acquire ordering. */
-  __atomic_store_n(&h->state, st, __ATOMIC_RELEASE);
-  return entry;
-fail:
-  intj_release(st); /* drops whatever was filled; the launcher stays unbuilt */
-  return NULL;
-}
-
-static PyObject *header_size(PyObject *self, PyObject *unused) {
-  (void)self;
-  (void)unused;
-  return PyLong_FromSize_t(sizeof(intj_launcher));
-}
-
-/* Install this load's C launcher base before _C_init can read its fields. */
-static PyObject *intj_set_launcher_type(PyObject *self, PyObject *value) {
-  intj_state *st = intj_module_state(self);
-  if (!PyType_Check(value) ||
-      ((PyTypeObject *)value)->tp_basicsize < (Py_ssize_t)sizeof(intj_launcher) ||
-      ((PyTypeObject *)value)->tp_itemsize != 0) {
-    PyErr_SetString(PyExc_TypeError, "intj: _C_set_launcher_type needs a C launcher base");
-    return NULL;
-  }
-  if (st->launcher_type) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: launcher type already installed");
-    return NULL;
-  }
-  st->launcher_type = (PyTypeObject *)Py_NewRef(value);
-  Py_RETURN_NONE;
-}
-
-/* Debug/test entry point: the spec key intj would compute for these arguments,
- * without compiling or launching anything.  Used by the differential tests to
- * assert that intj's key is never coarser than triton's specialization. */
-static PyObject *intj_spec_key(void *state, PyObject *const *args, Py_ssize_t nargs) {
-  intj_state *st = (intj_state *)state;
-  intj_bound_launcher *bound = &st->bound;
-  int64_t device = 0;
-  if (nargs != 1 + INTJ_NDYN + INTJ_NPARAMS || !PyLong_CheckExact(args[0]) ||
-      intj_as_i64(args[0], &device) != 0 || device < 0 || device > 255) {
-    PyErr_Format(PyExc_TypeError,
-                 "intj: spec_key(device, *%d dynamic values, *%d public args)",
-                 INTJ_NDYN, INTJ_NPARAMS);
-    return NULL;
-  }
-  uint64_t key[INTJ_NWORDS];
-  uint64_t vals[INTJ_NSLOTS];
-  int np = 0;
-  int8_t ranges[{{ range_len }}];
-  if (intj_pack(st, args + 1, args + 1 + INTJ_NDYN, key, vals, &np, (uint32_t)device, bound, ranges) != 0)
-    return NULL;
-  return Py_BuildValue("(y#i)", (const char *)key, (Py_ssize_t)INTJ_KEY_BYTES, np);
-}
-
-/* _C_set_torch_abi(dtype_index) -- install the dtype index table.
- *
- * Nothing is written into `st->torch.abi` until the table has been checked, and
- * a configured module cannot be configured again.
- *
- * Launches read `st->torch.abi` unlocked, so on a free-threaded build this must not
- * race one.  The launcher calls it once, under its load lock, before the module
- * is reachable.
- */
-static PyObject *intj_set_torch_abi(PyObject *self, PyObject *const *args,
-                                   Py_ssize_t nargs) {
-  intj_state *st = intj_module_state(self);
-  if (nargs != 1) {
-    PyErr_SetString(PyExc_TypeError, "intj: _C_set_torch_abi takes (dtype_index)");
-    return NULL;
-  }
-  Py_ssize_t n = PyBytes_Size(args[0]);
-  if (n < 0)
-    return NULL;
-  if (n != INTJ_NDTYPES) {
-    PyErr_Format(PyExc_ValueError,
-                 "intj: dtype index table must be %d bytes, got %zd",
-                 INTJ_NDTYPES, n);
-    return NULL;
-  }
-  const uint8_t *index = (const uint8_t *)PyBytes_AS_STRING(args[0]);
-  /* The key gives the index five bits.  A larger one would not overflow into
-   * the next parameter's byte -- it would shift the pointer code past 127 and
-   * alias a scalar tag, so a float32 pointer could key as a 16-divisible
-   * int64.  0xFF is the "triton does not take this dtype" sentinel. */
-  for (int i = 0; i < INTJ_NDTYPES; i++)
-    if (index[i] >= 32u && index[i] != 0xFFu) {
-      PyErr_Format(PyExc_ValueError,
-                   "intj: dtype index table[%d] is %u; the spec key has five "
-                   "bits for it",
-                   i, (unsigned)index[i]);
-      return NULL;
-    }
-  if (st->torch.abi.ready) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: torch ABI already installed");
-    return NULL;
-  }
-  /* checks done; commit */
-  memcpy(st->torch.abi.dtype_index, index, INTJ_NDTYPES);
-  st->torch.abi.ready = 1;
-  Py_RETURN_NONE;
-}
-
-static PyObject *intj_create(PyObject *spec, PyModuleDef *def) {
-  (void)def;
-  PyObject *name = PyObject_GetAttrString(spec, "name");
-  if (!name)
-    return NULL;
-  PyType_Slot type_slots[] = {
-      {Py_tp_base, &PyModule_Type},
-      {0, NULL}};
-  PyType_Spec type_spec = {
-      "{{ module_name }}._CKernelModule",
-      (int)(intj_module_state_offset(alignof(intj_state)) + sizeof(intj_state)),
-      0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_IMMUTABLETYPE, type_slots};
-  PyObject *type = PyType_FromSpec(&type_spec);
-  PyObject *module = type ? PyObject_CallOneArg(type, name) : NULL;
-  Py_XDECREF(type);
-  Py_DECREF(name);
-  return module;
-}
-
-static int intj_exec(PyObject *m) {
-  intj_state *st = intj_module_state(m);
-
-  PyObject *torch = PyImport_ImportModule("torch");
-  if (!torch)
-    return -1;
-  PyObject *tensor = PyObject_GetAttrString(torch, "Tensor");
-  PyObject *nn = tensor ? PyObject_GetAttrString(torch, "nn") : NULL;
-  PyObject *parameter = nn ? PyObject_GetAttrString(nn, "Parameter") : NULL;
-  Py_DECREF(torch);
-  Py_XDECREF(nn);
-  if (!parameter) {
-    Py_XDECREF(tensor);
-    return -1;
-  }
-  st->torch.tensor_type = (PyTypeObject *)tensor;
-  st->torch.param_type = (PyTypeObject *)parameter;
-  st->compile_name = PyUnicode_InternFromString("_compile_miss");
-  if (!st->compile_name)
-    return -1;
-
-  st->torch.ptr_range_name = PyUnicode_InternFromString("ptr_range");
-  if (!st->torch.ptr_range_name)
-    return -1;
-  st->torch.int32_max = PyLong_FromLong(INT32_MAX);
-  if (!st->torch.int32_max)
-    return -1;
-
-  const char *driver_path = "{{ driver_path }}";
-  st->driver = dlopen(driver_path, RTLD_LAZY | RTLD_GLOBAL);
-  if (!st->driver) {
-    PyErr_Format(PyExc_RuntimeError, "intj: cannot dlopen %s: %s", driver_path, dlerror());
-    return -1;
-  }
-  st->launch = (intj_launch_t)dlsym(st->driver, "{{ launch_symbol }}");
-  if (!st->launch) {
-    PyErr_SetString(PyExc_RuntimeError, "intj: missing symbol {{ launch_symbol }}");
-    return -1;
-  }
-  st->error_string = (decltype(st->error_string))dlsym(st->driver, "{{ error_symbol }}");
-  return 0;
-}
-
-static int intj_traverse(PyObject *m, visitproc visit, void *arg) {
-  intj_state *st = intj_module_state(m);
-  /* ModuleType's traversal leaves the heap type to the module hook. */
-  Py_VISIT(Py_TYPE(m));
-  Py_VISIT(st->launcher_type);
-  Py_VISIT(st->torch.tensor_type);
-  Py_VISIT(st->torch.param_type);
-  Py_VISIT(st->torch.ptr_range_name);
-  Py_VISIT(st->torch.int32_max);
-  Py_VISIT(st->compile_name);
-  return 0;
-}
-
-static int intj_clear(PyObject *m) {
-  intj_state *st = intj_module_state(m);
-  Py_CLEAR(st->launcher_type);
-  Py_CLEAR(st->torch.tensor_type);
-  Py_CLEAR(st->torch.param_type);
-  Py_CLEAR(st->torch.ptr_range_name);
-  Py_CLEAR(st->torch.int32_max);
-  Py_CLEAR(st->compile_name);
-  return 0;
-}
-
-static void intj_free(void *m) {
-  intj_state *st = intj_module_state((PyObject *)m);
-  if (st->driver)
-    dlclose(st->driver);
-}
-
-static PyMethodDef intj_methods[] = {
-    {"_C_init", (PyCFunction)(void (*)(void))intj_init, METH_FASTCALL, NULL},
-    {"_C_header_size", header_size, METH_NOARGS, NULL},
-    {"_C_set_launcher_type", intj_set_launcher_type, METH_O, NULL},
-    {"_C_set_torch_abi", (PyCFunction)(void (*)(void))intj_set_torch_abi,
-     METH_FASTCALL, NULL},
-    {NULL, NULL, 0, NULL}};
-
-static PyModuleDef_Slot intj_slots[] = {
-    {Py_mod_create, (void *)intj_create},
-    {Py_mod_exec, (void *)intj_exec},
-#ifdef Py_mod_multiple_interpreters /* 3.12+; older CPython has no such slot */
-    {Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED},
-#endif
-#ifdef Py_mod_gil /* 3.13+: a free-threaded build keeps the GIL off for it */
-    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
-#endif
-    {0, NULL}};
-
-/* The subtype stores intj_state inline, leaving md_state to the loader. */
-static struct PyModuleDef intj_module = {
-    PyModuleDef_HEAD_INIT, "{{ module_name }}", NULL, 0,
-    intj_methods,          intj_slots,          intj_traverse, intj_clear,
-    intj_free};
+#include "intj_module_body.h"
 
 PyMODINIT_FUNC PyInit_{{ module_name }}(void) {
   return PyModuleDef_Init(&intj_module);

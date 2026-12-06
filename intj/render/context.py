@@ -17,7 +17,6 @@ from ..scalar_types import SCALARS, is_float, is_integer, is_pointer, narrowness
 from .key import (
     BakedKernelParam,
     CacheKeyField,
-    KernelSpecKey,
     LauncherParamVariableArgument,
     RenderKey,
 )
@@ -41,27 +40,22 @@ def render(key: RenderKey) -> str:
 class KeyWrite:
     """Where one key field is or-ed in: a word of the key, and a shift into it."""
 
-    word: int  # key_word_<word>; key_part_<word> on the auto path
+    word: int  # key_word_<word>
     bits: int  # the field's width
     shift: int  # its bit position in that word
+    half: str = "lo"  # "lo" or "hi" 32-bit half for 1-byte fields
+    half_shift: int = 0  # bit position within that 32-bit half
 
     @classmethod
     def into_word(cls, offset: int, width: int) -> KeyWrite:
-        return cls(offset // 8, width * 8, offset % 8 * 8)
-
-    @classmethod
-    def into_part(cls, offset: int) -> KeyWrite:
-        """A one-byte field on the auto path, which packs the key in 32-bit parts."""
-        return cls(offset // 4, 8, offset % 4 * 8)
-
-
-@dataclasses.dataclass(frozen=True)
-class AutoPart:
-    """A 32-bit key part on the auto path, or-ed into its word at the end."""
-
-    part: int
-    word: int
-    shift: int
+        shift = offset % 8 * 8
+        return cls(
+            offset // 8,
+            width * 8,
+            shift,
+            "hi" if shift >= 32 else "lo",
+            shift % 32,
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -99,24 +93,21 @@ class ParamView:
     constexpr: bool = False
     #: `intj_pack` decodes it: dynamic values and baked constexprs are not
     decoded: bool = False
-    #: which reader decodes it on the generic path: "baked", "constexpr_memo",
-    #: "constexpr", "pointer" (declared one pointer type: refuses
-    #: what Triton's launcher refuses as an address), "typed_float",
-    #: "typed_int" or "argument"
+    #: which reader decodes it: "auto_argument", "baked", "constexpr",
+    #: "typed_float", "typed_int" or "argument"
     decoder: str = ""
     #: keys its power-of-two-or-zero code, from the value's magnitude and sign
     pow2_code: bool = False
     #: a scalar Triton annotation of an unsigned type: the value converts the
     #: way Triton's launcher extracts it
     typed_unsigned: bool = False
-    #: baked arguments: the value's INTJ_VALUE_<kind>, and its bits as written
-    baked_tag: str | None = None
+    #: declared one pointer type: refuses what Triton's launcher refuses as an address
+    pointer_only: bool = False
+    #: baked arguments: the value's INTJ_VALUE_<kind>, and its 64-bit hex constant
     baked_kind: str = ""
     baked_bits: str = ""
-    baked_negative: bool = False
-    range_check: bool = False  # the decoder reads the storage size for the range bit
-    #: ... unless a `ptr_range()`, looked up first, replaces it
-    ptr_range: bool = False
+    #: tensor range measurement mode: 0 none, 1 storage size, 2 ptr_range()-first
+    want_size: int = 0
     #: where its type code comes from: "constexpr" (the value's own),
     #: "choices", "fixed" or "infer"
     type_from: str = ""
@@ -131,7 +122,6 @@ class ParamView:
     #: passes on, so compiling reuses what the key measured
     range_slot: int | None = None
     descriptor: KeyWrite | None = None
-    descriptor_part: KeyWrite | None = None  # the descriptor on the auto path
     payload: KeyWrite | None = None
     hidden_slot: int | None = None  # grid_py: its index in the fixed-value tuple
     dyn_slot: int | None = None  # a dynamic option parameter: its dynamic value
@@ -159,23 +149,18 @@ class RenderContext:
     dynamic: tuple[DynamicView, ...]
     #: "dims" (grid_arg_num), "cpp", "py" or "object" (one grid argument)
     grid_mode: str
-    grid_object: bool  # needs `intj_grid_object`
     grid_count: int  # grid arguments of a call
     ncontrols: int
-    grid_py_offset: int  # Number of grid_py arguments passed to _C_init.
     launch_signature: str
     controls_doc: str
-    auto_decode: bool  # the inlined, unannotated decode
-    auto_parts: tuple[AutoPart, ...]
     device_write: KeyWrite
     nhidden: int
     nmemo: int
     nparams: int
     ndyn: int
     nslots: int
-    key_bytes: int
     nranges: int  # the range observations a miss passes on
-    range_len: int  # their array, never empty
+    range_params: tuple[int, ...]  # parameter indices of each range slot
 
     @classmethod
     def from_key(cls, key: RenderKey) -> RenderContext:
@@ -195,19 +180,17 @@ class RenderContext:
             "object": 1,
             "dims": key.grid_arg_num or 0,
         }[grid_mode]
-        auto_decode = not key.baked_params and not any(
-            _needs_generic_decode(p.annotation) for p in key.variable_args
-        )
         codes: dict[str, int] = {}
         for name, code in key.pointer_types:
             codes.setdefault(name, code)
         ranged = [
-            p
+            p.index
             for p in key.variable_args
             if p.annotation.ptr_range
             and p.annotation.pointer_range_32 is Spec.RUNTIME
             and key.spec_pointer_range
         ]
+        range_slots = {index: slot for slot, index in enumerate(ranged)}
         spec_key = key.spec_key
         views = (
             [
@@ -216,7 +199,7 @@ class RenderContext:
                     key,
                     codes,
                     spec_key.field_map(p.index),
-                    range_slot=ranged.index(p) if p in ranged else None,
+                    range_slot=range_slots.get(p.index),
                 )
                 for p in key.variable_args
             ]
@@ -264,10 +247,8 @@ class RenderContext:
             params=params,
             dynamic=dynamic,
             grid_mode=grid_mode,
-            grid_object=grid_mode in ("object", "py"),
             grid_count=grid_count,
             ncontrols=2 + grid_count,
-            grid_py_offset=2 if key.grid_py_mode else 0,
             launch_signature=", ".join(
                 [
                     "device",
@@ -278,50 +259,16 @@ class RenderContext:
                 ]
             ),
             controls_doc=controls_doc,
-            auto_decode=auto_decode,
-            auto_parts=_auto_parts(spec_key) if auto_decode else (),
-            device_write=KeyWrite.into_part(spec_key.device_offset)
-            if auto_decode
-            else KeyWrite.into_word(spec_key.device_offset, 1),
+            device_write=KeyWrite.into_word(spec_key.device_offset, 1),
             nhidden=len(key.baked_params),
             nmemo=sum(p.memo is not None for p in key.variable_args)
             + len(key.dynamic_options),
             nparams=len(key.variable_args),
             ndyn=len(key.dynamic_options),
             nslots=max(sum(not p.constexpr for p in params), 1),
-            key_bytes=spec_key.nwords * 8,
             nranges=len(ranged),
-            range_len=max(len(ranged), 1),
+            range_params=tuple(ranged),
         )
-
-
-def _needs_generic_decode(a: CanonicalAnnotation) -> bool:
-    """Whether a parameter is beyond the auto path's unannotated decode."""
-    return bool(
-        a.types is not None
-        or a.baked_value
-        or a.power_of_two_or_zero
-        or a.ptr_range
-        or (
-            a.kind == "argument"
-            and (
-                a.equal_to_one is not Spec.RUNTIME
-                or a.aligned_16 is not Spec.RUNTIME
-                or a.pointer_range_32 is not Spec.RUNTIME
-            )
-        )
-    )
-
-
-def _auto_parts(spec_key: KernelSpecKey) -> tuple[AutoPart, ...]:
-    """The 32-bit parts the auto path's one-byte fields, the device's too, land in."""
-    parts = {
-        field.offset // 4
-        for owner, field in spec_key.fields
-        if owner >= 0 and field.width == 1
-    }
-    parts.add(spec_key.device_offset // 4)
-    return tuple(AutoPart(part, part // 2, part % 2 * 32) for part in sorted(parts))
 
 
 def _type_code(ty: str | None, codes: Mapping[str, int]) -> TypeCode:
@@ -362,12 +309,13 @@ def _param_view(
     baked_tag = str(a.baked_value[0]) if a.baked_value and not constexpr else None
     baked_bits = ""
     if baked_tag == "float64":
-        baked_bits = str(a.baked_value[1])
+        baked_bits = f"0x{a.baked_value[1]}"
     elif baked_tag == "int":
-        baked_bits = str(abs(int(str(a.baked_value[1]))))
+        baked_bits = f"0x{int(str(a.baked_value[1])) & ((1 << 64) - 1):x}"
     elif baked_tag == "bool":
-        baked_bits = "1" if a.baked_value[1] else "0"
-    baked_negative = baked_tag == "int" and int(str(a.baked_value[1])) < 0
+        baked_bits = "0x1" if a.baked_value[1] else "0x0"
+    elif baked_tag == "none":
+        baked_bits = "0x0"
     fixed_type = None
     if constexpr and types is None:
         type_from = "constexpr"
@@ -389,10 +337,10 @@ def _param_view(
         memo=memo,
         constexpr=constexpr,
         decoded=True,
-        decoder=_decoder(a, memo, typed),
+        decoder=_decoder(a, typed),
         pow2_code=a.power_of_two_or_zero,
         typed_unsigned=typed is not None and typed.startswith("u"),
-        baked_tag=baked_tag,
+        pointer_only=types is not None and len(types) == 1 and is_pointer(types[0]),
         baked_kind={
             "none": "NONE",
             "bool": "BOOL",
@@ -400,9 +348,7 @@ def _param_view(
             "float64": "FP64",
         }.get(baked_tag or "", ""),
         baked_bits=baked_bits,
-        baked_negative=baked_negative,
-        range_check=range_check,
-        ptr_range=a.ptr_range and range_check,
+        want_size=2 if (a.ptr_range and range_check) else 1 if range_check else 0,
         type_from=type_from,
         fixed_type=fixed_type,
         type_choices=tuple(
@@ -417,7 +363,6 @@ def _param_view(
         range_code=a.pointer_range_32 is Spec.RUNTIME and spec_pointer_range,
         range_slot=range_slot,
         descriptor=_write(descriptor),
-        descriptor_part=KeyWrite.into_part(descriptor.offset) if descriptor else None,
         payload=_write(fields.get("payload")),
         hidden_slot=hidden_slot,
     )
@@ -427,13 +372,19 @@ def _write(field: CacheKeyField | None) -> KeyWrite | None:
     return KeyWrite.into_word(field.offset, field.width) if field is not None else None
 
 
-def _decoder(a: CanonicalAnnotation, memo: int | None, typed: str | None) -> str:
+def _decoder(a: CanonicalAnnotation, typed: str | None) -> str:
     if a.baked_value:
         return "baked"
     if a.kind == "constexpr":
-        return "constexpr_memo" if memo is not None else "constexpr"
-    if a.types is not None and len(a.types) == 1 and is_pointer(a.types[0]):
-        return "pointer"
+        return "constexpr"
+    if (
+        a.types is None
+        and not a.ptr_range
+        and a.equal_to_one is Spec.RUNTIME
+        and a.aligned_16 is Spec.RUNTIME
+        and a.pointer_range_32 is Spec.RUNTIME
+    ):
+        return "auto_argument"
     if is_float(typed):
         return "typed_float"
     return "typed_int" if typed is not None else "argument"

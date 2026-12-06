@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import _imports
 from .. import backend as backends
-from ..scalar_types import dtype_index_table, is_pointer, live_dtypes, triton_name
+from ..scalar_types import is_pointer, live_dtypes, triton_name
 from .build import compiler_identity, digest_flags, load
 from .context import ENTRY_TEMPLATE
 from .key import BakedKernelParam, LauncherParamVariableArgument, RenderKey
@@ -115,8 +115,6 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]  # consumed by launc
             f"intj: {module.__file__} disagrees with _intj_launcher_base on the launcher "
             "header; it was built by another intj -- delete it to rebuild"
         )
-    module._C_set_launcher_type(stub._CLauncherState)
-    module._C_set_torch_abi(dtype_index_table())
     return module
 
 

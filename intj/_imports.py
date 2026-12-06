@@ -25,8 +25,6 @@ build: Any = None
 ASTSource: Any = None
 make_backend: Any = None
 JITFunction: Any = None
-JITCallable: Any = None
-DependenciesFinder: Any = None
 Autotuner: Any = None
 Heuristics: Any = None
 type_canonicalisation_dict: Any = None
@@ -46,16 +44,16 @@ def ensure_triton_imported() -> None:
             again.
     """
     global triton, knobs, tl, driver, build, ASTSource, make_backend
-    global JITFunction, JITCallable, DependenciesFinder
-    global Autotuner, Heuristics, type_canonicalisation_dict
+    global JITFunction, Autotuner, Heuristics, type_canonicalisation_dict
     global native_specialize_impl, cdiv
     if triton is not None:
         return
     found = _find_triton()
-    if isinstance(found, ModuleNotFoundError):
-        raise _triton_required("") from found
-    if isinstance(found, str):
-        raise _triton_required(f" (found {found})")
+    if isinstance(found, (ModuleNotFoundError, str)):
+        suffix = f" (found {found})" if isinstance(found, str) else ""
+        raise UnsupportedKernel(
+            f"intj: Triton >=3.7 is required; install `intj[launcher]`{suffix}"
+        ) from (found if isinstance(found, BaseException) else None)
     import triton.language as tl
     from triton import knobs
     from triton._C.libtriton import native_specialize_impl
@@ -64,7 +62,7 @@ def ensure_triton_imported() -> None:
     from triton.runtime import build
     from triton.runtime.autotuner import Autotuner, Heuristics
     from triton.runtime.driver import driver
-    from triton.runtime.jit import DependenciesFinder, JITCallable, JITFunction
+    from triton.runtime.jit import JITFunction
 
     cdiv = found.cdiv
     triton = found  # last: once it is set, so is every name above
@@ -104,12 +102,6 @@ def interpreted_function() -> Any:
     """
     module = sys.modules.get("triton.runtime.interpreter")
     return getattr(module, "InterpretedFunction", None)
-
-
-def _triton_required(found: str) -> Exception:
-    return UnsupportedKernel(
-        f"intj: Triton >=3.7 is required; install `intj[launcher]`{found}"
-    )
 
 
 def ensure_torch_imported() -> None:

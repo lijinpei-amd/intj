@@ -617,7 +617,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
     source = pathlib.Path(str(module.__file__)).with_name("k.cpp").read_text()
     pack = source[
         source.index("static INTJ_ALWAYS_INLINE int intj_pack") : source.index(
-            "/* Parse one grid"
+            '#include "intj_module_body.h"'
         )
     ]
     assert "((uint8_t *)key)" not in pack
@@ -673,13 +673,12 @@ def test_unannotated_key_decode_stays_direct():
         source = pathlib.Path(str(module.__file__)).with_name("scale.cpp").read_text()
         pack = source[
             source.index("static INTJ_ALWAYS_INLINE int intj_pack") : source.index(
-                "/* Parse one grid"
+                '#include "intj_module_body.h"'
             )
         ]
 
-        assert "intj_decoded decoded_" not in pack
-        assert "intj_decode_argument" not in pack
-        assert "intj_decode_constexpr" not in pack
+        assert "intj_pack_auto_argument(" in pack
+        assert "intj_decode_argument(" not in pack
 
     args = (torch.empty(8), torch.empty(8), 8, 2.0, 16)
     assert launchers[0].__self__.spec_key(0, *args) == launchers[1].__self__.spec_key(

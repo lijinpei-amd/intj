@@ -87,20 +87,20 @@ def _spec_items(value: object) -> tuple[tuple[Fact, Spec], ...]:
     # each pair is read from its tuple storage, checked, and merged as read: a
     # dict() first would merge a str equal to a member (`"aligned_16" == DIV16`),
     # and a tuple subclass's own `__iter__` or `__getitem__` could differ
-    if isinstance(value, Mapping):
-        given: list[object] = list(cast("Mapping[object, object]", value).items())
-    elif isinstance(value, tuple):
-        given = list(cast("tuple[object, ...]", value))
-    else:
-        given = [None]
-    pairs: list[tuple[object, object]] = []
-    for pair in given:
-        if not (isinstance(pair, tuple) and tuple.__len__(pair) == 2):
-            pairs = []
-            break
-        pairs.append((tuple.__getitem__(pair, 0), tuple.__getitem__(pair, 1)))
+    given = (
+        list(cast("Mapping[object, object]", value).items())
+        if isinstance(value, Mapping)
+        else list(cast("tuple[object, ...]", value))
+        if isinstance(value, tuple)
+        else [None]
+    )
+    pairs = [
+        (tuple.__getitem__(p, 0), tuple.__getitem__(p, 1))
+        for p in given
+        if isinstance(p, tuple) and tuple.__len__(p) == 2
+    ]
     if len(pairs) != len(given) or not all(
-        type(fact) is Fact and type(spec) is Spec for fact, spec in pairs
+        type(f) is Fact and type(s) is Spec for f, s in pairs
     ):
         raise TypeError(
             "intj: Param.param_spec must map Fact members to RUNTIME, ASSUME or NEVER"
@@ -490,20 +490,19 @@ def _resolve_runtime_facts(
         )
     )
     if baked is not UNSET:
-        if one is not Spec.NEVER:
-            holds_one = baked == 1
-            if one is Spec.ASSUME and not holds_one:
+        resolved_baked: list[Spec] = []
+        for fact, spec, holds in (
+            (ONE, one, baked == 1),
+            (DIV16, aligned, aligned is not Spec.NEVER and cast(int, baked) % 16 == 0),
+        ):
+            if spec is Spec.ASSUME and not holds:
                 raise ValueError(
-                    f"intj: parameter {name!r} baked value violates {ONE.value}"
+                    f"intj: parameter {name!r} baked value violates {fact.value}"
                 )
-            one = Spec.ASSUME if holds_one else Spec.NEVER
-        if aligned is not Spec.NEVER:
-            holds_alignment = cast(int, baked) % 16 == 0
-            if aligned is Spec.ASSUME and not holds_alignment:
-                raise ValueError(
-                    f"intj: parameter {name!r} baked value violates {DIV16.value}"
-                )
-            aligned = Spec.ASSUME if holds_alignment else Spec.NEVER
+            resolved_baked.append(
+                Spec.ASSUME if spec is not Spec.NEVER and holds else Spec.NEVER
+            )
+        one, aligned = resolved_baked
 
     use_ptr_range = method is not Spec.NEVER
     if use_ptr_range and entries.get(RANGE32, Spec.NEVER) is not Spec.NEVER:

@@ -18,15 +18,12 @@
 #include "cpython_abi.h" /* selects the int layout by PY_VERSION_HEX */
 #include "intj_launcher_base.h"
 
-#if defined(__clang__)
-#define INTJ_ASSUME(x) __builtin_assume(x)
-#elif defined(__GNUC__)
-#define INTJ_ASSUME(x)                                                         \
-  do {                                                                         \
-    if (!(x))                                                                  \
-      __builtin_unreachable();                                                 \
-  } while (0)
-#endif
+/* One compiled kernel's record, stored by value in the kernel cache. */
+INTJ_DEFINE_CACHE(intj_kernel)
+/* the key, the hash above two words, and the record with no padding */
+static_assert(sizeof(intj_cache_slot) ==
+                  8 * (INTJ_NWORDS + (INTJ_NWORDS > 2)) + sizeof(intj_kernel),
+              "kernel-cache slot layout");
 
 /* The compiled grid subset uses checked Python-style signed integer arithmetic. */
 static INTJ_ALWAYS_INLINE int intj_grid_overflow(void) {
@@ -57,23 +54,15 @@ intj_grid_input_bool(PyObject *o, const char *name, int64_t *out) {
   return 0;
 }
 
-static INTJ_ALWAYS_INLINE int intj_grid_add(int64_t a, int64_t b,
-                                            int64_t *out) {
-  return INTJ_UNLIKELY(__builtin_add_overflow(a, b, out)) ? intj_grid_overflow()
-                                                          : 0;
-}
-
-static INTJ_ALWAYS_INLINE int intj_grid_sub(int64_t a, int64_t b,
-                                            int64_t *out) {
-  return INTJ_UNLIKELY(__builtin_sub_overflow(a, b, out)) ? intj_grid_overflow()
-                                                          : 0;
-}
-
-static INTJ_ALWAYS_INLINE int intj_grid_mul(int64_t a, int64_t b,
-                                            int64_t *out) {
-  return INTJ_UNLIKELY(__builtin_mul_overflow(a, b, out)) ? intj_grid_overflow()
-                                                          : 0;
-}
+#define INTJ_GRID_OP(NAME, BUILTIN)                                            \
+  static INTJ_ALWAYS_INLINE int intj_grid_##NAME(int64_t a, int64_t b,         \
+                                                 int64_t *out) {               \
+    return INTJ_UNLIKELY(BUILTIN(a, b, out)) ? intj_grid_overflow() : 0;       \
+  }
+INTJ_GRID_OP(add, __builtin_add_overflow)
+INTJ_GRID_OP(sub, __builtin_sub_overflow)
+INTJ_GRID_OP(mul, __builtin_mul_overflow)
+#undef INTJ_GRID_OP
 
 /* `n` is wide so that cdiv's `a + b - 1` cannot overflow. */
 static INTJ_ALWAYS_INLINE int intj_grid_floor(__int128 n, int64_t d,
@@ -120,7 +109,6 @@ typedef struct {
   /* dtype code -> the spec key's 5-bit index, 0xFF where triton takes no such
    * dtype: what the key encodes. */
   uint8_t dtype_index[INTJ_NDTYPES];
-  int ready; /* _C_set_torch_abi has run */
 } intj_torch_abi;
 
 /* What reading a tensor argument needs: the two exact types one may have,
@@ -300,205 +288,9 @@ typedef enum {
 typedef struct {
   intj_value_kind kind;
   uint64_t bits;
-  void *pointer;
   int64_t storage_nbytes;
   uint8_t dtype_index;
 } intj_decoded;
-
-static INTJ_ALWAYS_INLINE int
-intj_decode_constexpr(PyObject *o, const char *pname, intj_decoded *out) {
-  memset(out, 0, sizeof(*out));
-  if (o == Py_True || o == Py_False) {
-    out->kind = INTJ_VALUE_BOOL;
-    out->bits = (uint64_t)(o == Py_True);
-  } else if (PyLong_CheckExact(o)) {
-    int kind = intj_as_int(o, &out->bits);
-    if (INTJ_UNLIKELY(kind == INTJ_INT_TOO_BIG)) {
-      PyErr_Format(PyExc_OverflowError,
-                   "intj: integer argument '%s' is too large", pname);
-      return -1;
-    }
-    out->kind = kind == INTJ_INT_U64 ? INTJ_VALUE_U64 : INTJ_VALUE_I64;
-  } else if (PyFloat_CheckExact(o)) {
-    out->kind = INTJ_VALUE_FP64;
-    double value = INTJ_FLOAT_VALUE(o);
-    memcpy(&out->bits, &value, sizeof(value));
-  } else if (o == Py_None) {
-    out->kind = INTJ_VALUE_NONE;
-  } else {
-    PyErr_Format(PyExc_TypeError,
-                 "intj: unsupported argument '%s' of type %s; pass a "
-                 "scalar int, float, bool or None",
-                 pname, Py_TYPE(o)->tp_name);
-    return -1;
-  }
-  return 0;
-}
-
-/* A parameter with a Triton type annotation (`x: float`, `n: int`,
- * `n: tl.uint64`, ...) is converted the way Triton's launcher extracts it --
- * PyFloat_AsDouble, PyLong_AsLongLong, PyLong_AsUnsignedLongLong -- not
- * classified by its Python kind: `3` into a float is 3.0, `2.5` into an int
- * is a TypeError. Exact ints and floats take the fast path; everything else,
- * including every value those calls reject, goes through CPython for
- * Triton's own result or error. A bool stays INTJ_VALUE_BOOL so the key can
- * skip divisibility, which Triton does not derive from a bool. */
-static INTJ_ALWAYS_INLINE int intj_decode_typed_float(PyObject *o,
-                                                      intj_decoded *out) {
-  memset(out, 0, sizeof(*out));
-  double value =
-      PyFloat_CheckExact(o) ? INTJ_FLOAT_VALUE(o) : PyFloat_AsDouble(o);
-  if (INTJ_UNLIKELY(value == -1.0 && PyErr_Occurred()))
-    return -1;
-  out->kind = INTJ_VALUE_FP64;
-  memcpy(&out->bits, &value, sizeof(value));
-  return 0;
-}
-
-static INTJ_ALWAYS_INLINE int
-intj_decode_typed_int(PyObject *o, int is_unsigned, intj_decoded *out) {
-  memset(out, 0, sizeof(*out));
-  if (o == Py_True || o == Py_False) {
-    out->kind = INTJ_VALUE_BOOL;
-    out->bits = (uint64_t)(o == Py_True);
-    return 0;
-  }
-  out->kind = is_unsigned ? INTJ_VALUE_U64 : INTJ_VALUE_I64;
-  if (INTJ_LIKELY(PyLong_CheckExact(o))) {
-    int kind = intj_as_int(o, &out->bits);
-    if (INTJ_LIKELY(is_unsigned
-                        ? kind == INTJ_INT_U64 ||
-                              (kind == INTJ_INT_I64 && (int64_t)out->bits >= 0)
-                        : kind == INTJ_INT_I64))
-      return 0;
-  }
-  if (is_unsigned) {
-    unsigned long long value = PyLong_AsUnsignedLongLong(o);
-    if (value == (unsigned long long)-1 && PyErr_Occurred())
-      return -1;
-    out->bits = (uint64_t)value;
-  } else {
-    long long value = PyLong_AsLongLong(o);
-    if (value == -1 && PyErr_Occurred())
-      return -1;
-    out->bits = (uint64_t)value;
-  }
-  return 0;
-}
-
-static INTJ_ALWAYS_INLINE int intj_finish_tensor(const intj_torch_abi *abi,
-                                                 int32_t dtype,
-                                                 const char *pname,
-                                                 intj_decoded *out) {
-  /* Every tensor read, a zero-element tensor's included, passes this gate. */
-  uint32_t index =
-      (dtype >= 0 && dtype < INTJ_NDTYPES) ? abi->dtype_index[dtype] : 0xFFu;
-  if (INTJ_UNLIKELY(index == 0xFFu)) {
-    PyErr_Format(PyExc_RuntimeError,
-                 "intj: tensor argument '%s' has dtype code %d, which "
-                 "triton does not take",
-                 pname, (int)dtype);
-    return -1;
-  }
-  out->kind = INTJ_VALUE_TENSOR;
-  out->bits = (uint64_t)(uintptr_t)out->pointer;
-  out->dtype_index = (uint8_t)index;
-  return 0;
-}
-
-/* `want_size` for a parameter annotated with PTR_RANGE: Triton's
- * pointer-range test replaces the storage size.  `hasattr(o, "ptr_range")`
- * first; when it holds, `o.ptr_range() <= 2**31 - 1` decides and the storage
- * is never read, else the storage size does. */
-#define INTJ_WANT_PTR_RANGE 2
-
-/* Triton's `hasattr(o, "ptr_range")` and then `o.ptr_range()` for
- * INTJ_WANT_PTR_RANGE: two lookups, as Triton makes them, so a descriptor sees
- * both and only the first swallows an AttributeError.  Found, sets
- * `*storage_nbytes` to 0 or INT64_MAX, so every later `<= 2147483647` test
- * reads ptr_range()'s answer, and returns 1; absent, returns 0.  The
- * comparison is Python's, as Triton's is, and so are its errors: they
- * propagate unwrapped.  Returns -1 with a python error set. */
-static inline int intj_ptr_range(const intj_torch *t, PyObject *o,
-                                 int64_t *storage_nbytes) {
-  PyObject *probe;
-  int found = PyObject_GetOptionalAttr(o, t->ptr_range_name, &probe);
-  if (found <= 0)
-    return found;
-  Py_DECREF(probe);
-  PyObject *range = PyObject_CallMethodNoArgs(o, t->ptr_range_name);
-  if (!range)
-    return -1;
-  int within = PyObject_RichCompareBool(range, t->int32_max, Py_LE);
-  Py_DECREF(range);
-  if (within < 0)
-    return -1;
-  *storage_nbytes = within ? 0 : INT64_MAX;
-  return 1;
-}
-
-/* `o` is an exact torch.Tensor or nn.Parameter. */
-static INTJ_ALWAYS_INLINE int
-intj_decode_tensor_checked(const intj_torch *t, PyObject *o, int want_size,
-                           const char *pname, intj_decoded *out) {
-  memset(out, 0, sizeof(*out));
-  if (want_size == INTJ_WANT_PTR_RANGE) {
-    int found = intj_ptr_range(t, o, &out->storage_nbytes);
-    if (INTJ_UNLIKELY(found < 0))
-      return -1;
-    want_size = !found;
-  }
-  int32_t dtype = -1;
-  if (INTJ_UNLIKELY(intj_read_tensor(o, &out->pointer, &dtype, want_size,
-                                     &out->storage_nbytes) != 0)) {
-    intj_note_param(pname);
-    return -1;
-  }
-  return intj_finish_tensor(&t->abi, dtype, pname, out);
-}
-
-static INTJ_ALWAYS_INLINE int intj_decode_argument(const intj_torch *t,
-                                                   PyObject *o, int want_size,
-                                                   const char *pname,
-                                                   intj_decoded *out) {
-  if (!intj_is_tensor(t, o))
-    return intj_decode_constexpr(o, pname, out);
-  return intj_decode_tensor_checked(t, o, want_size, pname, out);
-}
-
-/* What Triton's launcher refuses as an address, where it extracts a pointer
- * parameter with PyLong_AsUnsignedLongLong: a float (TypeError) and a
- * negative int (OverflowError).  Anything else that decoded -- None, a bool
- * or a non-negative int -- launches as its bits. */
-static INTJ_ALWAYS_INLINE int intj_check_address(const intj_decoded *value,
-                                                 const char *pname) {
-  if (INTJ_UNLIKELY(value->kind == INTJ_VALUE_FP64)) {
-    PyErr_Format(PyExc_TypeError,
-                 "intj: pointer argument '%s' must be a tensor, an int "
-                 "address or None, not float",
-                 pname);
-    return -1;
-  }
-  if (INTJ_UNLIKELY(value->kind == INTJ_VALUE_I64 &&
-                    (int64_t)value->bits < 0)) {
-    PyErr_Format(PyExc_OverflowError,
-                 "intj: pointer argument '%s' is a negative address", pname);
-    return -1;
-  }
-  return 0;
-}
-
-/* A parameter declared a pointer: a tensor, or an address as Triton's
- * launcher takes one. */
-static INTJ_ALWAYS_INLINE int
-intj_decode_pointer_argument(const intj_torch *t, PyObject *o, int want_size,
-                             const char *pname, intj_decoded *out) {
-  if (intj_is_tensor(t, o))
-    return intj_decode_tensor_checked(t, o, want_size, pname, out);
-  if (INTJ_UNLIKELY(intj_decode_constexpr(o, pname, out) != 0))
-    return -1;
-  return intj_check_address(out, pname);
-}
 
 #define INTJ_MEMO_SLOTS (INTJ_NMEMO ? INTJ_NMEMO : 1)
 
@@ -625,6 +417,8 @@ static inline int intj_refs_visit(intj_bound_launcher *bound, visitproc visit,
   }
   return 0;
 }
+static_assert(sizeof(intj_cache) <= sizeof(((intj_bound_launcher *)0)->cache),
+              "intj: intj_cache fits the state block's storage");
 static_assert(offsetof(struct intj_launcher_state, cache) +
                       sizeof(((struct intj_launcher_state *)0)->cache) <=
                   64,
@@ -839,20 +633,286 @@ static INTJ_ALWAYS_INLINE int intj_object_id(intj_bound_launcher *bound,
   return intj_object_id_slow(bound, memo, o, pname, id);
 }
 
-/* A constexpr value: scalars as intj_decode_constexpr, anything else as an
- * object id from the launcher's tables, memoized in its slot. */
-static INTJ_ALWAYS_INLINE int intj_decode_value(PyObject *o, const char *pname,
-                                                intj_bound_launcher *bound,
-                                                intj_memo *memo,
-                                                intj_decoded *out) {
-  PyTypeObject *type = Py_TYPE(o);
-  if (type == &PyLong_Type || type == &PyFloat_Type || type == &PyBool_Type ||
-      o == Py_None)
-    return intj_decode_constexpr(o, pname, out);
-  memset(out, 0, sizeof(*out));
-  out->kind = INTJ_VALUE_OBJECT;
-  return intj_object_id(bound, memo, o, pname, &out->bits);
+/* A constexpr or dynamic value; when `memo` is non-NULL, objects other than
+ * scalars are interned into the launcher's object table and memoized. */
+static INTJ_ALWAYS_INLINE int intj_decode_constexpr(PyObject *o,
+                                                    const char *pname,
+                                                    intj_bound_launcher *bound,
+                                                    intj_memo *memo,
+                                                    intj_decoded *out) {
+  if (o == Py_True || o == Py_False) {
+    out->kind = INTJ_VALUE_BOOL;
+    out->bits = (uint64_t)(o == Py_True);
+  } else if (PyLong_CheckExact(o)) {
+    int kind = intj_as_int(o, &out->bits);
+    if (INTJ_UNLIKELY(kind == INTJ_INT_TOO_BIG)) {
+      PyErr_Format(PyExc_OverflowError,
+                   "intj: integer argument '%s' is too large", pname);
+      return -1;
+    }
+    out->kind = kind == INTJ_INT_U64 ? INTJ_VALUE_U64 : INTJ_VALUE_I64;
+  } else if (PyFloat_CheckExact(o)) {
+    out->kind = INTJ_VALUE_FP64;
+    double value = INTJ_FLOAT_VALUE(o);
+    memcpy(&out->bits, &value, sizeof(value));
+  } else if (o == Py_None) {
+    out->kind = INTJ_VALUE_NONE;
+    out->bits = 0;
+  } else if (memo) {
+    out->kind = INTJ_VALUE_OBJECT;
+    return intj_object_id(bound, memo, o, pname, &out->bits);
+  } else {
+    PyErr_Format(PyExc_TypeError,
+                 "intj: unsupported argument '%s' of type %s; pass a "
+                 "scalar int, float, bool or None",
+                 pname, Py_TYPE(o)->tp_name);
+    return -1;
+  }
+  return 0;
 }
+
+/* A parameter with a Triton type annotation (`x: float`, `n: int`,
+ * `n: tl.uint64`, ...) is converted the way Triton's launcher extracts it --
+ * PyFloat_AsDouble, PyLong_AsLongLong, PyLong_AsUnsignedLongLong -- not
+ * classified by its Python kind: `3` into a float is 3.0, `2.5` into an int
+ * is a TypeError. Exact ints and floats take the fast path; everything else,
+ * including every value those calls reject, goes through CPython for
+ * Triton's own result or error. A bool stays INTJ_VALUE_BOOL so the key can
+ * skip divisibility, which Triton does not derive from a bool. */
+static INTJ_ALWAYS_INLINE int intj_decode_typed_float(PyObject *o,
+                                                      intj_decoded *out) {
+  double value =
+      PyFloat_CheckExact(o) ? INTJ_FLOAT_VALUE(o) : PyFloat_AsDouble(o);
+  if (INTJ_UNLIKELY(value == -1.0 && PyErr_Occurred()))
+    return -1;
+  out->kind = INTJ_VALUE_FP64;
+  memcpy(&out->bits, &value, sizeof(value));
+  return 0;
+}
+
+static INTJ_ALWAYS_INLINE int
+intj_decode_typed_int(PyObject *o, int is_unsigned, intj_decoded *out) {
+  if (o == Py_True || o == Py_False) {
+    out->kind = INTJ_VALUE_BOOL;
+    out->bits = (uint64_t)(o == Py_True);
+    return 0;
+  }
+  out->kind = is_unsigned ? INTJ_VALUE_U64 : INTJ_VALUE_I64;
+  if (INTJ_LIKELY(PyLong_CheckExact(o))) {
+    int kind = intj_as_int(o, &out->bits);
+    if (INTJ_LIKELY(is_unsigned
+                        ? kind == INTJ_INT_U64 ||
+                              (kind == INTJ_INT_I64 && (int64_t)out->bits >= 0)
+                        : kind == INTJ_INT_I64))
+      return 0;
+  }
+  if (is_unsigned) {
+    unsigned long long value = PyLong_AsUnsignedLongLong(o);
+    if (value == (unsigned long long)-1 && PyErr_Occurred())
+      return -1;
+    out->bits = (uint64_t)value;
+  } else {
+    long long value = PyLong_AsLongLong(o);
+    if (value == -1 && PyErr_Occurred())
+      return -1;
+    out->bits = (uint64_t)value;
+  }
+  return 0;
+}
+
+/* `want_size` for a parameter annotated with PTR_RANGE: Triton's
+ * pointer-range test replaces the storage size.  `hasattr(o, "ptr_range")`
+ * first; when it holds, `o.ptr_range() <= 2**31 - 1` decides and the storage
+ * is never read, else the storage size does. */
+#define INTJ_WANT_PTR_RANGE 2
+
+/* Triton's `hasattr(o, "ptr_range")` and then `o.ptr_range()` for
+ * INTJ_WANT_PTR_RANGE: two lookups, as Triton makes them, so a descriptor sees
+ * both and only the first swallows an AttributeError.  Found, sets
+ * `*storage_nbytes` to 0 or INT64_MAX, so every later `<= 2147483647` test
+ * reads ptr_range()'s answer, and returns 1; absent, returns 0.  The
+ * comparison is Python's, as Triton's is, and so are its errors: they
+ * propagate unwrapped.  Returns -1 with a python error set. */
+static inline int intj_ptr_range(const intj_torch *t, PyObject *o,
+                                 int64_t *storage_nbytes) {
+  PyObject *probe;
+  int found = PyObject_GetOptionalAttr(o, t->ptr_range_name, &probe);
+  if (found <= 0)
+    return found;
+  Py_DECREF(probe);
+  PyObject *range = PyObject_CallMethodNoArgs(o, t->ptr_range_name);
+  if (!range)
+    return -1;
+  int within = PyObject_RichCompareBool(range, t->int32_max, Py_LE);
+  Py_DECREF(range);
+  if (within < 0)
+    return -1;
+  *storage_nbytes = within ? 0 : INT64_MAX;
+  return 1;
+}
+
+/* Reads an exact tensor/Parameter's pointer, optional storage size, and
+ * validated 5-bit triton dtype index. */
+static INTJ_ALWAYS_INLINE int
+intj_read_tensor_dtype(const intj_torch *t, PyObject *o, int want_size,
+                       const char *pname, void **pointer,
+                       int64_t *storage_nbytes, uint32_t *dtype_index) {
+  int32_t dtype = -1;
+  if (INTJ_UNLIKELY(intj_read_tensor(o, pointer, &dtype, want_size,
+                                     storage_nbytes) != 0)) {
+    intj_note_param(pname);
+    return -1;
+  }
+  /* Every tensor read, a zero-element tensor's included, passes this gate. */
+  uint32_t index =
+      (dtype >= 0 && dtype < INTJ_NDTYPES) ? t->abi.dtype_index[dtype] : 0xFFu;
+  if (INTJ_UNLIKELY(index == 0xFFu)) {
+    PyErr_Format(PyExc_RuntimeError,
+                 "intj: tensor argument '%s' has dtype code %d, which "
+                 "triton does not take",
+                 pname, (int)dtype);
+    return -1;
+  }
+  *dtype_index = index;
+  return 0;
+}
+
+/* `o` is an exact torch.Tensor or nn.Parameter. */
+static INTJ_ALWAYS_INLINE int
+intj_decode_tensor_checked(const intj_torch *t, PyObject *o, int want_size,
+                           const char *pname, intj_decoded *out) {
+  if (want_size == INTJ_WANT_PTR_RANGE) {
+    int found = intj_ptr_range(t, o, &out->storage_nbytes);
+    if (INTJ_UNLIKELY(found < 0))
+      return -1;
+    want_size = !found;
+  }
+  void *pointer = NULL;
+  uint32_t index;
+  if (INTJ_UNLIKELY(intj_read_tensor_dtype(t, o, want_size, pname, &pointer,
+                                           &out->storage_nbytes, &index) != 0))
+    return -1;
+  out->kind = INTJ_VALUE_TENSOR;
+  out->bits = (uint64_t)(uintptr_t)pointer;
+  out->dtype_index = (uint8_t)index;
+  return 0;
+}
+
+/* Direct decode+pack for an unannotated runtime argument: avoids intermediate
+ * intj_decoded / switch dispatch, keeping 16- and 32-arg decode compact. */
+static INTJ_ALWAYS_INLINE int
+intj_pack_auto_argument(const intj_torch *t, PyObject *o,
+                        int spec_pointer_range, const char *pname,
+                        uint64_t *vals, int *np, uint32_t *code_out) {
+  uint32_t code;
+  if (intj_is_tensor(t, o)) {
+    void *pointer = NULL;
+    int64_t storage_nbytes = 0;
+    uint32_t index;
+    if (INTJ_UNLIKELY(intj_read_tensor_dtype(t, o, spec_pointer_range, pname,
+                                             &pointer, &storage_nbytes,
+                                             &index) != 0))
+      return -1;
+    code = INTJ_B_PTR(index, ((uintptr_t)pointer & 15u) == 0,
+                      spec_pointer_range && storage_nbytes <= 2147483647LL);
+    vals[(*np)++] = (uint64_t)(uintptr_t)pointer;
+  } else if (o == Py_True || o == Py_False) {
+    code = INTJ_B_U1;
+    vals[(*np)++] = (uint64_t)(o == Py_True);
+  } else if (PyLong_CheckExact(o)) {
+    uint64_t bits;
+    int kind = intj_as_int(o, &bits);
+    if (INTJ_UNLIKELY(kind == INTJ_INT_TOO_BIG)) {
+      PyErr_Format(PyExc_OverflowError,
+                   "intj: integer argument '%s' is too large", pname);
+      return -1;
+    }
+    int64_t value = (int64_t)bits;
+    if (kind == INTJ_INT_I64 && value == 1) {
+      code = INTJ_B_ONE;
+    } else {
+      uint32_t aligned = (bits & 15u) == 0;
+      code = (kind == INTJ_INT_U64                       ? INTJ_B_U64
+              : value >= INT32_MIN && value <= INT32_MAX ? INTJ_B_I32
+                                                         : INTJ_B_I64) +
+             aligned;
+      vals[(*np)++] = bits;
+    }
+  } else if (PyFloat_CheckExact(o)) {
+    float value = (float)INTJ_FLOAT_VALUE(o);
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    code = INTJ_B_FP32;
+    vals[(*np)++] = bits;
+  } else if (o == Py_None) {
+    code = INTJ_B_NONE;
+  } else {
+    PyErr_Format(PyExc_TypeError,
+                 "intj: unsupported argument '%s' of type %s; pass a "
+                 "scalar int, float, bool or None",
+                 pname, Py_TYPE(o)->tp_name);
+    return -1;
+  }
+  *code_out = code;
+  return 0;
+}
+
+/* Decodes a runtime argument. When `pointer_only` is non-zero (compile-time
+ * constant), refuses what Triton's launcher refuses as an address: a float
+ * (TypeError) or negative int (OverflowError). */
+static INTJ_ALWAYS_INLINE int
+intj_decode_argument(const intj_torch *t, PyObject *o, int want_size,
+                     int pointer_only, const char *pname, intj_decoded *out) {
+  if (intj_is_tensor(t, o))
+    return intj_decode_tensor_checked(t, o, want_size, pname, out);
+  if (INTJ_UNLIKELY(intj_decode_constexpr(o, pname, NULL, NULL, out) != 0))
+    return -1;
+  if (pointer_only) {
+    if (INTJ_UNLIKELY(out->kind == INTJ_VALUE_FP64)) {
+      PyErr_Format(PyExc_TypeError,
+                   "intj: pointer argument '%s' must be a tensor, an int "
+                   "address or None, not float",
+                   pname);
+      return -1;
+    }
+    if (INTJ_UNLIKELY(out->kind == INTJ_VALUE_I64 && (int64_t)out->bits < 0)) {
+      PyErr_Format(PyExc_OverflowError,
+                   "intj: pointer argument '%s' is a negative address", pname);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+typedef struct {
+  intj_bound_launcher bound;
+  int bound_active;
+  void *driver;
+  PyObject *compile_name;
+  intj_torch torch;
+  intj_launch_t launch;
+#if INTJ_ERROR_STYLE_RETURN
+  intj_error_string_ret_t error_string;
+#else
+  intj_error_string_out_t error_string;
+#endif
+} intj_state;
+
+static inline intj_state *intj_module_state(PyObject *module) {
+  return (intj_state *)((char *)module +
+                        intj_module_state_offset(alignof(intj_state)));
+}
+
+enum {
+  INTJ_GRID_SRC_END,
+  INTJ_GRID_SRC_KARG,
+  INTJ_GRID_SRC_DYN,
+  INTJ_GRID_SRC_HIDDEN
+};
+typedef struct {
+  uint8_t src;
+  uint32_t slot;
+} intj_grid_py_entry;
 
 /* The state block's cache storage, typed.  Never accessed any other way.  The
  * rendered module asserts that intj_cache fits, after defining it. */

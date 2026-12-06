@@ -105,9 +105,8 @@ def build_plan(option: MakeLauncherOptions) -> RenderPlan:
         ValueError: A malformed grid option.
     """
     dynamic = _check_values(option)
-    kernel = _checked_kernel(option)
     options = dict(sorted((option.options or {}).items()))
-    _check_kernel(kernel, options)
+    kernel = _check_kernel(option, options)
     if not option.no_gpu:  # a host build compiles nothing
         refuse_compile_hooks()
     resolved, base_options = _resolve_options(option, kernel, options, dynamic)
@@ -220,9 +219,10 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
 _PYTHONS = ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14))
 
 
-def _checked_kernel(option: MakeLauncherOptions) -> JitFunction:
-    """Returns `option.jit_func` unless it is interpreted, a tuner wrapper, or
-    annotated by intj in its signature."""
+def _check_kernel(
+    option: MakeLauncherOptions, options: Mapping[str, Any]
+) -> JitFunction:
+    """Validates `option.jit_func` and `options`, returning the `JITFunction`."""
     _imports.ensure_triton_imported()
     # Decoration never gets here, so a module-level `@make_launcher` still
     # imports under the interpreter; check() and the first call refuse.
@@ -247,13 +247,26 @@ def _checked_kernel(option: MakeLauncherOptions) -> JitFunction:
         # `@triton.jit` returned an InterpretedFunction, not a JITFunction,
         # with none of the attributes the analysis below needs
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
-    if isinstance(kernel, _imports.JITFunction):
-        for param in kernel.signature.parameters.values():
-            if issubclass(type(param.annotation), Param):
-                raise UnsupportedKernel(
-                    f"intj: parameter {param.name!r} has a Param in the kernel "
-                    f"signature. Use make_launcher(annotations={{{param.name!r}: Param(...)}})"
-                )
+    if not isinstance(kernel, _imports.JITFunction):
+        raise UnsupportedKernel(
+            f"intj: expected a @triton.jit function, got {type(kernel).__name__}"
+        )
+    for param in kernel.signature.parameters.values():
+        if issubclass(type(param.annotation), Param):
+            raise UnsupportedKernel(
+                f"intj: parameter {param.name!r} has a Param in the kernel "
+                f"signature. Use make_launcher(annotations={{{param.name!r}: Param(...)}})"
+            )
+    if kernel.pre_run_hooks:
+        raise UnsupportedKernel("intj: kernels with pre-run hooks are not supported")
+    # Triton leaves its recursion placeholder behind if the dependency walk raises.
+    if kernel.cache_key.startswith("recursion:"):
+        raise UnsupportedKernel(
+            f"intj: Triton dependency walk did not complete for {kernel.__qualname__!r}"
+        )
+    for key in FORBIDDEN_OPTIONS:
+        if key in options:
+            raise UnsupportedKernel(f"intj: option {key!r} is not allowed")
     return kernel
 
 
@@ -405,30 +418,6 @@ def _launch_doc(
             name += "_"
         controls.append(name)
     return f"({', '.join(controls + extras + values + public)}, /)\n--\n\n".encode()
-
-
-def _check_kernel(jit_func: JitFunction, options: Mapping[str, Any]) -> None:
-    """Refuses a kernel intj cannot launch.
-
-    Raises:
-        UnsupportedKernel: Not a JITFunction, has pre-run hooks, failed
-            dependency walk, or `options` names an option a launch fixes itself.
-    """
-    _imports.ensure_triton_imported()
-    if not isinstance(jit_func, _imports.JITFunction):
-        raise UnsupportedKernel(
-            f"intj: expected a @triton.jit function, got {type(jit_func).__name__}"
-        )
-    if jit_func.pre_run_hooks:
-        raise UnsupportedKernel("intj: kernels with pre-run hooks are not supported")
-    # Triton leaves its recursion placeholder behind if the dependency walk raises.
-    if jit_func.cache_key.startswith("recursion:"):
-        raise UnsupportedKernel(
-            f"intj: Triton dependency walk did not complete for {jit_func.__qualname__!r}"
-        )
-    for key in FORBIDDEN_OPTIONS:
-        if key in options:
-            raise UnsupportedKernel(f"intj: option {key!r} is not allowed")
 
 
 def _launcher_params(

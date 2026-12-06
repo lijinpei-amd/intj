@@ -19,6 +19,7 @@ from .options import OPTION_FIELDS, MakeLauncherKwargs, MakeLauncherOptions
 from .render import module as render_module
 from .render.build import compiler_path
 from .render.plan import RenderPlan, build_plan
+from .scalar_types import dtype_index_table
 
 # triton and torch ship no type information, so everything reaching into them is
 # typed `Any` on purpose.
@@ -155,8 +156,9 @@ class LauncherState:
         """
         option = _resolved(self.c_options)
         b = build_plan(option)
+        stub = _stub()
         module = render_module._build_module(  # pyright: ignore[reportPrivateUsage]  # renderer's build entry
-            option, b, _stub()
+            option, b, stub
         )
         grid_py = (
             (b.grid.fn, tuple(p.value for p in b.baked_params))
@@ -164,7 +166,9 @@ class LauncherState:
             else ()
         )
         state = self._new_compile_state(option, b)
-        address = module._C_init(self, _Interner(), *grid_py)
+        address = module._C_init(
+            self, stub._CLauncherState, dtype_index_table(), _Interner(), *grid_py
+        )
         self._compile_state = state
         return address, option, b.doc
 

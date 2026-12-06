@@ -222,17 +222,16 @@ def rendered_binary(stub, tmp_path_factory):
     return key.module_name, so, Stub(lib)
 
 
+_DTYPE_INDEX = bytes(c if c < 32 else 0xFF for c in range(NDTYPES))
+
+
 @pytest.fixture
-def built(rendered_binary, stub_module):
+def built(rendered_binary):
     """Loads a fresh module, with its driver and recorded compile inputs."""
     name, so, driver = rendered_binary
     spec = importlib.util.spec_from_file_location(name, so)
     module = importlib.util.module_from_spec(spec)  # pyright: ignore[reportArgumentType]
     spec.loader.exec_module(module)  # pyright: ignore
-    module._C_set_launcher_type(stub_module._CLauncherState)
-
-    # every torch code its own 5-bit index; the real one comes from triton
-    module._C_set_torch_abi(bytes(c if c < 32 else 0xFF for c in range(NDTYPES)))
     return module, driver, []
 
 
@@ -432,11 +431,19 @@ def test_render_code_edits_move_the_module_digest(tmp_path):
     assert render_module.sources_digest(package) != before
 
 
-def test_torch_abi_is_installed_once(built):
+def test_init_validates_dtype_index_and_commits_once(built, stub_module):
     module, _, _ = built
-    index = bytes(c if c < 32 else 0xFF for c in range(NDTYPES))
-    with pytest.raises(RuntimeError, match="already installed"):
-        module._C_set_torch_abi(index)
+    cls = type("L", (stub_module._CLauncherState,), {"__slots__": ()})
+    unbuilt = stub_module._C_new_launcher(cls, None)
+    for bad in (b"\xff" * (NDTYPES - 1), bytes([32]) + _DTYPE_INDEX[1:]):
+        with pytest.raises(ValueError, match="dtype index table"):
+            module._C_init(unbuilt.__self__, stub_module._CLauncherState, bad, print)
+    module._C_init(unbuilt.__self__, stub_module._CLauncherState, _DTYPE_INDEX, print)
+    second = stub_module._C_new_launcher(cls, None)
+    with pytest.raises(RuntimeError, match="already has a launcher"):
+        module._C_init(
+            second.__self__, stub_module._CLauncherState, _DTYPE_INDEX, print
+        )
 
 
 def test_gil_stays_off_on_a_free_threaded_build(built):
@@ -552,12 +559,10 @@ import torch
 spec = importlib.util.spec_from_file_location({module.__name__!r}, {module.__file__!r})
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-module._C_set_torch_abi({bytes(c if c < 32 else 0xFF for c in range(NDTYPES))!r})
 spec = importlib.util.spec_from_file_location("_intj_launcher_base", {stub_module.__file__!r})
 launcher_base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(launcher_base)
-module._C_set_launcher_type(launcher_base._CLauncherState)
-build = lambda header: (module._C_init(header, print), None, b"")
+build = lambda header: (module._C_init(header, launcher_base._CLauncherState, {_DTYPE_INDEX!r}, print), None, b"")
 launch = launcher_base._C_new_launcher(type("L", (launcher_base._CLauncherState,), {{"__slots__": (), "_build_body": build}}), None)
 assert not sys._is_gil_enabled()
 grid = [0, 1000, 1000]
@@ -795,7 +800,8 @@ def _compile_state(compiles):
 
 
 def _init_launcher(module, holder, state, interner):
-    address = module._C_init(holder, interner)
+    base = next(c for c in type(holder).__mro__ if c.__name__ == "_CLauncherState")
+    address = module._C_init(holder, base, _DTYPE_INDEX, interner)
     holder._compile_state = state
     return address
 
@@ -1260,10 +1266,14 @@ def test_launcher_subclass_fields_survive_build_and_are_collected(
     assert launch.__self__.extra is owner
     assert launch.__self__.c_module is module
     with pytest.raises(TypeError, match="unbuilt launcher"):
-        module._C_init(launch.__self__, _interner())
+        module._C_init(
+            launch.__self__, stub_module._CLauncherState, _DTYPE_INDEX, _interner()
+        )
     unbuilt = stub_module._C_new_launcher(cls, None)
     with pytest.raises(RuntimeError, match="module already has a launcher"):
-        module._C_init(unbuilt.__self__, _interner())
+        module._C_init(
+            unbuilt.__self__, stub_module._CLauncherState, _DTYPE_INDEX, _interner()
+        )
     assert unbuilt.__self__.c_module is None
     del owner, launch
     gc.collect()
@@ -1280,23 +1290,29 @@ def test_init_rejects_objects_with_unrelated_c_layouts(built, stub_module):
     assert same.__basicsize__ == stub_module._C_header_size()
     for value in (object(), same(), larger()):
         with pytest.raises(TypeError, match="unbuilt launcher"):
-            module._C_init(value, _interner())
+            module._C_init(
+                value, stub_module._CLauncherState, _DTYPE_INDEX, _interner()
+            )
 
 
-def test_launcher_type_cannot_be_replaced(built, tmp_path):
+def test_init_rejects_invalid_launcher_type(built, stub_module):
     module, _, _ = built
-    other = launcher_base.load_stub(tmp_path, _cc("c"))
-    with pytest.raises(RuntimeError, match="launcher type already installed"):
-        module._C_set_launcher_type(other._CLauncherState)
+    cls = type("L", (stub_module._CLauncherState,), {"__slots__": ()})
+    launch = stub_module._C_new_launcher(cls, None)
+    for bad_type in (object(), object, tuple):
+        with pytest.raises(TypeError, match="C launcher base"):
+            module._C_init(launch.__self__, bad_type, _DTYPE_INDEX, _interner())
 
 
-def test_init_rejects_a_launcher_from_another_stub(built, tmp_path):
+def test_init_rejects_a_launcher_from_another_stub(built, stub_module, tmp_path):
     module, _, _ = built
     other = launcher_base.load_stub(tmp_path, _cc("c"))
     cls = type("Other", (other._CLauncherState,), {"__slots__": ()})
     launch = other._C_new_launcher(cls, None)
     with pytest.raises(TypeError, match="unbuilt launcher"):
-        module._C_init(launch.__self__, _interner())
+        module._C_init(
+            launch.__self__, stub_module._CLauncherState, _DTYPE_INDEX, _interner()
+        )
     assert launch.__self__.c_module is None
 
 

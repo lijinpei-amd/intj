@@ -38,6 +38,7 @@ from intj.launcher import (
     override_compile,
 )
 from intj.render import module as render_module
+from intj.render.build import RUNTIME as RUNTIME_DIR
 from intj.render.build import build
 from test_launcher import (
     _kernel_from_source,
@@ -81,18 +82,16 @@ def test_repeated_key_uses_last_lookup_before_hash(tmp_path):
         launch(0, 0, 1, value)
     assert compiled == [7, 9]
 
-    source = (
-        pathlib.Path(str(module.__file__)).with_name("device_kernel.cpp").read_text()
-    )
-    call = source[
-        source.index("static PyObject *intj_call") : source.index(
+    body = (RUNTIME_DIR / "intj_module_body.h").read_text()
+    call = body[
+        body.index("static PyObject *intj_call") : body.index(
             "static PyObject *intj_bound_entry"
         )
     ]
-    walk_body = source[
-        source.index(
-            "static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup"
-        ) : source.index("static int intj_fill")
+    walk_body = body[
+        body.index("static INTJ_ALWAYS_INLINE intj_kernel *intj_lookup") : body.index(
+            "static int intj_fill"
+        )
     ]
     assert "intj_lookup(" in call
     assert "intj_cache_lookup(INTJ_BOUND_CACHE_OF(bound), key)" in walk_body
@@ -161,7 +160,7 @@ def test_template_backend_branches_compile(
     build(binary, key)  # Build both real-driver branches, but load neither driver.
     assert binary.is_file()
     source = binary.with_suffix(".cpp").read_text()
-    assert f'dlsym(st->driver, "{backend.launch_symbol}")' in source
+    assert f'#define INTJ_LAUNCH_SYMBOL "{backend.launch_symbol}"' in source
 
 
 def test_first_compile_refuses_a_device_that_is_not_current(device_kernel, monkeypatch):
@@ -699,8 +698,7 @@ def test_constexpr_checked_source_has_one_predicted_branch(power_kernel):
         source = (
             pathlib.Path(str(module.__file__)).with_name("power_kernel.cpp").read_text()
         )
-        assert source.count("INTJ_UNLIKELY(!valid_0)") == int(verify)
-        assert source.count("INTJ_ASSUME(valid_0)") == int(verify)
+        assert source.count("INTJ_UNLIKELY(!(") == (2 if verify else 0)
         assert source.count("intj_decode_constexpr(") == 1
 
 
@@ -1089,9 +1087,8 @@ def test_checked_source_has_one_predicted_branch_per_argument(scalar_kernel):
         path = pathlib.Path(str(module_of(launch).__file__))
         sources.append(path.with_name("scalar_kernel.cpp").read_text())
     checked, unchecked = sources
-    assert checked.count("INTJ_UNLIKELY(!valid_0)") == 1
-    assert checked.count("INTJ_ASSUME(valid_0)") == 1
-    assert "valid_0" not in unchecked
+    assert checked.count("INTJ_UNLIKELY(!(") == 3
+    assert "INTJ_UNLIKELY(!(" not in unchecked
     assert "aligned_16" not in unchecked
     assert checked.count("intj_decode_argument(") == 1
     assert unchecked.count("intj_decode_argument(") == 1

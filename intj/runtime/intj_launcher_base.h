@@ -68,3 +68,9 @@ static_assert(offsetof(intj_launcher, def) + sizeof(PyMethodDef) <=
                   sizeof(PyObject) + 64,
               "intj: the hot path's state and def sit within 64 bytes after "
               "the object head");
+
+static PyObject *intj_header_size(PyObject *self, PyObject *unused) {
+  (void)self;
+  (void)unused;
+  return PyLong_FromSize_t(sizeof(intj_launcher));
+}

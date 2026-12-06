@@ -18,6 +18,12 @@ from .render.key import Operand, Step
 from .scalar_types import fits
 
 _BUILTIN_MIN = builtins.min
+_BIN_OPS: dict[type[ast.operator], str] = {
+    ast.Add: "add",
+    ast.Sub: "sub",
+    ast.Mult: "mul",
+    ast.FloorDiv: "floor",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -168,7 +174,6 @@ def compile_grid(
                 raise fail(arg, f"grid_cpp baked parameter {name!r} is outside int64")
             steps.append(Step("declare", var, a=literal(int(scalar))))
             continue
-        steps.append(Step("declare", var))
         steps.append(
             Step("grid_input", var, a=Operand("arg", index), fn=kind, name=name)
         )
@@ -204,23 +209,15 @@ def compile_grid(
             if isinstance(node.op, ast.UAdd):
                 return operand, "int"
             var = temp()
-            out.append(Step("declare", var))
             out.append(Step("checked", var, a=Operand("int", 0), b=operand, fn="sub"))
             return var, "int"
         if isinstance(node, ast.BinOp):
-            operations: dict[type[ast.operator], str] = {
-                ast.Add: "add",
-                ast.Sub: "sub",
-                ast.Mult: "mul",
-                ast.FloorDiv: "floor",
-            }
-            operation = operations.get(type(node.op))
+            operation = _BIN_OPS.get(type(node.op))
             if operation is None:
                 raise fail(node, "grid_cpp unsupported arithmetic operator")
             left, _ = emit(node.left, out)
             right, _ = emit(node.right, out)
             var = temp()
-            out.append(Step("declare", var))
             out.append(Step("checked", var, a=left, b=right, fn=operation))
             return var, "int"
         if isinstance(node, ast.Call) and len(node.args) == 2 and not node.keywords:
@@ -244,11 +241,11 @@ def compile_grid(
             if left_kind != "int" or right_kind != "int":
                 raise fail(node, f"grid_cpp {operation} needs integer operands")
             var = temp()
-            out.append(Step("declare", var))
-            if operation == "min":
-                out.append(Step("min", var, a=left, b=right))
-            else:
-                out.append(Step("checked", var, a=left, b=right, fn="cdiv"))
+            out.append(
+                Step("min", var, a=left, b=right)
+                if operation == "min"
+                else Step("checked", var, a=left, b=right, fn="cdiv")
+            )
             return var, "int"
         if isinstance(node, ast.IfExp):
             test, _ = emit(node.test, out)

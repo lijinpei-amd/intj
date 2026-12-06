@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import tempfile
 import types
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -38,21 +37,8 @@ def compiler_path(language: str) -> str:
         RuntimeError: No such compiler is found.
     """
     _imports.ensure_triton_imported()
-    find_compiler = getattr(_imports.build, "_find_compiler", None)
-    if find_compiler is not None:
-        cc = find_compiler(language)
-        return str(cc[0] if isinstance(cc, tuple) else cc)
-    variable, candidates = (
-        ("CC", ("gcc", "clang")) if language == "c" else ("CXX", ("g++", "clang++"))
-    )
-    configured = os.environ.get(variable)
-    if configured is not None:
-        return configured
-    for candidate in candidates:
-        found = shutil.which(candidate)
-        if found is not None:
-            return found
-    raise RuntimeError(f"Failed to find {language} compiler; set {variable}")
+    cc = _imports.build._find_compiler(language)
+    return str(cc[0] if isinstance(cc, tuple) else cc)
 
 
 @functools.lru_cache(maxsize=2)
@@ -223,11 +209,7 @@ def load(key: RenderKey, kernel_module: str) -> types.ModuleType:
 
     # Loading by hand, rather than through import_module, keeps the module out of
     # sys.modules.
-    spec = importlib.util.spec_from_file_location(key.module_name, so_path)
-    assert spec is not None and spec.loader is not None, "an extension suffix"
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return launcher_base.load_extension(key.module_name, so_path)
 
 
 def build(so_path: Path, key: RenderKey) -> None:
@@ -243,41 +225,11 @@ def build(so_path: Path, key: RenderKey) -> None:
 
 
 def _compile_so_bytes(src: str, name: str, flags: Mapping[str, Any]) -> bytes:
-    """Compiles `src` into shared-object bytes with Triton's compiler.
-
-    Falls back to its 3.7-era command when the helper is absent.
-    """
+    """Compiles `src` into shared-object bytes with Triton's compiler."""
     _imports.ensure_triton_imported()
-    compile_so = getattr(_imports.build, "compile_so_from_src", None)
-    if compile_so is not None:
-        return Path(compile_so(src=src, name=name, **flags)).read_bytes()
-
-    with tempfile.TemporaryDirectory() as directory:
-        source = Path(directory) / f"{name}.cpp"
-        source.write_text(src)
-        binary = Path(directory) / f"{name}.so"  # only read back as bytes
-        includes = [
-            *flags.get("include_dirs", ()),
-            directory,
-            launcher_base.python_include(),
-            *_imports.knobs.build.backend_dirs,
-        ]
-        command = [
-            compiler_path("c++"),
-            str(source),
-            "-O3",
-            "-shared",
-            "-fPIC",
-            "-Wno-psabi",
-            "-o",
-            str(binary),
-        ]
-        command += [f"-l{lib}" for lib in flags.get("libraries", ())]
-        command += [f"-L{path}" for path in flags.get("library_dirs", ())]
-        command += [f"-I{path}" for path in includes if path is not None]
-        command += list(flags.get("ccflags", ()))
-        subprocess.check_call(command, stdout=subprocess.DEVNULL)
-        return binary.read_bytes()
+    return Path(
+        _imports.build.compile_so_from_src(src=src, name=name, **flags)
+    ).read_bytes()
 
 
 def _headers_flag(key: RenderKey) -> str:

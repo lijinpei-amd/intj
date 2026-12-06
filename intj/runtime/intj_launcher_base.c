@@ -419,12 +419,6 @@ INTJ_EXPORT const char *intj_host_error_string(int32_t status) {
   return "intj host backend error";
 }
 
-static PyObject *header_size(PyObject *m, PyObject *unused) {
-  (void)m;
-  (void)unused;
-  return PyLong_FromSize_t(sizeof(intj_launcher));
-}
-
 static int intj_launcher_base_exec(PyObject *m) {
   PyTypeObject **type = (PyTypeObject **)PyModule_GetState(m);
   *type = (PyTypeObject *)PyType_FromModuleAndSpec(m, &intj_launcher_base_spec,
@@ -448,7 +442,7 @@ static int intj_launcher_base_module_clear(PyObject *m) {
 static PyMethodDef intj_launcher_base_methods[] = {
     {"_C_new_launcher", (PyCFunction)(void (*)(void))new_launcher,
      METH_FASTCALL, "_C_new_launcher(cls, options) -> launcher"},
-    {"_C_header_size", header_size, METH_NOARGS, NULL},
+    {"_C_header_size", intj_header_size, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}};
 
 static PyModuleDef_Slot intj_launcher_base_module_slots[] = {

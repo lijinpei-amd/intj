@@ -89,9 +89,14 @@ def load_stub(root: Path, cc: str) -> types.ModuleType:
                     f"intj: host compiler {cc!r} failed to build _intj_launcher_base: {stderr}"
                 ) from error
             os.replace(built, so)  # atomic: a racing loader sees all of it or none
-    spec = importlib.util.spec_from_file_location("_intj_launcher_base", so)
+    return load_extension("_intj_launcher_base", so)
+
+
+def load_extension(name: str, path: Path) -> types.ModuleType:
+    """Loads an extension module by path, keeping it out of `sys.modules`."""
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"intj: cannot load {so}")
+        raise RuntimeError(f"intj: cannot load {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
