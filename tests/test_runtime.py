@@ -781,7 +781,7 @@ def test_compile_state_referent_cycle_is_collected(built, stub_module):
 
     owner = Owner()
     state = _compile_state(built[2])
-    state.seen[b"owner"] = owner
+    state.identity_by_spec_key[b"owner"] = owner
     launch = _new_launcher(
         stub_module,
         None,
@@ -1242,10 +1242,10 @@ def test_miss_gets_the_device_then_the_arguments(built, stub_module):
     module, _, _ = built
     calls = []
 
-    def compile_miss(self, keyblob, nparams, device, *args):
+    def compile_miss(self, spec_key, nparams, device, *args):
         calls.append((device, args))
         return launcher.LauncherState._compile_miss(
-            self, keyblob, nparams, device, *args
+            self, spec_key, nparams, device, *args
         )
 
     launch = _new_launcher(

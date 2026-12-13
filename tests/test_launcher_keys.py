@@ -149,20 +149,20 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
         pytest.param(
             _OnConstexpr(Param()),
             ((False, False), (0, 0), (0.0, 0.0)),
-            "constants",
+            "canonical_constants",
             id="constexpr-descriptor",
         ),
         pytest.param(
             _OnConstexpr(Param(type=tl.float64)),
             ((0.0, 0.0), (-0.0, -0.0)),
-            "constants",
+            "canonical_constants",
             id="float64-sign",
         ),
         *[
             pytest.param(
                 _OnConstexpr(Param(type=getattr(tl, f"int{width}"))),
                 ((1, 1), (2, 2)),
-                "constants",
+                "canonical_constants",
                 id=f"payload-{width}",
             )
             for width in (8, 16, 32, 64)
@@ -172,7 +172,7 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
                 Param(type=tl.int64, param_spec={POWER_OF_TWO_OR_ZERO: ASSUME})
             ),
             ((0, 0), (1, 1), (-1, -1), (2, 2)),
-            "constants",
+            "canonical_constants",
             id="power-payload",
         ),
     ],

@@ -39,10 +39,10 @@ they merge.
 
 | Term | Definition |
 | --- | --- |
-| base options | The launcher's `options=`, used as defaults for every compile. |
+| base options | The launcher's `options=`, used as defaults for every compile and as baked values for matching `tl.constexpr` parameters without an explicit baked annotation. |
 | overlay | What one call sets over the base: parameter-fed and dynamic values. Validation keeps their names disjoint. |
 | knob | A Triton knob that sets a compile option (`KNOBS`). `debug` is ORed in; the others overwrite. Applied after the overlay. |
-| parameter-fed option | A `tl.constexpr` parameter named like a compile option: each call's value also sets that option. |
+| parameter-fed option | A `tl.constexpr` parameter named like a compile option. Its value also sets that option. |
 
 # Building a launcher
 

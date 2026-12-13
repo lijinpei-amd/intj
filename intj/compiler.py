@@ -109,25 +109,29 @@ def refuse_unknown_options(parsed: Any, names: Iterable[str]) -> None:
 
 @dataclasses.dataclass(frozen=True)
 class CompileOptionsPlan:
-    fixed_options: Mapping[str, Any]
+    base_options: Mapping[str, Any]
     knobs: Mapping[str, object] | None
     dynamic_options: tuple[str, ...] = ()
 
     def validate(self, target: Any, jit_func: Any) -> None:
         assert self.knobs is not None, "GPU builds read knobs at the first call"
-        canonical = resolve(target, jit_func, self.fixed_options, {}, self.knobs)
-        refuse_unknown_options(canonical, self.dynamic_options)
+        resolved_options = resolve(target, jit_func, self.base_options, {}, self.knobs)
+        refuse_unknown_options(resolved_options, self.dynamic_options)
 
     def resolve_miss(
         self,
         target: Any,
         jit_func: Any,
         overlay: Mapping[str, Any],
-        dyn_knobs: Mapping[str, object],
+        dynamic_knob_values: Mapping[str, object],
     ) -> Any:
         assert self.knobs is not None, "GPU misses have build-time knobs"
         return resolve(
-            target, jit_func, self.fixed_options, overlay, {**self.knobs, **dyn_knobs}
+            target,
+            jit_func,
+            self.base_options,
+            overlay,
+            {**self.knobs, **dynamic_knob_values},
         )
 
 
@@ -145,7 +149,7 @@ def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan:
         knobs = types.MappingProxyType(values)
 
     return CompileOptionsPlan(
-        fixed_options=types.MappingProxyType(
+        base_options=types.MappingProxyType(
             dict(sorted((option.options or {}).items()))
         ),
         knobs=knobs,
@@ -156,7 +160,7 @@ def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan:
 
 
 @dataclasses.dataclass(frozen=True)
-class _Identity:
+class _CompilationIdentity:
     compiler_input: CompilerInput
     options_hash: str
     knobs: tuple[tuple[str, object], ...]
@@ -179,7 +183,7 @@ class KernelCompiler:
         target: Any = _AUTO,
     ) -> None:
         self.jit_func = jit_func
-        self.seen: dict[bytes, object] = {}
+        self.identity_by_spec_key: dict[bytes, object] = {}
         self.override: Callable[..., Any] | None = None
         if jit_func is None:
             self.target: Any = None
@@ -188,18 +192,18 @@ class KernelCompiler:
         self.target = backends.current_target() if target is _AUTO else target
         self.backend = _imports.make_backend(self.target)
         self._compile_options = compile_options_plan or CompileOptionsPlan({}, {})
-        self._compiled: MutableMapping[tuple[object, ...], CompiledKernel] = (
+        self._compiled_kernels: MutableMapping[tuple[object, ...], CompiledKernel] = (
             weakref.WeakValueDictionary() if return_compiled else {}
         )
         self._lock = threading.RLock()
         self._variable_args = variable_args
         self._baked_params = baked_params
         self._return_compiled = return_compiled
-        self._dynamic = tuple(opt.name for opt in dynamic_options)
+        self._dynamic_arg_names = tuple(opt.name for opt in dynamic_options)
         option_names = {
             f.name for f in dataclasses.fields(self.backend.parse_options({}))
         }
-        fed = {
+        parameter_fed_option_names = {
             p.name
             for p in (*variable_args, *baked_params)
             if p.annotation.kind == "constexpr"
@@ -211,13 +215,21 @@ class KernelCompiler:
             for opt in dynamic_options
             if opt.kernel_param_index is not None
         }
-        self._fixed = {p.name: p.value for p in baked_params if p.name in fed}
-        self._per_call = {p.name: p.call_index for p in variable_args if p.name in fed}
-        self._fixed_options = (
+        self._baked_param_options = {
+            p.name: p.value
+            for p in baked_params
+            if p.name in parameter_fed_option_names
+        }
+        self._call_index_by_option = {
+            p.name: p.call_index
+            for p in variable_args
+            if p.name in parameter_fed_option_names
+        }
+        self._resolved_fixed_options = (
             self._compile_options.resolve_miss(
-                self.target, self.jit_func, self._fixed, {}
+                self.target, self.jit_func, self._baked_param_options, {}
             )
-            if not (self._dynamic or self._per_call)
+            if not (self._dynamic_arg_names or self._call_index_by_option)
             else None
         )
         range_owners = {
@@ -239,7 +251,7 @@ class KernelCompiler:
     def for_build(
         cls,
         option: MakeLauncherOptions,
-        b: RenderPlan,
+        render_plan: RenderPlan,
         compile_options_plan: CompileOptionsPlan,
     ) -> KernelCompiler:
         backend, target = backends.select(option.no_gpu)
@@ -250,23 +262,25 @@ class KernelCompiler:
             option.jit_func,
             compile_options_plan,
             return_compiled=option.return_compiled,
-            variable_args=b.variable_args,
-            dynamic_options=b.dynamic_options,
-            baked_params=b.baked_params,
-            key_fields=b.key_fields if backend.pointer_range else (),
+            variable_args=render_plan.variable_args,
+            dynamic_options=render_plan.dynamic_options,
+            baked_params=render_plan.baked_params,
+            key_fields=render_plan.key_fields if backend.pointer_range else (),
             target=target,
         )
 
-    def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel:
-        key = (identity, backends.current_device())
+    def _compile(
+        self, compile_identity: _CompilationIdentity, resolved_options: Any
+    ) -> CompiledKernel:
+        key = (compile_identity, backends.current_device())
         with self._lock:
-            kernel = self._compiled.get(key)
+            kernel = self._compiled_kernels.get(key)
             if kernel is None:
                 refuse_compile_hooks()
                 fresh = _imports.triton.compiler.compile(
-                    identity.compiler_input.ast_source(self.jit_func),
+                    compile_identity.compiler_input.ast_source(self.jit_func),
                     target=self.target,
-                    options=canonical.__dict__,
+                    options=resolved_options.__dict__,
                 )
                 fresh._init_handles()
                 md = fresh.metadata
@@ -282,24 +296,24 @@ class KernelCompiler:
                     raise UnsupportedKernel(
                         "intj: kernels requiring scratch memory are not supported"
                     )
-                kernel = self._compiled.setdefault(key, fresh)
+                kernel = self._compiled_kernels.setdefault(key, fresh)
         return kernel
 
     def miss(
         self,
-        keyblob: bytes,
+        spec_key: bytes,
         nparams: int,
         device: int,
         *args: Any,
     ) -> Any:
         override = self.override
         if override is not None:
-            return override(keyblob, nparams, device, *args)
-        return self.compile_miss(keyblob, nparams, device, *args)
+            return override(spec_key, nparams, device, *args)
+        return self.compile_miss(spec_key, nparams, device, *args)
 
     def compile_miss(
         self,
-        keyblob: bytes,
+        spec_key: bytes,
         nparams: int,
         device: int,
         *args: Any,
@@ -314,13 +328,17 @@ class KernelCompiler:
                 "make the target device current before the first launch"
             )
 
-        dynamic = self._dynamic
-        dyn_options: dict[str, object] = {}
-        dyn_knobs: dict[str, object] = {}
-        for name, value in zip(dynamic, args):
-            (dyn_knobs if name.startswith("knobs.") else dyn_options)[name] = value
+        dynamic_arg_names = self._dynamic_arg_names
+        dynamic_option_values: dict[str, object] = {}
+        dynamic_knob_values: dict[str, object] = {}
+        for name, value in zip(dynamic_arg_names, args):
+            (
+                dynamic_knob_values
+                if name.startswith("knobs.")
+                else dynamic_option_values
+            )[name] = value
         _imports.ensure_triton_imported()
-        for path, passed in dyn_knobs.items():
+        for path, passed in dynamic_knob_values.items():
             _, group, name = path.split(".")
             live = getattr(getattr(_imports.knobs, group), name)
             if passed != live:
@@ -329,31 +347,33 @@ class KernelCompiler:
                     f"value is {live!r}"
                 )
 
-        args = args[len(dynamic) :]
-        canonical = (
-            self._fixed_options
-            if self._fixed_options is not None
+        args = args[len(dynamic_arg_names) :]
+        resolved_options = (
+            self._resolved_fixed_options
+            if self._resolved_fixed_options is not None
             else self._compile_options.resolve_miss(
                 self.target,
                 self.jit_func,
                 {
-                    **self._fixed,
-                    **dyn_options,
-                    **{n: args[i] for n, i in self._per_call.items()},
+                    **self._baked_param_options,
+                    **dynamic_option_values,
+                    **{n: args[i] for n, i in self._call_index_by_option.items()},
                 },
-                dyn_knobs,
+                dynamic_knob_values,
             )
         )
-        dynamic_params = {i: dyn_options[n] for n, i in self._dynamic_params.items()}
+        dynamic_params = {
+            i: dynamic_option_values[n] for n, i in self._dynamic_params.items()
+        }
         ranges = (
             {
-                index: bool(keyblob[offset] & 1)
+                index: bool(spec_key[offset] & 1)
                 for index, offset in self._range_offsets.items()
             }
             if self._range_offsets
             else None
         )
-        source = compiler_input(
+        specialization = compiler_input(
             self.jit_func,
             self._variable_args,
             args,
@@ -362,21 +382,35 @@ class KernelCompiler:
             dynamic_params=dynamic_params,
             ranges=ranges,
         )
-        identity = _Identity(source, canonical.hash(), tuple(sorted(dyn_knobs.items())))
-        if self.seen.setdefault(keyblob, identity) != identity:
+        compile_identity = _CompilationIdentity(
+            specialization,
+            resolved_options.hash(),
+            tuple(sorted(dynamic_knob_values.items())),
+        )
+        if (
+            self.identity_by_spec_key.setdefault(spec_key, compile_identity)
+            != compile_identity
+        ):
             raise RuntimeError(
                 "intj: one spec key maps to two annotated ASTSource inputs; this is an intj bug"
             )
-        kernel = self._compile(identity, canonical)
+        kernel = self._compile(compile_identity, resolved_options)
         md = kernel.metadata
-        expected = sum(1 for ty in kernel.src.signature.values() if ty != "constexpr")
+        expected = sum(
+            1 for arg_type in kernel.src.signature.values() if arg_type != "constexpr"
+        )
         if expected != nparams:
             raise RuntimeError(
                 f"intj: packed {nparams} kernel arguments but triton compiled {expected}; "
                 "this is an intj bug"
             )
-        result = (kernel.function, md.warp_size * md.num_warps, md.shared, nparams)
-        return (*result, kernel) if self._return_compiled else result
+        launch_record = (
+            kernel.function,
+            md.warp_size * md.num_warps,
+            md.shared,
+            nparams,
+        )
+        return (*launch_record, kernel) if self._return_compiled else launch_record
 
 
 def override_compile(launcher: Launcher, fn: Callable[..., Any]) -> Callable[[], None]:
@@ -395,12 +429,12 @@ def override_compile(launcher: Launcher, fn: Callable[..., Any]) -> Callable[[],
 @dataclasses.dataclass(frozen=True)
 class CompilerInput:
     signature: tuple[tuple[str, str], ...]
-    constants: tuple[tuple[tuple[int, ...], tuple[object, ...]], ...]
+    canonical_constants: tuple[tuple[tuple[int, ...], tuple[object, ...]], ...]
     attrs: tuple[tuple[tuple[int, ...], tuple[tuple[str, int], ...]], ...]
-    values: tuple[tuple[tuple[int, ...], object], ...] = dataclasses.field(
+    constexpr_values: tuple[tuple[tuple[int, ...], object], ...] = dataclasses.field(
         compare=False, hash=False, repr=False
     )
-    bare: tuple[tuple[int, ...], ...] = dataclasses.field(
+    empty_attr_paths: tuple[tuple[int, ...], ...] = dataclasses.field(
         default=(), compare=False, hash=False
     )
 
@@ -413,12 +447,12 @@ class CompilerInput:
             source_type = GluonASTSource
         entries = [
             *((path, [list(attr) for attr in attrs]) for path, attrs in self.attrs),
-            *((path, []) for path in self.bare),
+            *((path, []) for path in self.empty_attr_paths),
         ]
         return source_type(
             jit_func,
             dict(self.signature),
-            dict(self.values),
+            dict(self.constexpr_values),
             dict(sorted(entries, key=lambda entry: entry[0])),
         )
 
@@ -449,8 +483,8 @@ class _TensorRange:
 
 def compiler_input(
     jit_func: JitFunction,
-    variable_args: Sequence[LauncherParamVariableArgument],
-    public_args: Sequence[object],
+    variable_args_desc: Sequence[LauncherParamVariableArgument],
+    variable_args: Sequence[object],
     backend: Any,
     *,
     baked_params: Sequence[BakedKernelParam] = (),
@@ -458,13 +492,13 @@ def compiler_input(
     ranges: Mapping[int, bool] | None = None,
 ) -> CompilerInput:
     signature: list[tuple[str, str]] = []
-    constants: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
+    canonical_constants: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
     attrs: list[tuple[tuple[int, ...], tuple[tuple[str, int], ...]]] = []
-    values: list[tuple[tuple[int, ...], object]] = []
-    bare: list[tuple[int, ...]] = []
+    constexpr_values: list[tuple[tuple[int, ...], object]] = []
+    empty_attr_paths: list[tuple[int, ...]] = []
     by_index: dict[int, tuple[str, CanonicalAnnotation | None, object]] = {
-        p.index: (p.name, p.annotation, public_args[p.call_index])
-        for p in variable_args
+        p.index: (p.name, p.annotation, variable_args[p.call_index])
+        for p in variable_args_desc
     }
     for p in baked_params:
         by_index[p.index] = (p.name, p.annotation, p.value)
@@ -472,8 +506,8 @@ def compiler_input(
         by_index[index] = (jit_func.arg_names[index], None, value)
     for index in sorted(by_index):
         name, annotation, value = by_index[index]
-        ty = "constexpr"
-        desc = ""
+        arg_type = "constexpr"
+        descriptor = ""
         if annotation is not None and annotation.kind == "argument":
             fixed_type = annotation.types is not None and len(annotation.types) == 1
             effective = annotation.types[0] if fixed_type and annotation.types else None
@@ -519,17 +553,17 @@ def compiler_input(
                         if inferred == "constexpr"
                         else inferred
                     )
-            ty = effective or "constexpr"
+            arg_type = effective or "constexpr"
             if fact_applies(effective, "equal_to_one") and (
                 annotation.equal_to_one is Spec.ASSUME
                 or annotation.equal_to_one is Spec.RUNTIME
                 and value == 1
             ):
-                ty = "constexpr"
+                arg_type = "constexpr"
                 if annotation.equal_to_one is Spec.ASSUME:
                     value = 1
-            if ty != "constexpr":
-                desc = "".join(
+            if arg_type != "constexpr":
+                descriptor = "".join(
                     char
                     for (field, mode), char in zip(modes[1:], "DS")
                     if fact_applies(effective, field)
@@ -541,28 +575,34 @@ def compiler_input(
                     )
                 )
         path = (index,)
-        signature.append((name, ty))
+        signature.append((name, arg_type))
         parsed: tuple[tuple[str, int], ...] = ()
-        if ty == "constexpr":
-            constants.append((path, canonical_value(value)))
-            values.append((path, value))
-        elif desc:
-            parsed = tuple((attr, amount) for attr, amount in backend.parse_attr(desc))
+        if arg_type == "constexpr":
+            canonical_constants.append((path, canonical_value(value)))
+            constexpr_values.append((path, value))
+        elif descriptor:
+            parsed = tuple(
+                (attr, amount) for attr, amount in backend.parse_attr(descriptor)
+            )
         if parsed:
             attrs.append((path, parsed))
-        elif ty == "constexpr":
-            bare.append(path)
+        elif arg_type == "constexpr":
+            empty_attr_paths.append(path)
         elif (
             annotation is not None
             and not jit_func.params[index].do_not_specialize
-            and fact_applies(ty, "aligned_16")
+            and fact_applies(arg_type, "aligned_16")
         ):
             if not annotation.triton_typed or (
                 value is not None
                 and type(value) not in (bool, float)
                 and not (type(value) is int and value == 1)
             ):
-                bare.append(path)
+                empty_attr_paths.append(path)
     return CompilerInput(
-        tuple(signature), tuple(constants), tuple(attrs), tuple(values), tuple(bare)
+        tuple(signature),
+        tuple(canonical_constants),
+        tuple(attrs),
+        tuple(constexpr_values),
+        tuple(empty_attr_paths),
     )

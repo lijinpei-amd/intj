@@ -80,14 +80,17 @@ specialization key. See
 Compile options reach a compile in three ways:
 
 - `options={"num_warps": 8, ...}`: base values for GPU kernel compilation.
-  Launchers with different base values can share the same extension binary.
+  A matching `tl.constexpr` parameter takes the option value as a baked constant
+  and leaves the launcher's call signature. Launchers can share an extension
+  binary when their differing options only affect GPU compilation.
 - `dynamic_options=("num_warps", "knobs.runtime.debug", ...)`: one value per
   name in each call, right after the grid controls, keyed. A name is a compile
   option or a Triton knob path.
 - A `tl.constexpr` parameter named like an option (`num_warps: tl.constexpr`)
-  sets that option, overriding its base value. Pass the constexpr as a kernel
-  argument or bake it with `annotations={"num_warps": Param(value=8)}`. Listing
-  it in `dynamic_options` moves its value to the dynamic arguments.
+  also sets that option. An explicit `annotations={"num_warps": Param(value=8)}`
+  takes precedence over the base option. When the value is supplied per call,
+  pass it as a kernel argument or list the name in `dynamic_options` to pass it
+  with the dynamic arguments.
 
 Unknown option names are refused on the first build. A runtime parameter in
 `dynamic_options` is refused at `check()`.

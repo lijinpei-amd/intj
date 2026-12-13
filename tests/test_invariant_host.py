@@ -743,7 +743,7 @@ def check_binder(jit, extra, reference, cases, truth, spec_default=Spec.RUNTIME)
         source = compiler_input(jit, params, args, truth)
         ours = (
             tuple(ty for _, ty in source.signature),
-            source.constants,
+            source.canonical_constants,
             source.attrs,
         )
         assert ours == spec, f"intj compiles unlike Triton for {args!r}"
@@ -774,7 +774,7 @@ def test_one_assumed_under_do_not_specialize_on_alignment(typed, truth):
     assert nparams == 0
     source = compiler_input(jit, _launcher_params((n,))[0], (7,), truth)
     assert source.signature == (("n", "constexpr"),)
-    assert source.constants == (((0,), ("int", "1")),)
+    assert source.canonical_constants == (((0,), ("int", "1")),)
 
 
 @pytest.mark.parametrize("verify", [False, True], ids=["trusted", "verified"])

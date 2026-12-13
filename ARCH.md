@@ -53,8 +53,8 @@ class _CLauncherState: ...  # C base that holds the build lock and the module re
 class LauncherState:  # Python behavior for building, editing options, and forwarding misses.
     def check(self) -> None: ...  # Runs build-plan checks.
     def _build_body(self) -> tuple[int, MakeLauncherOptions, bytes]: ...  # Binds the extension and returns its entry address, resolved options, and signature.
-    def _compile_miss(self, keyblob: bytes, nparams: int, device: int, /,
-                      *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Forwards the miss to KernelCompiler.
+    def _compile_miss(self, spec_key: bytes, nparams: int, device: int, /,
+                      *args: Any) -> Any: ...  # Forwards the miss to KernelCompiler.
 
 def _stub_and_type() -> tuple[types.ModuleType, type[LauncherState]]: ...  # Caches the C base extension and concrete state type.
 def _new_launch_function(options: MakeLauncherOptions) -> Launcher: ...  # Binds a new callable to a LauncherState.
@@ -118,22 +118,23 @@ void intj_cache_free(intj_cache *m, void (*release)(intj_kernel *));  // Release
 
 ```python
 class CompilerInput: ...  # Signature, constexpr values, and attributes for Triton.
-class CompileOptionsPlan: ...  # Fixed options, build-time knobs, and dynamic option names.
+class CompileOptionsPlan: ...  # Base options, build-time knobs, and dynamic option names.
 
-def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan: ...  # Captures fixed options and build-time knobs.
+def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan: ...  # Captures base options and build-time knobs.
 
 class KernelCompiler:  # Compile options and compiled-kernel cache for one launcher.
     @classmethod
-    def for_build(cls, option: MakeLauncherOptions, b: RenderPlan, compile_options_plan: CompileOptionsPlan) -> KernelCompiler: ...  # Creates the per-launcher compile state.
-    def miss(self, keyblob: bytes, nparams: int, device: int,
-             *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Uses the override or compiles the miss.
-    def compile_miss(self, keyblob: bytes, nparams: int, device: int,
-                     *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Compiles or reuses a kernel and returns its launch record.
-    def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel: ...  # Compiles through Triton, initializes device handles, and caches by identity and device.
+    def for_build(cls, option: MakeLauncherOptions, render_plan: RenderPlan, compile_options_plan: CompileOptionsPlan) -> KernelCompiler: ...  # Creates the per-launcher compile state.
+    def miss(self, spec_key: bytes, nparams: int, device: int,
+             *args: Any) -> Any: ...  # Uses the override or compiles the miss.
+    def compile_miss(self, spec_key: bytes, nparams: int, device: int,
+                     *args: Any) -> Any: ...  # Compiles or reuses a kernel and returns its launch record.
+    def _compile(self, compile_identity: _CompilationIdentity, resolved_options: Any) -> CompiledKernel: ...  # Compiles through Triton, initializes device handles, and caches by identity and device.
 
 def compiler_input(
-    jit_func: JitFunction, variable_args: Sequence[LauncherParamVariableArgument], public_args: Sequence[object],
-    backend: Any, *, baked_params: Sequence[BakedKernelParam] = (),
+    jit_func: JitFunction, variable_args_desc: Sequence[LauncherParamVariableArgument],
+    variable_args: Sequence[object], backend: Any, *,
+    baked_params: Sequence[BakedKernelParam] = (),
     dynamic_params: Mapping[int, object] | None = None,
     ranges: Mapping[int, bool] | None = None,
 ) -> CompilerInput: ...  # Derives the compiler input for the same specialization keyed by the native entry.

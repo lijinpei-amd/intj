@@ -1133,7 +1133,7 @@ def test_compiler_input_applies_fixed_and_automatic_fields(monkeypatch, tmp_path
     )
     source = compiler_input(kernel, params, (object(), 7, 128), CompilerBackendStub())
     assert source.signature == (("x", "*fp32"), ("n", "i32"), ("BLOCK", "constexpr"))
-    assert source.constants == (((2,), ("int", "128")),)
+    assert source.canonical_constants == (((2,), ("int", "128")),)
     assert source.attrs == (
         ((0,), (("tt.divisibility", 16), ("tt.pointer_range", 32))),
     )
@@ -1310,7 +1310,7 @@ def test_compiler_input_canonical_overrides(
     monkeypatch.setattr("intj._imports.native_specialize_impl", specialize)
     source = compiler_input(kernel, params_, (value,), CompilerBackendStub())
     assert source.signature == (("x", signature),)
-    assert source.constants == ((((0,), constant),) if constant else ())
+    assert source.canonical_constants == ((((0,), constant),) if constant else ())
     assert source.attrs == ((((0,), attrs),) if attrs else ())
     if annotation != Param(type=tl.int32, param_spec={ONE: ASSUME}) and constant:
         assert source.ast_source(kernel).constants[(0,)] is value
@@ -1348,7 +1348,7 @@ def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_p
         ("c", "fp64"),
         ("d", "constexpr"),
     )
-    assert source.constants == (
+    assert source.canonical_constants == (
         ((1,), ("float64", "8000000000000000")),
         ((3,), ("int", "1024")),
     )
@@ -1368,6 +1368,6 @@ def test_compiler_input_compares_tagged_constants_not_python_equality(tmp_path):
     assert len(set(sources)) == 6
     assert sources[-1] == sources[-2]
     assert sources[-1].ast_source(kernel).constants[(0,)] is values[-1]
-    assert "values=" not in repr(sources[-1])
+    assert "constexpr_values=" not in repr(sources[-1])
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(sources[0], "signature", ())

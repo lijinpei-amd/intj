@@ -48,7 +48,8 @@ table (`KNOBS`, read by every launcher), parameter-fed
 and forbidden options, the Triton compile hooks intj refuses (`COMPILE_HOOKS`),
 and `resolve`, the one merge (base, then a call's
 overlay, then knobs) and canonicalization every compile goes through. A same-named
-constexpr feeds the compile option from a call argument or a baked annotation.
+constexpr feeds the compile option from a call argument or a baked value.
+`plan.py` bakes a matching `options=` value when the annotation leaves the value unset.
 `UnsupportedKernel` is in `errors.py` (re-exported by `launcher.py`, as is
 `override_compile`).
 
@@ -123,11 +124,11 @@ its cache and Python references follow the launcher's lifetime. CPython frees th
 type and dtype index table, validates the launcher subtype and table, and binds
 the state in one call.
 
-The rendered C miss path calls `LauncherState._compile_miss(keyblob, nparams,
+The rendered C miss path calls `LauncherState._compile_miss(spec_key, nparams,
 device, *dynamic, *args)` by name through the Python C API, the same call from
 every module, and reads back `(function, block_dim, shared, nparams[,
 compiled])`. When `PTR_RANGE` is keyed, `KernelCompiler` reads the measured
-pointer-range `S` bit directly from `keyblob`. `_build_body` stores the Python compile state in the launcher's
+pointer-range `S` bit directly from `spec_key`. `_build_body` stores the Python compile state in the launcher's
 `_compile_state` slot after `_C_init` succeeds, before C publishes the rendered
 entry: a `KernelCompiler` (the private compiled-kernel cache, specialization
 check map, compile options, and miss override). `LauncherState._compile_miss` hands

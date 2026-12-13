@@ -204,7 +204,7 @@ def test_python_annotated_params_compile_like_triton():
         source = compiler_input(python_annotated, params, args, backend)
         assert [ty for _, ty in source.signature] == [ty for ty, _ in spec], args
         assert source.attrs == expected_attrs, args
-        assert dict(source.values) == {
+        assert dict(source.constexpr_values) == {
             (i,): args[i] for i, (ty, _) in enumerate(spec) if ty == "constexpr"
         }, args
         # `n` lists no attrs for 1 or a bool, and an empty one for 17
@@ -1182,9 +1182,9 @@ def test_annotated_cold_invariant_checks_final_compiler_input(
     state.compile_miss(key, 0, device, 1)
     with pytest.raises(RuntimeError, match="two annotated ASTSource inputs"):
         state.compile_miss(key, 0, device, True)
-    state.seen.clear()
+    state.identity_by_spec_key.clear()
     state.compile_miss(key, 0, device, True)
-    state.seen.clear()
+    state.identity_by_spec_key.clear()
     state.compile_miss(key, 0, device, "a")  # Object values enter the identity too.
     state.compile_miss(key, 0, device, "a")
     with pytest.raises(RuntimeError, match="two annotated ASTSource inputs"):

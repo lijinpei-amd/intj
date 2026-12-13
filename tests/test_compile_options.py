@@ -101,7 +101,7 @@ def test_only_constexpr_parameters_named_like_options_feed_them():
 
     params, _, _ = _launcher_params(resolve_annotations(k, None))
     compiler = KernelCompiler(k, variable_args=params, target=GPUTarget("cuda", 89, 32))
-    assert compiler._per_call == {"num_warps": 0}
+    assert compiler._call_index_by_option == {"num_warps": 0}
 
 
 @pytest.mark.parametrize("hook", COMPILE_HOOKS)

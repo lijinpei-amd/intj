@@ -123,13 +123,13 @@ class LauncherState:
 
     def _compile_miss(
         self,
-        keyblob: bytes,
+        spec_key: bytes,
         nparams: int,
         device: int,
         /,
         *args: Any,
     ) -> Any:
-        return self._compile_state.miss(keyblob, nparams, device, *args)
+        return self._compile_state.miss(spec_key, nparams, device, *args)
 
 
 class Launcher(Protocol):

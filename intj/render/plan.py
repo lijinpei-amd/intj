@@ -8,6 +8,7 @@ from typing import Any, cast
 
 from .. import _imports
 from ..annotation import (
+    UNSET,
     Param,
     ResolvedParam,
     Spec,
@@ -190,7 +191,16 @@ def _check_and_resolve(option: MakeLauncherOptions) -> tuple[ResolvedParam, ...]
         refuse_compile_hooks()
 
     constexprs = constexpr_parameter_names(kernel)
-    resolved = resolve_annotations(kernel, option.annotations, option.spec_default)
+    annotations = dict(option.annotations or {})
+    for name, value in options.items():
+        if name not in constexprs:
+            continue
+        annotation = annotations.get(name)
+        if annotation is None:
+            annotations[name] = Param(value=value)
+        elif annotation.value is UNSET:
+            annotations[name] = dataclasses.replace(annotation, value=value)
+    resolved = resolve_annotations(kernel, annotations, option.spec_default)
     for p in kernel.params:
         kind = p._param.kind
         if kind not in (

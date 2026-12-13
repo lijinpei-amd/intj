@@ -13,6 +13,7 @@ import itertools
 import pathlib
 import subprocess
 import sys
+from typing import Any, cast
 
 import pytest
 import torch
@@ -836,18 +837,16 @@ def test_baked_constexpr_option_parameter_feeds_its_value():
     assert (o == 24).all()
 
 
-def test_static_option_leaves_the_constexpr_parameter_in_the_signature():
+def test_static_option_bakes_the_constexpr_parameter():
     launch = make_launcher(warps_store, options={"num_warps": 8}, return_compiled=True)
     launch.__self__.build()
-    assert tuple(inspect.signature(launch).parameters)[3:] == (
-        "o",
-        "num_warps",
-        "SCALE",
-    )
+    assert tuple(inspect.signature(launch).parameters)[3:] == ("o", "SCALE")
     o = torch.zeros(64, device="cuda", dtype=torch.int32)
-    assert launch(*_gpu_controls(), o, 4, 3).metadata.num_warps == 4
-    torch.cuda.synchronize()
-    assert (o == 12).all()
+    compiled = launch(*_gpu_controls(), o, 3)
+    expected = torch.empty_like(o)
+    triton_kernel = cast(Any, warps_store)[(1,)](expected, num_warps=8, SCALE=3)
+    assert compiled.metadata.num_warps == triton_kernel.metadata.num_warps == 8
+    torch.testing.assert_close(o, expected)
 
 
 @pytest.mark.parametrize(
@@ -978,7 +977,7 @@ def test_option_parameter_invariant_catches_an_unfed_option(monkeypatch):
 
     def without_parameter_options(self, *args):
         state = new_state(self, *args)
-        state._per_call.clear()
+        state._call_index_by_option.clear()
         return state
 
     monkeypatch.setattr(
