@@ -5,10 +5,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#define INTJ_ALWAYS_INLINE __attribute__((always_inline)) inline
-
-#define INTJ_LIKELY(x) __builtin_expect(!!(x), 1)
-#define INTJ_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#include "intj_compiler_hints.h"
 
 #ifdef Py_GIL_DISABLED
 #define INTJ_MEMO_LOAD(p) __atomic_load_n((p), __ATOMIC_RELAXED)

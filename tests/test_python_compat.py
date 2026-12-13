@@ -15,9 +15,6 @@ from intj import launcher_base
 
 _PROBE = r"""
 #include <Python.h>
-#define INTJ_ALWAYS_INLINE inline
-#define INTJ_LIKELY(x) (x)
-#define INTJ_UNLIKELY(x) (x)
 #include "cpython_abi.h"
 
 static PyObject *decode(PyObject *self, PyObject *value) {

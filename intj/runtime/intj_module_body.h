@@ -1,5 +1,8 @@
 #pragma once
 
+#include <dlfcn.h>
+#include <string.h>
+
 #define INTJ_KEY_BYTES (INTJ_NWORDS * 8)
 #ifdef INTJ_RETURN_COMPILED
 #define INTJ_KERNEL_REFS 1

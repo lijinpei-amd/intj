@@ -18,9 +18,12 @@ sync" with a header; that copy goes stale silently. Nothing crosses the boundary
 so there is no `_python.h` and no nanobind dependency in the tree — add both with the
 first thing that actually needs sharing.
 
-`intj/runtime/` also holds the launcher runtime itself: `intj_runtime.h` and
-`intj_module_body.h`, the helpers and static module body included by every rendered
-module, and `cpython_abi.h`, the CPython layer they include.
+Generated modules include `intj/runtime/intj_runtime.h` for shared helpers and
+`intj_module_body.h` for the static module body. Grid helpers live in `intj_grid.h`
+and Torch tensor reads in `intj_tensor.h`. `intj_decode.h` reads Python arguments,
+and `intj_pack.h` encodes specialization keys and driver arguments. `intj_state.h`
+defines launcher and module state. `intj_object_id.h` resolves IDs through the
+slot memo, the table in `intj_objtab.h`, and the Python interner.
 
 `intj/tools/cpp_detect.py` checks the THPVariable layout against Torch's C++
 headers: `python -m intj.tools.cpp_detect`.
@@ -141,7 +144,7 @@ so a record pointer is valid only while the launcher's read lock is held; `looku
 checks a one-entry memo before hashing or probing, and a put clears it. The
 cache owns the records it is given (`intj_cache_free` hands each to a release
 function). GC never iterates the cache: a stored record's references are
-listed in the launcher's `intj_refs` (`runtime/intj_runtime.h`), whose
+listed in the launcher's `intj_refs` (`runtime/intj_refs.h`), whose
 traverse cannot fail. Every value stored by `INTJ_DEFINE_MAP` must read as occupied
 (`block_dim >= 1`); a zeroed slot is what "empty" means,
 so a value type or insert path that can store all-zero-but-live breaks every
@@ -170,11 +173,10 @@ it from `sys.modules`. `test_warm_first_call_skips_unneeded_imports` guards both
 
 Every read past CPython's public API (a struct field, an `_Py` macro, a
 `PyUnstable_` call) and every shim for a call 3.10 or 3.11 lacks goes in
-`runtime/cpython_abi.h`, never inline in `intj_runtime.h` or the template: one
-place to audit when a CPython changes a layout. A shim is guarded by the
-version that added its call. Never define `Py_LIMITED_API`: each module is
-built for, and loaded into, one interpreter, and the stable ABI would turn the
-inline int, float and refcount reads into calls.
+`runtime/cpython_abi.h`, so changes to CPython layouts can be audited in one
+place. A shim is guarded by the version that added its call. Never define
+`Py_LIMITED_API`: each module is built for, and loaded into, one interpreter,
+and the stable ABI would turn the inline int, float and refcount reads into calls.
 
 intj runs on CPython 3.10 to 3.14, default and free-threaded builds;
 `_PYTHONS` in `render/plan.py` lists them and `check()` refuses any other. 3.13t is

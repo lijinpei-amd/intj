@@ -3,6 +3,8 @@
 #include <Python.h>
 #include <stdint.h>
 
+#include "intj_compiler_hints.h"
+
 #if PY_VERSION_HEX < 0x030B0000
 #include <longintrepr.h>
 #endif
