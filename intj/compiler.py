@@ -481,6 +481,83 @@ class _TensorRange:
         return self._tensor.untyped_storage().nbytes()
 
 
+def _specialize_parameter(
+    jit_func: JitFunction,
+    index: int,
+    annotation: CanonicalAnnotation | None,
+    value: object,
+    backend: Any,
+    ranges: Mapping[int, bool] | None,
+) -> tuple[str, object, str]:
+    if annotation is None or annotation.kind != "argument":
+        return "constexpr", value, ""
+
+    fixed_type = annotation.types is not None and len(annotation.types) == 1
+    effective = annotation.types[0] if fixed_type and annotation.types else None
+    modes = annotation.fact_modes()
+    runtime = any(mode is Spec.RUNTIME for _, mode in modes)
+    if (
+        annotation.triton_typed
+        and is_integer(effective)
+        and value is not None
+        and type(value) is not bool
+        and type(value) is not int
+    ):
+        value = (
+            int.__index__(value)
+            if isinstance(value, int)
+            else operator.index(cast(Any, value))
+        )
+    assumed_one = fixed_type and annotation.equal_to_one is Spec.ASSUME
+    inferred_desc = None
+    if not assumed_one and (not fixed_type or runtime):
+        inference_value = value
+        torch = sys.modules.get("torch")
+        if torch is not None and type(value) in (torch.Tensor, torch.nn.Parameter):
+            inference_value = _TensorRange(
+                value,
+                annotation,
+                None if ranges is None else ranges.get(index),
+            )
+        _imports.ensure_triton_imported()
+        inferred, inferred_desc = _imports.native_specialize_impl(
+            backend,
+            inference_value,
+            jit_func.params[index].is_const,
+            runtime,
+            annotation.aligned_16 is Spec.RUNTIME,
+        )
+        if not fixed_type:
+            effective = (
+                (None if value is None else "i32")
+                if inferred == "constexpr"
+                else inferred
+            )
+    arg_type = effective or "constexpr"
+    if fact_applies(effective, "equal_to_one") and (
+        annotation.equal_to_one is Spec.ASSUME
+        or annotation.equal_to_one is Spec.RUNTIME
+        and value == 1
+    ):
+        arg_type = "constexpr"
+        if annotation.equal_to_one is Spec.ASSUME:
+            value = 1
+    descriptor = ""
+    if arg_type != "constexpr":
+        descriptor = "".join(
+            char
+            for (field, mode), char in zip(modes[1:], "DS")
+            if fact_applies(effective, field)
+            and (
+                mode is Spec.ASSUME
+                or mode is Spec.RUNTIME
+                and isinstance(inferred_desc, str)
+                and char in inferred_desc
+            )
+        )
+    return arg_type, value, descriptor
+
+
 def compiler_input(
     jit_func: JitFunction,
     variable_args_desc: Sequence[LauncherParamVariableArgument],
@@ -506,74 +583,9 @@ def compiler_input(
         by_index[index] = (jit_func.arg_names[index], None, value)
     for index in sorted(by_index):
         name, annotation, value = by_index[index]
-        arg_type = "constexpr"
-        descriptor = ""
-        if annotation is not None and annotation.kind == "argument":
-            fixed_type = annotation.types is not None and len(annotation.types) == 1
-            effective = annotation.types[0] if fixed_type and annotation.types else None
-            modes = annotation.fact_modes()
-            runtime = any(mode is Spec.RUNTIME for _, mode in modes)
-            if (
-                annotation.triton_typed
-                and is_integer(effective)
-                and value is not None
-                and type(value) is not bool
-                and type(value) is not int
-            ):
-                value = (
-                    int.__index__(value)
-                    if isinstance(value, int)
-                    else operator.index(cast(Any, value))
-                )
-            assumed_one = fixed_type and annotation.equal_to_one is Spec.ASSUME
-            inferred_desc = None
-            if not assumed_one and (not fixed_type or runtime):
-                inference_value = value
-                torch = sys.modules.get("torch")
-                if torch is not None and type(value) in (
-                    torch.Tensor,
-                    torch.nn.Parameter,
-                ):
-                    inference_value = _TensorRange(
-                        value,
-                        annotation,
-                        None if ranges is None else ranges.get(index),
-                    )
-                _imports.ensure_triton_imported()
-                inferred, inferred_desc = _imports.native_specialize_impl(
-                    backend,
-                    inference_value,
-                    jit_func.params[index].is_const,
-                    runtime,
-                    annotation.aligned_16 is Spec.RUNTIME,
-                )
-                if not fixed_type:
-                    effective = (
-                        (None if value is None else "i32")
-                        if inferred == "constexpr"
-                        else inferred
-                    )
-            arg_type = effective or "constexpr"
-            if fact_applies(effective, "equal_to_one") and (
-                annotation.equal_to_one is Spec.ASSUME
-                or annotation.equal_to_one is Spec.RUNTIME
-                and value == 1
-            ):
-                arg_type = "constexpr"
-                if annotation.equal_to_one is Spec.ASSUME:
-                    value = 1
-            if arg_type != "constexpr":
-                descriptor = "".join(
-                    char
-                    for (field, mode), char in zip(modes[1:], "DS")
-                    if fact_applies(effective, field)
-                    and (
-                        mode is Spec.ASSUME
-                        or mode is Spec.RUNTIME
-                        and isinstance(inferred_desc, str)
-                        and char in inferred_desc
-                    )
-                )
+        arg_type, value, descriptor = _specialize_parameter(
+            jit_func, index, annotation, value, backend, ranges
+        )
         path = (index,)
         signature.append((name, arg_type))
         parsed: tuple[tuple[str, int], ...] = ()
