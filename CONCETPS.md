@@ -29,17 +29,17 @@ input. They share the invariant "same intj spec key ⟹ same triton specializati
 | Term | Definition |
 | --- | --- |
 | record | What a miss returns for C to cache and launch: `(function, block_dim, shared, nparams[, compiled])`. |
-| kernel compiler | `intj/compiler.py`'s `KernelCompiler`: turns a miss into a record, compiling each identity once per device through `triton_load`. |
+| kernel compiler | `intj/compiler.py`'s `KernelCompiler`: turns a miss into a record, compiling each identity once per device through Triton. |
 | compile override | A launcher's replacement for its kernel compiler's misses (`override_compile`), for tests and benchmarks. |
 
 # Compile options
 
-`intj/compile_options.py` holds where a compile's options come from and how
+`intj/compiler.py` holds where a compile's options come from and how
 they merge.
 
 | Term | Definition |
 | --- | --- |
-| base options | The launcher's `options=`, fixed for every compile. |
+| base options | The launcher's `options=`, used as defaults for every compile. |
 | overlay | What one call sets over the base: parameter-fed and dynamic values. Validation keeps their names disjoint. |
 | knob | A Triton knob that sets a compile option (`KNOBS`). `debug` is ORed in; the others overwrite. Applied after the overlay. |
 | parameter-fed option | A `tl.constexpr` parameter named like a compile option: each call's value also sets that option. |

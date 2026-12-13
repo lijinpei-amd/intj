@@ -82,8 +82,8 @@ def test_compile_state_is_published_only_after_initialization(monkeypatch):
     def refuse_init(*args):
         raise RuntimeError("initialization refused")
 
-    def build_module(option, b, compile_options, stub):
-        module = original_build(option, b, compile_options, stub)
+    def build_module(option, b, stub):
+        module = original_build(option, b, stub)
         monkeypatch.setattr(module, "_C_init", refuse_init)
         return module
 

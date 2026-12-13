@@ -26,13 +26,11 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 import intj
-import intj.backend
-from intj import compiler, make_launcher
+from intj import make_launcher
 from intj import NEVER, RUNTIME, Param
 from intj.annotation import CanonicalAnnotation
 from intj.launcher import module_of
 from knob_helpers import triton_specialization
-from intj.render import module as render_module
 from intj.render.key import Grid, RenderKey
 
 
@@ -412,7 +410,7 @@ def test_triton_specialization_preserves_explicit_debug(
         (False, False, "", {"instrumentation_mode": "fpsan"}, False),
     ],
 )
-def test_annotated_effective_compile_options_and_identity(
+def test_effective_compile_options_do_not_change_the_render_key(
     scalar_kernel,
     tmp_path,
     monkeypatch,
@@ -423,7 +421,6 @@ def test_annotated_effective_compile_options_and_identity(
     options,
     expected_debug,
 ):
-    import intj.launcher as launcher
     import triton.compiler
     from triton import knobs
 
@@ -442,52 +439,16 @@ def test_annotated_effective_compile_options_and_identity(
     class CompilationCaptured(Exception):
         pass
 
-    class Captured(Exception):
-        pass
-
     def capture_compile(source, *, target, options):
         captured.update(options)
         raise CompilationCaptured
 
-    def capture_module(key, kernel_module):
-        expected_values = {
-            "debug": expected_debug,
-            "instrumentation_mode": instrumentation,
-        }
-        fpsan_casts = getattr(knobs.compilation, "fpsan_homomorphic_casts", None)
-        if fpsan_casts is not None:
-            expected_values["fpsan_homomorphic_casts"] = fpsan_casts
-        expected_options = triton.compiler.make_backend(
-            intj.backend.current_target()
-        ).parse_options(expected_values)
-        assert key.options == getattr(expected_options, "hash")()
-        assert (key.options != baseline_key.options) == (
-            expected_debug or bool(instrumentation)
-        )
-        return original_load(key, kernel_module)
-
-    original_state = launcher.LauncherState._new_compile_state
-    original_load = render_module.load
-
-    def capture_state(self, option, b, compile_options_plan):
-        state = original_state(self, option, b, compile_options_plan)
-        assert isinstance(state, compiler.KernelCompiler)
-        with pytest.raises(CompilationCaptured):
-            state.compile_miss(b"\x00" * 8, 1, torch.cuda.current_device(), 7)
-        assert captured["debug"] is expected_debug
-        assert captured["instrumentation_mode"] == instrumentation
-        raise Captured
-
     monkeypatch.setattr(triton.compiler, "compile", capture_compile)
-    monkeypatch.setattr(render_module, "load", capture_module)
-    monkeypatch.setattr(launcher.LauncherState, "_new_compile_state", capture_state)
-    with pytest.raises(Captured):
-        module_of(
-            make_launcher(
-                scalar_kernel,
-                options=options,
-            )
-        )
+    with pytest.raises(CompilationCaptured):
+        launch(make_launcher(scalar_kernel, options=options), (1,), 7)
+    assert render_keys[-1] == baseline_key
+    assert captured["debug"] is expected_debug
+    assert captured["instrumentation_mode"] == instrumentation
 
 
 @triton.jit
@@ -696,7 +657,6 @@ def _make_render_key(*, plan_overrides=None, **overrides):
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         pointer_types=(),
         target=("hip", "gfx942", 64),
-        options="o",
         triton=("3.8.0", 1, 2.0),
         compiler=("gcc", "13"),
         build_flags=(),

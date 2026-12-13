@@ -11,10 +11,11 @@ import weakref
 import pytest
 import torch
 import triton
+import triton.compiler as triton_compiler
 import triton.language as tl
 from triton.compiler import CompiledKernel
 
-from intj import compiler, make_launcher
+from intj import make_launcher
 from intj.launcher import UnsupportedKernel, module_of, override_compile
 
 
@@ -99,20 +100,19 @@ def test_reentrant_cache_miss_returns_winning_record(monkeypatch):
     x = torch.zeros(1, device="cuda", dtype=torch.int32)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
-    real_compile = compiler.triton_load
+    init_handles = CompiledKernel._init_handles
     compiled = []
     nested_result = []
     launch = None
 
-    def compile_with_reentry(*args, **kwargs):
-        kernel = real_compile(*args, **kwargs)
+    def initialize_with_reentry(kernel):
+        init_handles(kernel)
         compiled.append(kernel)
         if len(compiled) == 1:
             assert launch is not None
             nested_result.append(launch(device, stream, (1,), x, 5))
-        return kernel
 
-    monkeypatch.setattr(compiler, "triton_load", compile_with_reentry)
+    monkeypatch.setattr(CompiledKernel, "_init_handles", initialize_with_reentry)
     launch = make_launcher(reentrant_store, return_compiled=True)
     result = launch(device, stream, (1,), x, 5)
 
@@ -132,17 +132,16 @@ def test_reentrant_miss_keeps_the_recorded_kernel_alive(monkeypatch):
     x = torch.zeros(1, device="cuda", dtype=torch.int32)
     device = torch.cuda.current_device()
     stream = torch.cuda.current_stream().cuda_stream
-    real_compile = compiler.triton_load
+    init_handles = CompiledKernel._init_handles
     compiled = []  # weak: the test must not keep a kernel alive itself
 
-    def compile_with_reentry(*args, **kwargs):
-        kernel = real_compile(*args, **kwargs)
+    def initialize_with_reentry(kernel):
+        init_handles(kernel)
         compiled.append(weakref.ref(kernel))
         if len(compiled) == 1:
             launch(device, stream, (1,), x, 5)  # the nested miss records first
-        return kernel
 
-    monkeypatch.setattr(compiler, "triton_load", compile_with_reentry)
+    monkeypatch.setattr(CompiledKernel, "_init_handles", initialize_with_reentry)
     launch = make_launcher(reentrant_store)
     launch(device, stream, (1,), x, 5)
     gc.collect()
@@ -155,7 +154,7 @@ def test_reentrant_miss_keeps_the_recorded_kernel_alive(monkeypatch):
 
 def test_compile_override_keeps_cached_kernel_alive(monkeypatch):
 
-    real_compile = compiler.triton_load
+    real_compile = triton_compiler.compile
     kernels = []
 
     def compile_kernel(*args, **kwargs):
@@ -163,7 +162,7 @@ def test_compile_override_keeps_cached_kernel_alive(monkeypatch):
         kernels.append(weakref.ref(kernel))
         return kernel
 
-    monkeypatch.setattr(compiler, "triton_load", compile_kernel)
+    monkeypatch.setattr(triton_compiler, "compile", compile_kernel)
     x = torch.zeros(1, device="cuda", dtype=torch.int32)
     launch = make_launcher(reentrant_store)
     device = torch.cuda.current_device()
@@ -183,7 +182,7 @@ def test_compile_override_keeps_cached_kernel_alive(monkeypatch):
 
 def test_ordinary_compiler_cache_dies_with_its_launcher(monkeypatch):
 
-    real_compile = compiler.triton_load
+    real_compile = triton_compiler.compile
     kernels = []
 
     def compile_kernel(*args, **kwargs):
@@ -191,7 +190,7 @@ def test_ordinary_compiler_cache_dies_with_its_launcher(monkeypatch):
         kernels.append(weakref.ref(kernel))
         return kernel
 
-    monkeypatch.setattr(compiler, "triton_load", compile_kernel)
+    monkeypatch.setattr(triton_compiler, "compile", compile_kernel)
     x = torch.zeros(1, device="cuda", dtype=torch.int32)
     first = make_launcher(reentrant_store)
     second = make_launcher(reentrant_store)

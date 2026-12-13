@@ -74,11 +74,9 @@ class LauncherParamDynamicOption: ...  # One dynamic option parameter of a launc
 class LauncherParamVariableArgument: ...  # One variable kernel-argument parameter of a launcher.
 class BakedKernelParam: ...  # One kernel parameter whose value is baked into the launcher.
 class CacheKeyField: ...  # Owner, kind, byte width, and byte offset of one spec-key field.
-class CompileOptionsPlan: ...  # Base options, build-time knobs, and deferred names for resolving compile options.
 
 def build_plan(option: MakeLauncherOptions) -> RenderPlan: ...  # Runs GPU-free checks and lays out the launcher.
 def _check_and_resolve(option: MakeLauncherOptions) -> tuple[ResolvedParam, ...]: ...  # Validates launcher inputs and resolves kernel parameter annotations.
-def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan: ...  # Captures compile options and knobs after validation.
 def _launcher_params(resolved: Sequence[ResolvedParam], dynamic: Sequence[str] = ()) -> tuple[tuple[LauncherParamVariableArgument, ...], tuple[LauncherParamDynamicOption, ...], tuple[BakedKernelParam, ...]]: ...  # Splits resolved kernel params into launcher params and baked params.
 def _spec_key(variable_args: Sequence[LauncherParamVariableArgument], dynamic_options: Sequence[LauncherParamDynamicOption] = ()) -> tuple[tuple[CacheKeyField, ...], int, int]: ...  # Returns the placed fields, device offset, and word count.
 ```
@@ -88,7 +86,7 @@ def _spec_key(variable_args: Sequence[LauncherParamVariableArgument], dynamic_op
 ```python
 class RenderKey: ...  # The render plan and the other inputs that identify a generated extension.
 
-def _build_module(option: MakeLauncherOptions, b: RenderPlan, compile_options: CompileOptionsPlan, stub: types.ModuleType) -> types.ModuleType: ...  # Selects the backend and checks the new module's ABI.
+def _build_module(option: MakeLauncherOptions, b: RenderPlan, stub: types.ModuleType) -> types.ModuleType: ...  # Selects the backend and checks the new module's ABI.
 def load(key: RenderKey, kernel_module: str) -> types.ModuleType: ...  # Loads a new module instance from the cached or newly built binary.
 def build(so_path: Path, key: RenderKey) -> None: ...  # Compiles and installs the rendered source and extension.
 def emit(key: RenderKey) -> str: ...  # Emits the module C++ source from RenderKey.
@@ -120,6 +118,9 @@ void intj_cache_free(intj_cache *m, void (*release)(intj_kernel *));  // Release
 
 ```python
 class CompilerInput: ...  # Signature, constexpr values, and attributes for Triton.
+class CompileOptionsPlan: ...  # Fixed options, build-time knobs, and dynamic option names.
+
+def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan: ...  # Captures fixed options and build-time knobs.
 
 class KernelCompiler:  # Compile options and compiled-kernel cache for one launcher.
     @classmethod
@@ -128,7 +129,7 @@ class KernelCompiler:  # Compile options and compiled-kernel cache for one launc
              *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Uses the override or compiles the miss.
     def compile_miss(self, keyblob: bytes, nparams: int, device: int,
                      *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Compiles or reuses a kernel and returns its launch record.
-    def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel: ...  # Reuses or loads a compiled kernel by identity and device.
+    def _compile(self, identity: _Identity, canonical: Any) -> CompiledKernel: ...  # Compiles through Triton, initializes device handles, and caches by identity and device.
 
 def compiler_input(
     jit_func: JitFunction, variable_args: Sequence[LauncherParamVariableArgument], public_args: Sequence[object],
@@ -136,14 +137,6 @@ def compiler_input(
     dynamic_params: Mapping[int, object] | None = None,
     ranges: Mapping[int, bool] | None = None,
 ) -> CompilerInput: ...  # Derives the compiler input for the same specialization keyed by the native entry.
-```
-
-## Triton compiler
-
-```python
-def triton_load(
-    jit_func: JitFunction, source: CompilerInput, target: Any, canonical_options: Any,
-) -> CompiledKernel: ...  # Calls triton.compiler.compile and initializes the device handles.
 ```
 
 ## Launch backend

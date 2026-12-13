@@ -7,12 +7,14 @@ Kernels and shared helpers live in `test_launcher.py`.
 from __future__ import annotations
 
 import pathlib
+from types import SimpleNamespace
 
 import pytest
 import torch
 import triton
+import triton.compiler as triton_compiler
 
-from intj import compile_options, compiler, make_launcher
+from intj import compiler, make_launcher
 from intj import Param
 from intj.launcher import (
     UnsupportedKernel,
@@ -20,7 +22,6 @@ from intj.launcher import (
     override_compile,
 )
 from knob_helpers import triton_specialization
-from intj.render import module as render_module
 from test_launcher import (
     axpy,
     check_matches_triton,
@@ -240,16 +241,16 @@ def test_zero_volume_grid_does_not_launch(scale_launcher):
 
 @pytest.fixture
 def compiled_kernels(monkeypatch):
-    """Returns the list every kernel `triton_load` compiles is appended to."""
-    load = compiler.triton_load
+    """Returns the list of kernels compiled by Triton during the test."""
+    load = triton_compiler.compile
     kernels = []
 
-    def capture(*args):
-        kernel = load(*args)
+    def capture(*args, **kwargs):
+        kernel = load(*args, **kwargs)
         kernels.append(kernel)
         return kernel
 
-    monkeypatch.setattr(compiler, "triton_load", capture)
+    monkeypatch.setattr(triton_compiler, "compile", capture)
     return kernels
 
 
@@ -269,43 +270,35 @@ def test_newer_triton_fpsan_knob_is_baked_into_compile_options(
 ):
     from triton import knobs
 
-    seen = {}
+    from intj import _imports
 
     class Captured(Exception):
         pass
 
-    def capture(option, b, compile_options_plan, stub):
-        seen.update(
-            compile_options.knob_options(
-                option.jit_func, compile_options_plan.base, compile_options_plan.knobs
-            )
-        )
+    def parse_options(options):
+        assert options["fpsan_homomorphic_casts"] is True
         raise Captured
 
     monkeypatch.setattr(
         knobs.compilation, "fpsan_homomorphic_casts", True, raising=False
     )
-    monkeypatch.setattr(render_module, "_build_module", capture)
+    _imports.ensure_triton_imported()
+    monkeypatch.setattr(
+        _imports,
+        "make_backend",
+        lambda target: SimpleNamespace(parse_options=parse_options),
+    )
     with pytest.raises(Captured):
         module_of(make_launcher(scalar_kernel))
-    assert seen["fpsan_homomorphic_casts"] is True
 
 
-def test_launchers_of_one_kernel_stay_independent(compiled_kernels):
-    """Two launchers of one kernel never share a module.
-
-    They share a C symbol and a module name, so they must not share a module.
-    The symbol is the kernel's name, for legible `perf` output; the digest in
-    the artifact path is what keeps the two builds apart.
-    """
-    # num_warps values no other test uses, so both modules are loaded here and
-    # their kernel caches are cold; a warm one would not compile anything.
+def test_launchers_share_the_binary_and_compile_independently(compiled_kernels):
     narrow_launch = make_launcher(scale, options={"num_warps": 2})
     wide_launch = make_launcher(scale, options={"num_warps": 16})
     narrow, wide = module_of(narrow_launch), module_of(wide_launch)
-    assert narrow.__name__ == wide.__name__ == "scale"  # one name ...
-    assert narrow is not wide  # ... two modules, told apart by their file
-    assert narrow.__file__ != wide.__file__
+    assert narrow.__name__ == wide.__name__ == "scale"
+    assert narrow is not wide
+    assert narrow.__file__ == wide.__file__
 
     x = torch.randn(1024, device="cuda")
     o = torch.empty(1024, device="cuda")
@@ -352,7 +345,7 @@ def test_compile_override_is_private_and_restores_built_launcher(power_kernel):
     assert calls == [2]
 
 
-@pytest.mark.parametrize("hook", compile_options.COMPILE_HOOKS)
+@pytest.mark.parametrize("hook", compiler.COMPILE_HOOKS)
 def test_a_compile_hook_set_after_the_build_refuses_the_next_compile(monkeypatch, hook):
     from triton import knobs
 

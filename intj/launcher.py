@@ -10,8 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, overload
 
 from . import _imports, launcher_base
 from .annotation import canonical_value
-from .compile_options import build_compile_options
-from .compiler import KernelCompiler
+from .compiler import KernelCompiler, build_compile_options
 from .compiler import override_compile as override_compile
 from .errors import UnsupportedKernel as UnsupportedKernel
 from .options import OPTION_FIELDS, MakeLauncherKwargs, MakeLauncherOptions
@@ -25,7 +24,7 @@ JitFunction = Any
 if TYPE_CHECKING:
     from typing_extensions import Unpack
 
-    from .compile_options import CompileOptionsPlan
+    from .compiler import CompileOptionsPlan
 
 
 def _delayed_keywords(delayed: Callable[[], Mapping[str, Any]]) -> dict[str, Any]:
@@ -98,16 +97,16 @@ class LauncherState:
         planning_option = dataclasses.replace(option)
         b = build_plan(planning_option)
         compile_options = build_compile_options(planning_option)
+        state = self._new_compile_state(option, b, compile_options)
         stub = _stub()
         module = render_module._build_module(  # pyright: ignore[reportPrivateUsage]
-            option, b, compile_options, stub
+            option, b, stub
         )
         grid_py = (
             (b.grid.fn, tuple(p.value for p in b.baked_params))
             if b.grid.mode == "py"
             else ()
         )
-        state = self._new_compile_state(option, b, compile_options)
         address = module._C_init(
             self, stub._CLauncherState, dtype_index_table(), _Interner(), *grid_py
         )

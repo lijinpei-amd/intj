@@ -17,11 +17,12 @@ import sys
 import pytest
 import torch
 import triton
+import triton.compiler as triton_compiler
 import triton.language as tl
 
 import intj
 import intj.backend
-from intj import compile_options, compiler, launcher, make_launcher
+from intj import compiler, launcher, make_launcher
 from intj import Param
 from intj.launcher import (
     UnsupportedKernel,
@@ -478,13 +479,13 @@ def test_launchers_share_a_launcher_type_with_private_state(
 def test_sibling_launchers_compile_once_each(monkeypatch):
     """Sibling launchers reuse C code and own separate compiled-kernel caches."""
 
-    real, compiles = compiler.triton_load, []
+    real, compiles = triton_compiler.compile, []
 
     def counted(*args, **kwargs):
         compiles.append(1)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(compiler, "triton_load", counted)
+    monkeypatch.setattr(triton_compiler, "compile", counted)
     first, second = make_launcher(scale), make_launcher(scale)
     assert first.__self__ is not second.__self__
     x = torch.ones(64, device="cuda")
@@ -594,17 +595,17 @@ def test_declared_knob_only_keys_and_must_match_the_live_value(monkeypatch):
     from triton import knobs
 
     monkeypatch.setattr(knobs.runtime, "debug", False)
-    compiles, real = [], compiler.triton_load
+    compiles, real = [], triton_compiler.compile
 
     def spy(*args, **kwargs):
         compiles.append(knobs.runtime.debug)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(compiler, "triton_load", spy)
+    monkeypatch.setattr(triton_compiler, "compile", spy)
     launch = make_launcher(
         act_store,
         dynamic_options=("knobs.runtime.debug",),
-        options={"num_stages": 1},  # a module of its own: every value compiles here
+        options={"num_stages": 1},
         return_compiled=True,
     )
     o = torch.zeros(1, device="cuda")
@@ -722,7 +723,6 @@ def check_dynamic_invariant():
 
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
-    from intj.compile_options import canonical_options, knob_options, live_knobs
     from intj.compiler import compiler_input
     from intj.render.plan import _launcher_params
 
@@ -730,7 +730,9 @@ def check_dynamic_invariant():
     module, device = module_of(launch), torch.cuda.current_device()
     params, _, _ = _launcher_params(resolve_annotations(dyn_axpy, None))
     target = current_target()
-    backend, knobs_now = make_backend(target), live_knobs()
+    backend = make_backend(target)
+    knobs_now = compiler.build_compile_options(launch.__self__.options).knobs
+    assert knobs_now is not None
     x = torch.randn(64, device="cuda")
     o = torch.empty_like(x)
     seen = {}
@@ -740,8 +742,8 @@ def check_dynamic_invariant():
         dyn_knobs = {n: v for n, v in zip(_DYNAMIC, dyn) if n.startswith("knobs.")}
         knob_values = {**knobs_now, **dyn_knobs}
         with live_knob_values(dyn_knobs):
-            canonical = canonical_options(
-                target, knob_options(dyn_axpy, options, knob_values)
+            canonical = compiler.resolve(
+                target, dyn_axpy, {}, options, knob_values
             ).hash()
             for act in ("neg", "".join(["n", "e", "g"]), "pos"):
                 for dt in (tl.float32, tl.float16):
@@ -824,6 +826,7 @@ def test_constexpr_option_parameter_feeds_the_option(declared):
 def test_baked_constexpr_option_parameter_feeds_its_value():
     launch = make_launcher(
         warps_store,
+        options={"num_warps": 4},
         annotations={"num_warps": Param(value=8)},
         return_compiled=True,
     )
@@ -833,14 +836,18 @@ def test_baked_constexpr_option_parameter_feeds_its_value():
     assert (o == 24).all()
 
 
-def test_static_option_naming_a_constexpr_parameter_bakes_it():
+def test_static_option_leaves_the_constexpr_parameter_in_the_signature():
     launch = make_launcher(warps_store, options={"num_warps": 8}, return_compiled=True)
     launch.__self__.build()
-    assert tuple(inspect.signature(launch).parameters)[3:] == ("o", "SCALE")
+    assert tuple(inspect.signature(launch).parameters)[3:] == (
+        "o",
+        "num_warps",
+        "SCALE",
+    )
     o = torch.zeros(64, device="cuda", dtype=torch.int32)
-    assert launch(*_gpu_controls(), o, 3).metadata.num_warps == 8
+    assert launch(*_gpu_controls(), o, 4, 3).metadata.num_warps == 4
     torch.cuda.synchronize()
-    assert (o == 24).all()
+    assert (o == 12).all()
 
 
 @pytest.mark.parametrize(
@@ -855,20 +862,13 @@ def test_constexpr_that_is_no_compile_option_is_refused_as_one(given):
     with pytest.raises(
         UnsupportedKernel, match=r"unknown compile option\(s\) \['SCALE'\]"
     ):
-        launch(*_gpu_controls(), torch.zeros(64, device="cuda"), 4)
+        launch.__self__.build()
 
 
 @pytest.mark.parametrize(
     "given, match",
     [
         ({"dynamic_options": ("o",)}, "'o' is a runtime kernel parameter"),
-        (
-            {
-                "options": {"num_warps": 8},
-                "annotations": {"num_warps": Param(value=4)},
-            },
-            r"options \['num_warps'\] also named in annotations",
-        ),
         (
             {
                 "dynamic_options": ("num_warps",),
@@ -884,7 +884,7 @@ def test_constexpr_that_is_no_compile_option_is_refused_as_one(given):
             "'num_warps' takes no annotation",
         ),
     ],
-    ids=["runtime", "options-baked", "dynamic-baked", "dynamic-typed"],
+    ids=["runtime", "dynamic-baked", "dynamic-typed"],
 )
 def test_option_parameter_misuse_is_refused_at_check(given, match):
     with pytest.raises(UnsupportedKernel, match=match):
@@ -932,7 +932,6 @@ def check_option_parameter_invariant(dynamic=()):
 
     from intj.annotation import resolve_annotations
     from intj.backend import current_target
-    from intj.compile_options import canonical_options, knob_options, live_knobs
     from intj.compiler import compiler_input
     from intj.render.plan import _launcher_params
 
@@ -941,7 +940,8 @@ def check_option_parameter_invariant(dynamic=()):
     params, _, _ = _launcher_params(resolve_annotations(option_axpy, None))
     names = option_axpy.arg_names
     target = current_target()
-    backend, knobs_now = make_backend(target), live_knobs()
+    backend = make_backend(target)
+    compile_options = compiler.build_compile_options(launch.__self__.options)
     x = torch.randn(64, device="cuda")
     o = torch.empty_like(x)
     seen = {}
@@ -955,9 +955,7 @@ def check_option_parameter_invariant(dynamic=()):
         key, _ = launch.__self__.spec_key(device, *call)
         truth = (
             compiler_input(option_axpy, params, public, backend),
-            canonical_options(
-                target, knob_options(option_axpy, options, knobs_now)
-            ).hash(),
+            compile_options.resolve_miss(target, option_axpy, options, {}).hash(),
         )
         assert seen.setdefault(key, truth) == truth, "intj key collides"
         md = launch(*_gpu_controls(), *call).metadata
@@ -976,8 +974,15 @@ def test_option_parameter_invariant_catches_a_dropped_dynamic_value(monkeypatch)
 
 
 def test_option_parameter_invariant_catches_an_unfed_option(monkeypatch):
+    new_state = launcher.LauncherState._new_compile_state
+
+    def without_parameter_options(self, *args):
+        state = new_state(self, *args)
+        state._per_call.clear()
+        return state
+
     monkeypatch.setattr(
-        compile_options, "parameter_options", lambda backend, params: ()
+        launcher.LauncherState, "_new_compile_state", without_parameter_options
     )
     with pytest.raises(AssertionError, match="option not fed"):
         check_option_parameter_invariant()

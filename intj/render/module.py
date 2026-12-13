@@ -19,7 +19,6 @@ from .build import build_flags, compiler_identity, load
 from .key import BakedKernelParam, LauncherParamVariableArgument, RenderKey
 
 if TYPE_CHECKING:
-    from ..compile_options import CompileOptionsPlan
     from ..options import MakeLauncherOptions
     from .plan import RenderPlan
 
@@ -27,16 +26,10 @@ if TYPE_CHECKING:
 def _build_module(  # pyright: ignore[reportUnusedFunction]
     option: MakeLauncherOptions,
     b: RenderPlan,
-    compile_options: CompileOptionsPlan,
     stub: types.ModuleType,
 ) -> types.ModuleType:
     jit_func = option.jit_func
     backend, target = backends.select(option.no_gpu)
-    canonical_options = (
-        compile_options.resolve_for_module(target, jit_func)
-        if target is not None
-        else None
-    )
     module_name = jit_func.__name__
     if not (module_name.isidentifier() and module_name.isascii()):
         module_name = "kernel"
@@ -70,9 +63,6 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]
         target=(target.backend, target.arch, target.warp_size)
         if target is not None
         else ("host-only",),
-        options=canonical_options.hash()
-        if canonical_options is not None
-        else "host-defaults",
         triton=triton,
         compiler=compiler_identity(flags["language"]),
         build_flags=tuple(flags["ccflags"]),

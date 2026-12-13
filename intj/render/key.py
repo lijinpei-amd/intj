@@ -69,7 +69,6 @@ class Grid:
 @dataclasses.dataclass(frozen=True)
 class RenderKey:
     target: tuple[Any, ...]
-    options: str
     triton: tuple[Any, ...]
     compiler: tuple[str, ...]
     build_flags: tuple[str, ...]

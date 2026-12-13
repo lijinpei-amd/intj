@@ -17,9 +17,10 @@ import weakref
 import pytest
 import torch
 import triton
+import triton.compiler as triton_compiler
 import triton.language as tl
 
-from intj import compile_options, compiler, launcher, make_launcher
+from intj import compiler, launcher, make_launcher
 from intj import (
     ASSUME,
     DIV16,
@@ -668,13 +669,13 @@ def test_sibling_launchers_intern_independently(monkeypatch):
     Id 0 is "neg" in one launcher and "pos" in the other; each launches right,
     and each launcher's compiler cache compiles each variant once.
     """
-    real, compiles = compiler.triton_load, []
+    real, compiles = triton_compiler.compile, []
 
     def counted(*args, **kwargs):
         compiles.append(1)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(compiler, "triton_load", counted)
+    monkeypatch.setattr(triton_compiler, "compile", counted)
     first, second = make_launcher(act_store), make_launcher(act_store)
     o = torch.zeros(1, device="cuda")
     second(*_gpu_controls(), o, 2.0, "neg")  # id 0 = "neg" in second
@@ -1148,12 +1149,12 @@ def test_annotated_pointer_spec_key_is_never_coarser_than_triton(
 def test_annotated_cold_invariant_checks_final_compiler_input(
     power_kernel, key, monkeypatch
 ):
+    from intj import MakeLauncherOptions
     from intj.annotation import resolve_annotations
-    from intj.compile_options import CompileOptionsPlan
     from intj.compiler import KernelCompiler
     from intj.render.plan import _launcher_params
 
-    def fake_load(jit_func, source, target, canonical_options):
+    def fake_compile(source, *, target, options):
         # stands in for Triton: this test checks identities, not binaries
         md = types.SimpleNamespace(
             num_ctas=1,
@@ -1163,16 +1164,17 @@ def test_annotated_cold_invariant_checks_final_compiler_input(
             num_warps=4,
             shared=0,
         )
-        src = types.SimpleNamespace(signature=dict(source.signature))
-        return types.SimpleNamespace(metadata=md, src=src, function=0)
+        return types.SimpleNamespace(
+            metadata=md, src=source, function=0, _init_handles=lambda: None
+        )
 
-    monkeypatch.setattr(compiler, "triton_load", fake_load)
+    monkeypatch.setattr(triton_compiler, "compile", fake_compile)
     variable_args, _, _ = _launcher_params(
         resolve_annotations(power_kernel, {"N": Param()})
     )
     state = KernelCompiler(
         power_kernel,
-        CompileOptionsPlan({}, compile_options.live_knobs()),
+        compiler.build_compile_options(MakeLauncherOptions(power_kernel)),
         variable_args=variable_args,
     )
     device = torch.cuda.current_device()

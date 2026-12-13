@@ -4,15 +4,14 @@ import dataclasses
 import operator
 import sys
 import threading
+import types
 import weakref
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from . import _imports
 from . import backend as backends
-from . import compile_options
 from .annotation import CanonicalAnnotation, Spec, canonical_value
-from .compile_options import CompileOptionsPlan
 from .errors import UnsupportedKernel
 from .render.key import (
     BakedKernelParam,
@@ -31,20 +30,129 @@ JitFunction = Any
 CompiledKernel = Any
 
 
-def triton_load(
-    jit_func: JitFunction,
-    source: CompilerInput,
-    target: Any,
-    canonical_options: Any,
-) -> CompiledKernel:
+@dataclasses.dataclass(frozen=True)
+class Knob:
+    path: str
+    option: str
+    combine: Literal["or", "overwrite"]
+    default: object
+
+
+KNOBS = (
+    Knob("knobs.runtime.debug", "debug", "or", False),
+    Knob(
+        "knobs.compilation.instrumentation_mode",
+        "instrumentation_mode",
+        "overwrite",
+        "",
+    ),
+    Knob(
+        "knobs.compilation.fpsan_homomorphic_casts",
+        "fpsan_homomorphic_casts",
+        "overwrite",
+        None,
+    ),
+)
+
+KNOB_OVERWRITES = {k.option: k.path for k in KNOBS if k.combine == "overwrite"}
+
+FORBIDDEN_OPTIONS = ("device", "stream", "device_type", "warp_size")
+
+COMPILE_HOOKS = (
+    "add_stages_inspection_hook",
+    "jit_cache_hook",
+    "jit_post_compile_hook",
+)
+
+
+def refuse_compile_hooks() -> None:
     _imports.ensure_triton_imported()
-    kernel = _imports.triton.compiler.compile(
-        source.ast_source(jit_func),
-        target=target,
-        options=canonical_options.__dict__,
+    runtime = _imports.knobs.runtime
+    active = [
+        f"knobs.runtime.{n}"
+        for n in COMPILE_HOOKS
+        if getattr(runtime, n, None) is not None
+    ]
+    if active:
+        raise UnsupportedKernel(
+            f"intj: Triton compile hook(s) {', '.join(active)} are not "
+            "supported: intj neither keys its kernels on them nor calls them"
+        )
+
+
+def resolve(
+    target: Any,
+    jit_func: Any,
+    base: Mapping[str, Any],
+    overlay: Mapping[str, Any],
+    knob_values: Mapping[str, object],
+) -> Any:
+    options = {**base, **overlay}
+    for knob in KNOBS:
+        value = knob_values.get(knob.path, knob.default)
+        if knob.combine == "or":
+            passed = options.get(knob.option, getattr(jit_func, knob.option))
+            options[knob.option] = passed or value
+        elif value is not None:
+            options[knob.option] = value
+    _imports.ensure_triton_imported()
+    parsed: Any = _imports.make_backend(target).parse_options(dict(options))
+    refuse_unknown_options(parsed, options)
+    return parsed
+
+
+def refuse_unknown_options(parsed: Any, names: Iterable[str]) -> None:
+    unknown = set(names) - {f.name for f in dataclasses.fields(parsed)}
+    if unknown:
+        raise UnsupportedKernel(f"intj: unknown compile option(s) {sorted(unknown)}")
+
+
+@dataclasses.dataclass(frozen=True)
+class CompileOptionsPlan:
+    fixed_options: Mapping[str, Any]
+    knobs: Mapping[str, object] | None
+    dynamic_options: tuple[str, ...] = ()
+
+    def validate(self, target: Any, jit_func: Any) -> None:
+        assert self.knobs is not None, "GPU builds read knobs at the first call"
+        canonical = resolve(target, jit_func, self.fixed_options, {}, self.knobs)
+        refuse_unknown_options(canonical, self.dynamic_options)
+
+    def resolve_miss(
+        self,
+        target: Any,
+        jit_func: Any,
+        overlay: Mapping[str, Any],
+        dyn_knobs: Mapping[str, object],
+    ) -> Any:
+        assert self.knobs is not None, "GPU misses have build-time knobs"
+        return resolve(
+            target, jit_func, self.fixed_options, overlay, {**self.knobs, **dyn_knobs}
+        )
+
+
+def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan:
+    dynamic = option.dynamic_options
+    knobs: Mapping[str, object] | None = None
+    if not option.no_gpu:
+        _imports.ensure_triton_imported()
+        values: dict[str, object] = {}
+        for knob in KNOBS:
+            if knob.path in dynamic:
+                continue
+            _, group, name = knob.path.split(".")
+            values[knob.path] = getattr(getattr(_imports.knobs, group), name, None)
+        knobs = types.MappingProxyType(values)
+
+    return CompileOptionsPlan(
+        fixed_options=types.MappingProxyType(
+            dict(sorted((option.options or {}).items()))
+        ),
+        knobs=knobs,
+        dynamic_options=tuple(
+            name for name in dynamic if not name.startswith("knobs.")
+        ),
     )
-    kernel._init_handles()
-    return kernel
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,11 +196,16 @@ class KernelCompiler:
         self._baked_params = baked_params
         self._return_compiled = return_compiled
         self._dynamic = tuple(opt.name for opt in dynamic_options)
-        fed = set(
-            compile_options.parameter_options(
-                self.backend, (*variable_args, *baked_params)
-            )
-        )
+        option_names = {
+            f.name for f in dataclasses.fields(self.backend.parse_options({}))
+        }
+        fed = {
+            p.name
+            for p in (*variable_args, *baked_params)
+            if p.annotation.kind == "constexpr"
+            and p.name in option_names
+            and p.name not in FORBIDDEN_OPTIONS
+        }
         self._dynamic_params = {
             opt.name: opt.kernel_param_index
             for opt in dynamic_options
@@ -132,6 +245,7 @@ class KernelCompiler:
         backend, target = backends.select(option.no_gpu)
         if target is None:
             return cls.host()
+        compile_options_plan.validate(target, option.jit_func)
         return cls(
             option.jit_func,
             compile_options_plan,
@@ -148,10 +262,13 @@ class KernelCompiler:
         with self._lock:
             kernel = self._compiled.get(key)
             if kernel is None:
-                compile_options.refuse_compile_hooks()
-                fresh = triton_load(
-                    self.jit_func, identity.compiler_input, self.target, canonical
+                refuse_compile_hooks()
+                fresh = _imports.triton.compiler.compile(
+                    identity.compiler_input.ast_source(self.jit_func),
+                    target=self.target,
+                    options=canonical.__dict__,
                 )
+                fresh._init_handles()
                 md = fresh.metadata
                 if md.num_ctas != 1:
                     raise UnsupportedKernel("intj: num_ctas > 1 is not supported")
@@ -330,13 +447,6 @@ class _TensorRange:
         return self._tensor.untyped_storage().nbytes()
 
 
-def _triton_specialize(
-    value: object, *, backend: Any, is_const: bool, specialize: bool, align: bool
-) -> tuple[str, Any]:
-    _imports.ensure_triton_imported()
-    return _imports.native_specialize_impl(backend, value, is_const, specialize, align)
-
-
 def compiler_input(
     jit_func: JitFunction,
     variable_args: Sequence[LauncherParamVariableArgument],
@@ -369,8 +479,18 @@ def compiler_input(
             effective = annotation.types[0] if fixed_type and annotation.types else None
             modes = annotation.fact_modes()
             runtime = any(mode is Spec.RUNTIME for _, mode in modes)
-            if annotation.triton_typed and is_integer(effective):
-                value = _launched_int(value)
+            if (
+                annotation.triton_typed
+                and is_integer(effective)
+                and value is not None
+                and type(value) is not bool
+                and type(value) is not int
+            ):
+                value = (
+                    int.__index__(value)
+                    if isinstance(value, int)
+                    else operator.index(cast(Any, value))
+                )
             assumed_one = fixed_type and annotation.equal_to_one is Spec.ASSUME
             inferred_desc = None
             if not assumed_one and (not fixed_type or runtime):
@@ -385,12 +505,13 @@ def compiler_input(
                         annotation,
                         None if ranges is None else ranges.get(index),
                     )
-                inferred, inferred_desc = _triton_specialize(
+                _imports.ensure_triton_imported()
+                inferred, inferred_desc = _imports.native_specialize_impl(
+                    backend,
                     inference_value,
-                    backend=backend,
-                    is_const=jit_func.params[index].is_const,
-                    specialize=runtime,
-                    align=annotation.aligned_16 is Spec.RUNTIME,
+                    jit_func.params[index].is_const,
+                    runtime,
+                    annotation.aligned_16 is Spec.RUNTIME,
                 )
                 if not fixed_type:
                     effective = (
@@ -445,11 +566,3 @@ def compiler_input(
     return CompilerInput(
         tuple(signature), tuple(constants), tuple(attrs), tuple(values), tuple(bare)
     )
-
-
-def _launched_int(value: object) -> object:
-    if value is None or type(value) is bool or type(value) is int:
-        return value
-    if isinstance(value, int):
-        return int.__index__(value)
-    return operator.index(cast(Any, value))

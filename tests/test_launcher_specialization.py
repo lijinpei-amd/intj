@@ -1183,7 +1183,7 @@ def test_no_gpu_skips_target_driver_compile_and_launch(monkeypatch, render_keys)
 
     monkeypatch.setattr("intj.backend.current_target", forbidden)
     monkeypatch.setattr("intj.backend.current_device", forbidden)
-    monkeypatch.setattr("intj.compile_options.canonical_options", forbidden)
+    monkeypatch.setattr("intj.compiler.resolve", forbidden)
     monkeypatch.setattr(launcher._imports, "make_backend", forbidden)
     host = make_launcher(scale, no_gpu=True)
     x = torch.ones(8)
@@ -1212,6 +1212,6 @@ def test_no_gpu_does_not_read_gpu_compilation_knobs(scalar_kernel, monkeypatch):
     monkeypatch.setattr(
         type(knobs.compilation), "instrumentation_mode", property(forbidden)
     )
-    monkeypatch.setattr("intj.compile_options.canonical_options", forbidden)
+    monkeypatch.setattr("intj.compiler.resolve", forbidden)
     host = make_launcher(scalar_kernel, no_gpu=True)
     host(0, 0, (1,), 7)

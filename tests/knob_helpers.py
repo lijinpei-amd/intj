@@ -59,9 +59,12 @@ def live_knob_values(values):
 
 def triton_specialization(jit_func, args, options=None):
     """Returns the `list[(type_str, key)]` triton would compute for these arguments."""
+    from triton import knobs
+
     from intj.backend import current_device
-    from intj.compile_options import knob_options, live_knobs
 
     binder = jit_func.device_caches[current_device()][4]
-    kwargs = knob_options(jit_func, options or {}, live_knobs())
+    kwargs = dict(options or {})
+    kwargs["debug"] = kwargs.get("debug", jit_func.debug) or knobs.runtime.debug
+    kwargs["instrumentation_mode"] = knobs.compilation.instrumentation_mode
     return binder(*args, **kwargs)[1]

@@ -114,13 +114,14 @@ def test_concurrent_first_calls_run_it_once_per_launcher(siblings):
 
 
 @pytest.mark.gpu
-def test_results_enter_module_identity():
+def test_delayed_compile_options_share_the_extension():
     def launcher(warps):
         return make_launcher(store, delayed=lambda: {"options": {"num_warps": warps}})
 
-    four, eight, again = launcher(4), launcher(8), launcher(4)
-    assert module_of(four).__file__ != module_of(eight).__file__
-    assert module_of(four).__file__ == module_of(again).__file__
+    four, eight = launcher(4), launcher(8)
+    assert module_of(four).__file__ == module_of(eight).__file__
+    assert four.__self__.options.options == {"num_warps": 4}
+    assert eight.__self__.options.options == {"num_warps": 8}
 
 
 def test_calling_itself_or_a_sibling_is_refused():

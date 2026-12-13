@@ -79,24 +79,23 @@ specialization key. See
 
 Compile options reach a compile in three ways:
 
-- `options={"num_warps": 8, ...}`: fixed for the launcher and part of its
-  extension binary's render key.
+- `options={"num_warps": 8, ...}`: base values for GPU kernel compilation.
+  Launchers with different base values can share the same extension binary.
 - `dynamic_options=("num_warps", "knobs.runtime.debug", ...)`: one value per
   name in each call, right after the grid controls, keyed. A name is a compile
   option or a Triton knob path.
-- a `tl.constexpr` parameter named like an option (`num_warps: tl.constexpr`):
-  its value sets the option too. Pass it as a kernel argument, fix it with
-  `options={"num_warps": 8}` (which bakes it), or name it in `dynamic_options`
-  (its value then moves from the kernel arguments to the dynamic values). Any
-  other `tl.constexpr` parameter in `options=` or `dynamic_options` is refused
-  on the first call, as an unknown compile option; a runtime parameter in
-  `dynamic_options` is refused at `check()`.
+- A `tl.constexpr` parameter named like an option (`num_warps: tl.constexpr`)
+  sets that option, overriding its base value. Pass the constexpr as a kernel
+  argument or bake it with `annotations={"num_warps": Param(value=8)}`. Listing
+  it in `dynamic_options` moves its value to the dynamic arguments.
 
-`options` refuses `device`, `stream`, `device_type` and `warp_size`, and is
-canonicalized through the backend's `parse_options`, so spellings that mean the
-same (`{}` and `{"num_warps": 4}` on AMD) reuse one binary. An explicit `debug`
-option overrides the kernel's debug default; Triton's runtime debug knob can
-still enable it.
+Unknown option names are refused on the first build. A runtime parameter in
+`dynamic_options` is refused at `check()`.
+
+`options` refuses `device`, `stream`, `device_type` and `warp_size`. The backend's
+`parse_options` canonicalizes the effective options before kernel compilation.
+An explicit `debug` option overrides the kernel's debug default. Triton's
+runtime debug knob can still enable it.
 
 [`delayed`](#delayed-options-delayed) can return any of these keywords when
 they need the GPU to compute. Undeclared knobs that feed options (`debug`, `instrumentation_mode`, fpsan
@@ -112,8 +111,7 @@ pass a defaulted parameter too, or bake it. A parameter leaves the call when it
 is:
 
 - baked: `annotations={"BLOCK": Param(value=128)}` fixes the value in the
-  module, as does `options=` for a `tl.constexpr` parameter named like a
-  compile option.
+  module.
 - a dynamic option: a `tl.constexpr` parameter named like a compile option and
   listed in `dynamic_options` is passed with the dynamic values instead.
 
@@ -135,9 +133,8 @@ def k(...): ...
 ```
 
 It may return any keyword but `jit_func` and `delayed`, `dynamic_options` and
-the grid options included. Each one it returns replaces the explicit one whole
-(a returned `options` dict is not merged into the decorator's), entering
-the render key the same way.
+the grid options included. Each returned value replaces the entire matching
+keyword value, including the `options` dictionary.
 
 Each launcher calls it on its first call (`check()` calls it too, storing
 nothing); once built, `launcher.__self__.options` holds the result, with

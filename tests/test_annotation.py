@@ -1128,7 +1128,7 @@ def test_compiler_input_applies_fixed_and_automatic_fields(monkeypatch, tmp_path
     )
     params, _, _ = _launcher_params(resolved)
     monkeypatch.setattr(
-        "intj.compiler._triton_specialize",
+        "intj._imports.native_specialize_impl",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
     )
     source = compiler_input(kernel, params, (object(), 7, 128), CompilerBackendStub())
@@ -1303,11 +1303,11 @@ def test_compiler_input_canonical_overrides(
     kernel = kernel_with_params(tmp_path, params)
     params_, _, _ = _launcher_params(resolve_annotations(kernel, {"x": annotation}))
 
-    def specialize(value, **kwargs):
+    def specialize(*args):
         assert inferred is not None, "fixed input was specialized"
         return inferred
 
-    monkeypatch.setattr("intj.compiler._triton_specialize", specialize)
+    monkeypatch.setattr("intj._imports.native_specialize_impl", specialize)
     source = compiler_input(kernel, params_, (value,), CompilerBackendStub())
     assert source.signature == (("x", signature),)
     assert source.constants == ((((0,), constant),) if constant else ())
@@ -1332,7 +1332,7 @@ def test_compiler_input_baked_values_follow_declaration_order(monkeypatch, tmp_p
     )
     variable_args, _, baked_params = _launcher_params(resolved)
     monkeypatch.setattr(
-        "intj.compiler._triton_specialize",
+        "intj._imports.native_specialize_impl",
         lambda *args, **kwargs: pytest.fail("fixed input was specialized"),
     )
     source = compiler_input(

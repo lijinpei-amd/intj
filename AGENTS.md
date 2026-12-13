@@ -40,15 +40,16 @@ headers: `python -m intj.tools.cpp_detect`.
 `launcher.py` owns the launcher object, `make_launcher` and the compile
 callback; it passes its C stub to `module.py` for module initialization. `compiler.py` turns a
 cache miss into the record C launches (`KernelCompiler`), and is the one place
-Triton compiles (`triton_load`, the port tests replace). Its `compiler_input`
+Triton compiles (`KernelCompiler._compile`). Its `compiler_input`
 derives the specialization the spec key must cover. `scalar_types.py` owns
 scalar kinds, key widths, narrowness order, value fit, and the names, codes and
-key indices of torch dtypes. Compile options live in `compile_options.py`: the knob
+key indices of torch dtypes. `compiler.py` also owns compile options: the knob
 table (`KNOBS`, read by every launcher), parameter-fed
 and forbidden options, the Triton compile hooks intj refuses (`COMPILE_HOOKS`),
 and `resolve`, the one merge (base, then a call's
-overlay, then knobs) and canonicalization every compile and module key goes
-through. `UnsupportedKernel` is in `errors.py` (re-exported by `launcher.py`, as is
+overlay, then knobs) and canonicalization every compile goes through. A same-named
+constexpr feeds the compile option from a call argument or a baked annotation.
+`UnsupportedKernel` is in `errors.py` (re-exported by `launcher.py`, as is
 `override_compile`).
 
 `emit.py` emits the per-kernel C++ wrapper (`intj_pack`, `intj_param_names`,

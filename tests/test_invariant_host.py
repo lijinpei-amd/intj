@@ -30,6 +30,7 @@ import torch
 import triton
 import triton.language as tl
 from triton import knobs
+from triton._C.libtriton import native_specialize_impl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import make_backend
 from triton.runtime.jit import create_function_from_signature
@@ -46,6 +47,7 @@ from intj import (
     PTR_RANGE,
     RUNTIME,
 )
+from intj import _imports
 from intj import backend as backends
 from intj import compiler
 from intj.annotation import Spec, canonical_value, resolve_annotations
@@ -313,11 +315,7 @@ def test_ptr_range_looks_up_twice_as_triton(lookups, monkeypatch):
         finally:
             assert len(seen) == 2, "one hasattr() and one call, as Triton makes"
 
-    truth = run(
-        lambda: compiler._triton_specialize(
-            x, backend=hip, is_const=False, specialize=True, align=True
-        )[1]
-    )
+    truth = run(lambda: native_specialize_impl(hip, x, False, True, True)[1])
     key = run(lambda: launch.__self__.spec_key(0, x))
     source = run(lambda: str(compiler_input(one_pointer, params, [x], hip).attrs))
     if truth is AttributeError:
@@ -827,7 +825,9 @@ def test_host_invariant_catches_a_typed_int_compiled_from_its_object(
     monkeypatch, typed, tensors, truth
 ):
     """A 0-dim tensor compiled by its address, not the integer launched."""
-    monkeypatch.setattr(compiler, "_launched_int", lambda value: value)
+    monkeypatch.setattr(
+        compiler, "operator", SimpleNamespace(index=lambda value: value)
+    )
     jit = typed.typed_int
     with pytest.raises(AssertionError, match="unlike Triton"):
         check_binder(jit, None, jit, binder_values(tensors), truth)
@@ -841,13 +841,13 @@ def test_host_invariant_catches_a_wrong_model_of_triton(monkeypatch, typed, tens
     """
     monkeypatch.setattr(backends, "HOST", PointerRangeHost())
     hip = make_backend(PAIRS["range-hip"][1])
-    original = compiler._triton_specialize
 
-    def ranged_ints(value, **kwargs):
-        ty, desc = original(value, **kwargs)
+    def ranged_ints(backend, value, is_const, specialize, align):
+        ty, desc = native_specialize_impl(backend, value, is_const, specialize, align)
         return ty, desc + "S" if type(value) is int and isinstance(desc, str) else desc
 
-    monkeypatch.setattr(compiler, "_triton_specialize", ranged_ints)
+    _imports.ensure_triton_imported()
+    monkeypatch.setattr(_imports, "native_specialize_impl", ranged_ints)
     jit = typed.typed_pointer
     with pytest.raises(AssertionError, match="unlike Triton"):
         check_binder(jit, None, jit, binder_values(tensors), hip)

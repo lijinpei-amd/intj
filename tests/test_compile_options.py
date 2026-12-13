@@ -1,19 +1,18 @@
 # pyright: standard
 """Compile-option merging and the knob table, against Triton's parser, no GPU."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
 from triton import knobs
 from triton.backends.compiler import GPUTarget
-from triton.compiler import make_backend
 
-from intj import compile_options
-from intj.compile_options import (
-    knob_options,
-    parameter_options,
+from intj import _imports
+from intj.compiler import (
+    COMPILE_HOOKS,
+    KernelCompiler,
     resolve,
 )
 from intj.errors import UnsupportedKernel
@@ -45,23 +44,38 @@ def test_overlay_wins_over_base():
     ],
 )
 def test_debug_is_ored_with_its_knob(kernel_debug, passed, knob, expected):
-    merged = knob_options(kernel(kernel_debug), passed, {DEBUG: knob})
-    assert merged["debug"] is expected
+    resolved = resolve(TARGET, kernel(kernel_debug), passed, {}, {DEBUG: knob})
+    assert resolved.debug is expected
 
 
-def test_an_overwriting_knob_replaces_the_passed_value():
+@pytest.mark.parametrize(
+    "knob_values, expected_casts",
+    [({INSTRUMENTATION: "", CASTS: False}, False), ({}, True)],
+    ids=["captured", "unread"],
+)
+def test_overwriting_knobs_use_captured_values_or_defaults(
+    monkeypatch, knob_values, expected_casts
+):
+    # The fpsan field is available on only some Triton builds.
+    @dataclass
+    class ParsedOptions:
+        debug: bool
+        instrumentation_mode: str
+        fpsan_homomorphic_casts: bool
+
+    _imports.ensure_triton_imported()
+    monkeypatch.setattr(
+        _imports,
+        "make_backend",
+        lambda target: SimpleNamespace(
+            parse_options=lambda values: ParsedOptions(**values)
+        ),
+    )
     passed = {"instrumentation_mode": "fpsan", "fpsan_homomorphic_casts": True}
-    merged = knob_options(kernel(), passed, {INSTRUMENTATION: "", CASTS: False})
-    assert merged["instrumentation_mode"] == ""
-    assert merged["fpsan_homomorphic_casts"] is False
-
-
-def test_an_unread_knob_takes_its_default():
-    # a declared dynamic knob outside its miss is not in knob_values
-    merged = knob_options(kernel(), {"fpsan_homomorphic_casts": True}, {})
-    assert merged["debug"] is False
-    assert merged["instrumentation_mode"] == ""
-    assert merged["fpsan_homomorphic_casts"] is True  # None default: left as passed
+    resolved = resolve(TARGET, kernel(), passed, {}, knob_values)
+    assert resolved.debug is False
+    assert resolved.instrumentation_mode == ""
+    assert resolved.fpsan_homomorphic_casts is expected_casts
 
 
 def test_unknown_names_are_refused():
@@ -70,19 +84,27 @@ def test_unknown_names_are_refused():
 
 
 def test_only_constexpr_parameters_named_like_options_feed_them():
-    def param(name, kind) -> Any:  # a Param reduced to what parameter_options reads
-        return SimpleNamespace(name=name, annotation=SimpleNamespace(kind=kind))
+    import triton
+    import triton.language as tl
 
-    params = [
-        param("num_warps", "constexpr"),
-        param("num_stages", "argument"),  # a runtime value cannot set an option
-        param("warp_size", "constexpr"),  # a launch fixes it
-        param("BLOCK", "constexpr"),
-    ]
-    assert parameter_options(make_backend(TARGET), params) == ("num_warps",)
+    from intj.annotation import resolve_annotations
+    from intj.render.plan import _launcher_params
+
+    @triton.jit
+    def k(
+        num_warps: tl.constexpr,
+        num_stages,
+        warp_size: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pass
+
+    params, _, _ = _launcher_params(resolve_annotations(k, None))
+    compiler = KernelCompiler(k, variable_args=params, target=GPUTarget("cuda", 89, 32))
+    assert compiler._per_call == {"num_warps": 0}
 
 
-@pytest.mark.parametrize("hook", compile_options.COMPILE_HOOKS)
+@pytest.mark.parametrize("hook", COMPILE_HOOKS)
 def test_a_compile_hook_is_refused_at_check(monkeypatch, hook):
     import triton
     import triton.language as tl

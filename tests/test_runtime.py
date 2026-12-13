@@ -183,7 +183,6 @@ def _key(driver_path: str = "") -> RenderKey:
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         # rendered and built here directly, so never hashed or read
         target=(),
-        options="",
         triton=(),
         compiler=(),
         build_flags=(),

@@ -4,7 +4,7 @@ import dataclasses
 import inspect
 import sys
 from collections.abc import Mapping, Sequence
-from typing import cast
+from typing import Any, cast
 
 from .. import _imports
 from ..annotation import (
@@ -13,11 +13,10 @@ from ..annotation import (
     Spec,
     resolve_annotations,
 )
-from ..compile_options import (
+from ..compiler import (
     FORBIDDEN_OPTIONS,
     KNOB_OVERWRITES,
     KNOBS,
-    constexpr_parameter_names,
     refuse_compile_hooks,
 )
 from ..errors import UnsupportedKernel
@@ -70,6 +69,10 @@ def build_plan(option: MakeLauncherOptions) -> RenderPlan:
         nwords=nwords,
         grid=grid,
     )
+
+
+def constexpr_parameter_names(jit_func: Any) -> set[str]:
+    return {param.name for param in jit_func.params if param.is_constexpr}
 
 
 def _check_and_resolve(option: MakeLauncherOptions) -> tuple[ResolvedParam, ...]:
@@ -186,21 +189,8 @@ def _check_and_resolve(option: MakeLauncherOptions) -> tuple[ResolvedParam, ...]
     if not no_gpu:
         refuse_compile_hooks()
 
-    annotations = option.annotations
     constexprs = constexpr_parameter_names(kernel)
-    baked = {name: value for name, value in options.items() if name in constexprs}
-    duplicates = sorted(set(baked).intersection(annotations or {}))
-    if duplicates:
-        raise UnsupportedKernel(
-            f"intj: options {duplicates} also named in annotations; give a "
-            "tl.constexpr parameter's value in one of them"
-        )
-    if baked:
-        annotations = {
-            **(annotations or {}),
-            **{name: Param(value=value) for name, value in baked.items()},
-        }
-    resolved = resolve_annotations(kernel, annotations, option.spec_default)
+    resolved = resolve_annotations(kernel, option.annotations, option.spec_default)
     for p in kernel.params:
         kind = p._param.kind
         if kind not in (
