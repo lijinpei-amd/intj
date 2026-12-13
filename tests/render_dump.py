@@ -7,7 +7,7 @@ render is written to `<dir>/<id>__<kernel>__<n>.c`:
 - every module load, whether it builds or reuses the binary (`<n>` counts
   per test and kernel);
 - every render that bypasses the module loader, such as a test's direct
-  `build` or `render` call (`direct<n>`);
+  `build` or `emit` call (`direct<n>`);
 - every module load in a Python subprocess a test starts (`sub<k>_<n>`, `<k>`
   numbering the test's subprocesses that dump), through
   `render_dump_site/sitecustomize.py`.
@@ -73,7 +73,7 @@ class _State:
         self.local = threading.local()
 
     def dump(self, key: Any, kind: str = "") -> None:
-        from intj.render import context
+        from intj.render import emit
 
         if self.child:
             if self.sub is None:
@@ -84,7 +84,7 @@ class _State:
         self.counts[stem] = n + 1
         self.local.rendering = True
         try:
-            source = context.render(key)
+            source = emit.emit(key)
         finally:
             self.local.rendering = False
         (self.root / f"{stem}{n}.c").write_text(source)
@@ -130,7 +130,7 @@ def _owned(load: Any, state: _State) -> Any:
 
 def install(root: Path, test: str, child: bool = False) -> _State:
     """Starts capture in this process; idempotent."""
-    from intj.render import context, module
+    from intj.render import emit, module
 
     state = getattr(module, "_render_dump_state", None)
     if state is not None:
@@ -149,7 +149,7 @@ def install(root: Path, test: str, child: bool = False) -> _State:
     module._render_dump_state = state  # pyright: ignore[reportAttributeAccessIssue]
     module.load = module.load  # pyright: ignore[reportAttributeAccessIssue]
 
-    orig_render = context.render
+    orig_emit = emit.emit
 
     def recorded(key: Any) -> str:
         local = state.local
@@ -157,9 +157,9 @@ def install(root: Path, test: str, child: bool = False) -> _State:
             local, "rendering", False
         ):
             state.dump(key, "direct")
-        return orig_render(key)
+        return orig_emit(key)
 
-    context.render = recorded
+    emit.emit = recorded
     return state
 
 

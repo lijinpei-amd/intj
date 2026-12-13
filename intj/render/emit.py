@@ -320,8 +320,9 @@ def _emit_param(
     return out
 
 
-def render(key: RenderKey) -> str:
-    grid = key.grid
+def emit(key: RenderKey) -> str:
+    plan = key.plan
+    grid = plan.grid
     grid_count = grid.count
     codes: dict[str, int] = {}
     for name, code in key.pointer_types:
@@ -335,7 +336,7 @@ def render(key: RenderKey) -> str:
         [
             *(
                 (p.index, p.name, "INTJ_GRID_SRC_KARG", p.call_index, p)
-                for p in key.variable_args
+                for p in plan.variable_args
             ),
             *(
                 (
@@ -345,11 +346,11 @@ def render(key: RenderKey) -> str:
                     h,
                     p if p.annotation.kind != "constexpr" else None,
                 )
-                for h, p in enumerate(key.baked_params)
+                for h, p in enumerate(plan.baked_params)
             ),
             *(
                 (opt.kernel_param_index, opt.name, "INTJ_GRID_SRC_DYN", d, None)
-                for d, opt in enumerate(key.dynamic_options)
+                for d, opt in enumerate(plan.dynamic_options)
                 if opt.kernel_param_index is not None
             ),
         ],
@@ -369,20 +370,20 @@ def render(key: RenderKey) -> str:
             "device",
             "stream",
             *grid_controls,
-            *(opt.name for opt in key.dynamic_options),
-            *(p.name for p in key.variable_args),
+            *(opt.name for opt in plan.dynamic_options),
+            *(p.name for p in plan.variable_args),
         ]
     )
     controls_doc = ", ".join(["device", "stream", *_CONTROLS_LABEL[grid.mode]])
     ndebug = "#ifndef NDEBUG\n#define NDEBUG\n#endif" if key.ndebug else "#undef NDEBUG"
     pv = key.python_version
-    nmemo = sum(p.memo is not None for p in key.variable_args) + len(
-        key.dynamic_options
+    nmemo = sum(p.memo is not None for p in plan.variable_args) + len(
+        plan.dynamic_options
     )
     nslots = max(
         sum(
             p.annotation.kind != "constexpr"
-            for p in (*key.variable_args, *key.baked_params)
+            for p in (*plan.variable_args, *plan.baked_params)
         ),
         1,
     )
@@ -408,14 +409,14 @@ def render(key: RenderKey) -> str:
 #define INTJ_ERROR_SYMBOL {_c_str(key.error_symbol)}
 #define INTJ_ERROR_STYLE_RETURN {int(key.error_style == "return")}
 #define INTJ_NMEMO {nmemo}
-#define INTJ_NWORDS {key.spec_key.nwords}
-#define INTJ_NPARAMS {len(key.variable_args)}
-#define INTJ_NDYN {len(key.dynamic_options)}
+#define INTJ_NWORDS {plan.nwords}
+#define INTJ_NPARAMS {len(plan.variable_args)}
+#define INTJ_NDYN {len(plan.dynamic_options)}
 #define INTJ_NSLOTS {nslots}
 #define INTJ_NCONTROLS {2 + grid_count}
 #define INTJ_CONTROLS_DOC {_c_str(controls_doc)}
 #define INTJ_GRID_COUNT {grid_count}
-#define INTJ_NHIDDEN {len(key.baked_params)}
+#define INTJ_NHIDDEN {len(plan.baked_params)}
 {ret_compiled}#define {_GRID_DEFINE[grid.mode]} 1
 #include "intj_runtime.h"
 static const char *const intj_param_names[] = {{""",
@@ -436,21 +437,21 @@ static const char *const intj_param_names[] = {{""",
         "  (void)st; (void)dyn; (void)args; (void)vals;",
         *(
             f"  uint64_t key_word_{w} = 0;\n  uint32_t key_lo_{w} = 0, key_hi_{w} = 0;"
-            for w in range(key.spec_key.nwords)
+            for w in range(plan.nwords)
         ),
         "  int np = 0;",
     ]
     for _, _, _, _, param in entries:
         if param is not None:
             fields = (
-                key.spec_key.field_map(param.index)
+                plan.field_map(param.index)
                 if isinstance(param, LauncherParamVariableArgument)
                 else {}
             )
             out.extend(_emit_param(param, key, codes, fields))
 
-    for j, opt in enumerate(key.dynamic_options):
-        dfields = key.spec_key.field_map(-1 - j)
+    for j, opt in enumerate(plan.dynamic_options):
+        dfields = plan.field_map(-1 - j)
         kind_f, val_f = dfields.get("exact_kind"), dfields.get("exact")
         body = (
             f"  {_key_acc(kind_f.offset, kind_f.width, 'dv.kind')}\n"
@@ -464,8 +465,8 @@ static const char *const intj_param_names[] = {{""",
             f"      return -1;\n{body}\n  }}"
         )
 
-    out.append(_key_acc(key.spec_key.device_offset, 1, "device"))
-    for w in range(key.spec_key.nwords):
+    out.append(_key_acc(plan.device_offset, 1, "device"))
+    for w in range(plan.nwords):
         out.append(
             f"  key_word_{w} |= (uint64_t)key_lo_{w} | ((uint64_t)key_hi_{w} << 32);\n"
             f"  intj_key_store64(key + {w}, key_word_{w});"

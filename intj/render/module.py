@@ -19,17 +19,21 @@ from .build import build_flags, compiler_identity, load
 from .key import BakedKernelParam, LauncherParamVariableArgument, RenderKey
 
 if TYPE_CHECKING:
+    from ..compile_options import CompileOptionsPlan
     from ..options import MakeLauncherOptions
     from .plan import RenderPlan
 
 
 def _build_module(  # pyright: ignore[reportUnusedFunction]
-    option: MakeLauncherOptions, b: RenderPlan, stub: types.ModuleType
+    option: MakeLauncherOptions,
+    b: RenderPlan,
+    compile_options: CompileOptionsPlan,
+    stub: types.ModuleType,
 ) -> types.ModuleType:
     jit_func = option.jit_func
     backend, target = backends.select(option.no_gpu)
     canonical_options = (
-        b.compile_options.resolve_for_module(target, jit_func)
+        compile_options.resolve_for_module(target, jit_func)
         if target is not None
         else None
     )
@@ -43,10 +47,13 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]
     key = RenderKey(
         module_name=module_name,
         kernel_repr=f"{jit_func.__module__}.{jit_func.__qualname__}",
-        variable_args=b.variable_args,
-        baked_params=tuple(dataclasses.replace(p, value=None) for p in b.baked_params),
-        dynamic_options=b.dynamic_options,
-        spec_key=b.spec_key,
+        plan=dataclasses.replace(
+            b,
+            baked_params=tuple(
+                dataclasses.replace(p, value=None) for p in b.baked_params
+            ),
+            grid=dataclasses.replace(b.grid, fn=None),
+        ),
         verify_annotation=option.verify_annotation,
         spec_pointer_range=int(backend.pointer_range),
         driver_path=backend.library_path(stub),
@@ -58,7 +65,6 @@ def _build_module(  # pyright: ignore[reportUnusedFunction]
         python_version=sys.version_info[:3],
         free_threaded=bool(sysconfig.get_config_var("Py_GIL_DISABLED")),
         pointer_types=_pointer_types((*b.variable_args, *b.baked_params)),
-        grid=dataclasses.replace(b.grid, fn=None),
         return_compiled=option.return_compiled,
         ndebug=option.ndebug,
         target=(target.backend, target.arch, target.warp_size)

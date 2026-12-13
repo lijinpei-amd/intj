@@ -7,7 +7,6 @@ Kernels and shared helpers live in `test_launcher.py`.
 
 from __future__ import annotations
 
-import dataclasses
 import importlib.util
 import inspect
 import itertools
@@ -767,18 +766,12 @@ def _drop_dynamic_field(monkeypatch, dropped):
     original = plan._spec_key
 
     def without_dropped(variable_args, dynamic_options=()):
-        key = original(variable_args, dynamic_options)
+        fields, device_offset, nwords = original(variable_args, dynamic_options)
         dropped_owners = {
             -1 - j for j, opt in enumerate(dynamic_options) if opt.name == dropped
         }
-        return dataclasses.replace(
-            key,
-            fields=tuple(
-                (owner, field)
-                for owner, field in key.fields
-                if owner not in dropped_owners
-            ),
-        )
+        fields = tuple(field for field in fields if field.owner not in dropped_owners)
+        return fields, device_offset, nwords
 
     monkeypatch.setattr(plan, "_spec_key", without_dropped)
 

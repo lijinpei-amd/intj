@@ -527,17 +527,15 @@ def test_host_invariant_catches_overlapping_key_fields(monkeypatch, tensors, tru
 
     def overlapping(variable_args, dynamic_options=()):
         # every descriptor on the first one's byte: the last write wins
-        placed = original(variable_args, dynamic_options)
-        first = next(f.offset for _, f in placed.fields if f.kind == "descriptor")
-        return dataclasses.replace(
-            placed,
-            fields=tuple(
-                (i, dataclasses.replace(f, offset=first))
-                if f.kind == "descriptor"
-                else (i, f)
-                for i, f in placed.fields
-            ),
+        fields, device_offset, nwords = original(variable_args, dynamic_options)
+        first = next(field.offset for field in fields if field.kind == "descriptor")
+        fields = tuple(
+            dataclasses.replace(field, offset=first)
+            if field.kind == "descriptor"
+            else field
+            for field in fields
         )
+        return fields, device_offset, nwords
 
     monkeypatch.setattr(plan, "_spec_key", overlapping)
     with pytest.raises(AssertionError, match="collides"):

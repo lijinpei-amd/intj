@@ -16,7 +16,7 @@ from .compile_options import CompileOptionsPlan
 from .errors import UnsupportedKernel
 from .render.key import (
     BakedKernelParam,
-    KernelSpecKey,
+    CacheKeyField,
     LauncherParamDynamicOption,
     LauncherParamVariableArgument,
 )
@@ -67,7 +67,7 @@ class KernelCompiler:
         variable_args: Sequence[LauncherParamVariableArgument] = (),
         dynamic_options: Sequence[LauncherParamDynamicOption] = (),
         baked_params: Sequence[BakedKernelParam] = (),
-        spec_key: KernelSpecKey | None = None,
+        key_fields: Sequence[CacheKeyField] = (),
         target: Any = _AUTO,
     ) -> None:
         self.jit_func = jit_func
@@ -107,35 +107,39 @@ class KernelCompiler:
             if not (self._dynamic or self._per_call)
             else None
         )
-        self._range_offsets: dict[int, int] = (
-            {
-                p.index: desc.offset
-                for p in variable_args
-                if p.annotation.ptr_range
-                and p.annotation.pointer_range_32 is Spec.RUNTIME
-                and (desc := spec_key.field_map(p.index).get("descriptor")) is not None
-            }
-            if spec_key is not None
-            else {}
-        )
+        range_owners = {
+            p.index
+            for p in variable_args
+            if p.annotation.ptr_range and p.annotation.pointer_range_32 is Spec.RUNTIME
+        }
+        self._range_offsets = {
+            field.owner: field.offset
+            for field in key_fields
+            if field.kind == "descriptor" and field.owner in range_owners
+        }
 
     @classmethod
     def host(cls) -> KernelCompiler:
         return cls(None)
 
     @classmethod
-    def for_build(cls, option: MakeLauncherOptions, b: RenderPlan) -> KernelCompiler:
+    def for_build(
+        cls,
+        option: MakeLauncherOptions,
+        b: RenderPlan,
+        compile_options_plan: CompileOptionsPlan,
+    ) -> KernelCompiler:
         backend, target = backends.select(option.no_gpu)
         if target is None:
             return cls.host()
         return cls(
             option.jit_func,
-            b.compile_options,
+            compile_options_plan,
             return_compiled=option.return_compiled,
             variable_args=b.variable_args,
             dynamic_options=b.dynamic_options,
             baked_params=b.baked_params,
-            spec_key=b.spec_key if backend.pointer_range else None,
+            key_fields=b.key_fields if backend.pointer_range else (),
             target=target,
         )
 

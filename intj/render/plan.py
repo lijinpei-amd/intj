@@ -3,9 +3,8 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import sys
-import types
 from collections.abc import Mapping, Sequence
-from typing import Any, cast
+from typing import cast
 
 from .. import _imports
 from ..annotation import (
@@ -18,8 +17,7 @@ from ..compile_options import (
     FORBIDDEN_OPTIONS,
     KNOB_OVERWRITES,
     KNOBS,
-    CompileOptionsPlan,
-    live_knobs,
+    constexpr_parameter_names,
     refuse_compile_hooks,
 )
 from ..errors import UnsupportedKernel
@@ -30,12 +28,11 @@ from .key import (
     BakedKernelParam,
     CacheKeyField,
     Grid,
-    KernelSpecKey,
     LauncherParamDynamicOption,
     LauncherParamVariableArgument,
 )
 
-JitFunction = Any
+_PYTHONS = ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -43,9 +40,13 @@ class RenderPlan:
     variable_args: tuple[LauncherParamVariableArgument, ...]
     dynamic_options: tuple[LauncherParamDynamicOption, ...]
     baked_params: tuple[BakedKernelParam, ...]
-    spec_key: KernelSpecKey
-    compile_options: CompileOptionsPlan
+    key_fields: tuple[CacheKeyField, ...]
+    device_offset: int
+    nwords: int
     grid: Grid
+
+    def field_map(self, owner: int) -> dict[str, CacheKeyField]:
+        return {field.kind: field for field in self.key_fields if field.owner == owner}
 
     @property
     def doc(self) -> bytes:
@@ -53,40 +54,26 @@ class RenderPlan:
 
 
 def build_plan(option: MakeLauncherOptions) -> RenderPlan:
-    dynamic = _check_values(option)
-    options = dict(sorted((option.options or {}).items()))
-    kernel = _check_kernel(option, options)
-    if not option.no_gpu:
-        refuse_compile_hooks()
-    resolved, base_options = _resolve_options(option, kernel, options, dynamic)
-    variable_args, dynamic_options, baked_params = _launcher_params(resolved, dynamic)
+    resolved = _check_and_resolve(option)
+    variable_args, dynamic_options, baked_params = _launcher_params(
+        resolved, option.dynamic_options
+    )
     grid = _grid(option, variable_args, dynamic_options, baked_params)
     require_cxx_toolchain()
-    spec_key = _spec_key(variable_args, dynamic_options)
-    compile_options = CompileOptionsPlan(
-        base=types.MappingProxyType(base_options),
-        knobs=None
-        if option.no_gpu
-        else types.MappingProxyType(
-            {k: v for k, v in live_knobs().items() if k not in dynamic}
-        ),
-        deferred_names=(
-            *(opt.name for opt in dynamic_options if not opt.name.startswith("knobs.")),
-            *(name for name in options if name not in base_options),
-        ),
-    )
+    key_fields, device_offset, nwords = _spec_key(variable_args, dynamic_options)
     return RenderPlan(
         variable_args=variable_args,
         dynamic_options=dynamic_options,
         baked_params=baked_params,
-        spec_key=spec_key,
-        compile_options=compile_options,
+        key_fields=key_fields,
+        device_offset=device_offset,
+        nwords=nwords,
         grid=grid,
     )
 
 
-def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
-    dynamic_options = option.dynamic_options
+def _check_and_resolve(option: MakeLauncherOptions) -> tuple[ResolvedParam, ...]:
+    dynamic = option.dynamic_options
     grid_arg_num, grid_cpp, grid_py = (
         option.grid_arg_num,
         option.grid_cpp,
@@ -127,13 +114,13 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
             "intj: spec_default=ASSUME is refused: it would compile every integer "
             "argument as the constant 1; use RUNTIME or NEVER"
         )
-    if isinstance(dynamic_options, str):
+    if isinstance(dynamic, str):
         raise TypeError("intj: dynamic_options is a sequence of names, not one string")
-    if not isinstance(dynamic_options, tuple):
+    if not isinstance(dynamic, tuple):
         raise TypeError(
-            f"intj: dynamic_options must be a sequence of names, got {dynamic_options!r}"
+            f"intj: dynamic_options must be a sequence of names, got {dynamic!r}"
         )
-    for name in dynamic_options:
+    for name in dynamic:
         if type(name) is not str:
             raise TypeError(f"intj: dynamic_options names must be str, got {name!r}")
     if grid_arg_num is not None and (
@@ -144,7 +131,7 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
         raise ValueError("intj: choose only one of grid_arg_num, grid_cpp and grid_py")
     if grid_py is not None and not callable(grid_py):
         raise TypeError("intj: grid_py must be callable")
-    if no_gpu and dynamic_options:
+    if no_gpu and dynamic:
         raise UnsupportedKernel(
             "intj: dynamic_options needs GPU mode; no_gpu=True compiles nothing"
         )
@@ -154,15 +141,8 @@ def _check_values(option: MakeLauncherOptions) -> tuple[str, ...]:
         )
     if no_gpu and option.return_compiled:
         raise UnsupportedKernel("intj: return_compiled=True requires GPU mode")
-    return dynamic_options
 
-
-_PYTHONS = ((3, 10), (3, 11), (3, 12), (3, 13), (3, 14))
-
-
-def _check_kernel(
-    option: MakeLauncherOptions, options: Mapping[str, Any]
-) -> JitFunction:
+    options = dict(sorted((option.options or {}).items()))
     _imports.ensure_triton_imported()
     if _imports.knobs.runtime.interpret:
         raise UnsupportedKernel("intj: TRITON_INTERPRET=1 is not supported")
@@ -203,17 +183,11 @@ def _check_kernel(
     for key in FORBIDDEN_OPTIONS:
         if key in options:
             raise UnsupportedKernel(f"intj: option {key!r} is not allowed")
-    return kernel
+    if not no_gpu:
+        refuse_compile_hooks()
 
-
-def _resolve_options(
-    option: MakeLauncherOptions,
-    kernel: JitFunction,
-    options: Mapping[str, Any],
-    dynamic: tuple[str, ...],
-) -> tuple[tuple[ResolvedParam, ...], dict[str, Any]]:
     annotations = option.annotations
-    constexprs = {p.name for p in kernel.params if p.is_constexpr}
+    constexprs = constexpr_parameter_names(kernel)
     baked = {name: value for name, value in options.items() if name in constexprs}
     duplicates = sorted(set(baked).intersection(annotations or {}))
     if duplicates:
@@ -291,8 +265,7 @@ def _resolve_options(
                     f"intj: dynamic option {p.name!r} takes no annotation but "
                     "tl.constexpr: its value is keyed exactly"
                 )
-    base = {name: value for name, value in options.items() if name not in baked}
-    return resolved, base
+    return resolved
 
 
 def _grid(
@@ -387,39 +360,35 @@ def _launcher_params(
 def _spec_key(
     variable_args: Sequence[LauncherParamVariableArgument],
     dynamic_options: Sequence[LauncherParamDynamicOption] = (),
-) -> KernelSpecKey:
-    fields: list[tuple[int, CacheKeyField]] = []
+) -> tuple[tuple[CacheKeyField, ...], int, int]:
+    fields: list[CacheKeyField] = []
     for p in variable_args:
         a = p.annotation
         types = a.types
         if a.kind == "constexpr":
             if a.power_of_two_or_zero:
-                fields.append((p.index, CacheKeyField("payload", 1)))
+                fields.append(CacheKeyField(p.index, "payload", 1))
             else:
                 if types is None or len(types) > 1:
-                    fields.append((p.index, CacheKeyField("descriptor", 1)))
+                    fields.append(CacheKeyField(p.index, "descriptor", 1))
                 width = 8 if types is None else max(key_bytes(ty) for ty in types)
                 if width:
-                    fields.append((p.index, CacheKeyField("payload", width)))
+                    fields.append(CacheKeyField(p.index, "payload", width))
         elif (
             types is None
             or len(types) > 1
             or any(mode is Spec.RUNTIME for _, mode in a.fact_modes())
         ):
-            fields.append((p.index, CacheKeyField("descriptor", 1)))
+            fields.append(CacheKeyField(p.index, "descriptor", 1))
     for j, _ in enumerate(dynamic_options):
-        fields.append((-1 - j, CacheKeyField("exact_kind", 1)))
-        fields.append((-1 - j, CacheKeyField("exact", 8)))
-    ordered = sorted(enumerate(fields), key=lambda item: -item[1][1].width)
-    offsets: dict[int, int] = {}
+        owner = -1 - j
+        fields.append(CacheKeyField(owner, "exact_kind", 1))
+        fields.append(CacheKeyField(owner, "exact", 8))
+    ordered = sorted(enumerate(fields), key=lambda item: -item[1].width)
     offset = 0
-    for source_index, (_, field) in ordered:
-        offsets[source_index] = offset
+    for source_index, field in ordered:
+        fields[source_index] = dataclasses.replace(field, offset=offset)
         offset += field.width
     device_offset = offset
     offset += 1
-    placed = tuple(
-        (param_index, dataclasses.replace(field, offset=offsets[source_index]))
-        for source_index, (param_index, field) in enumerate(fields)
-    )
-    return KernelSpecKey(placed, device_offset, (offset + 7) // 8)
+    return tuple(fields), device_offset, (offset + 7) // 8

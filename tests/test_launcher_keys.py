@@ -53,9 +53,9 @@ from intj.render.build import build, compiler_identity
 from intj.render.key import (
     Grid,
     GridCode,
-    KernelSpecKey,
     LauncherParamDynamicOption,
 )
+from intj.render.plan import RenderPlan
 from intj.scalar_types import NDTYPES, dtype_code, dtype_index_table
 from test_launcher import (
     _OnConstexpr,
@@ -110,7 +110,11 @@ def _recording_input_launcher(kernel, annotation, *, no_gpu, render_keys):
 
     def input_of(*args):
         return compiler_input(
-            kernel, key.variable_args, args, backend, baked_params=key.baked_params
+            kernel,
+            key.plan.variable_args,
+            args,
+            backend,
+            baked_params=key.plan.baked_params,
         )
 
     def record(key, slots, device, *args):
@@ -354,19 +358,20 @@ def test_spec_key_layout_and_call_indexes(tmp_path, nparams, nconstexpr):
     spec.loader.exec_module(module)
 
     params, _, _ = _launcher_params(resolve_annotations(module.k, None))
-    spec_key = _spec_key(params)
+    fields, device_offset, nwords = _spec_key(params)
+    offsets = {(f.owner, f.kind): f.offset for f in fields}
 
     assert [p.name for p in params] == names + cxnames
     assert [p.index for p in params] == list(range(nparams + nconstexpr))
     assert [p.call_index for p in params] == list(range(nparams + nconstexpr))
-    assert [spec_key.fields_of(p.index)[0].offset for p in params[:nparams]] == [
+    assert [offsets[p.index, "descriptor"] for p in params[:nparams]] == [
         8 * nconstexpr + i for i in range(nparams)
     ]
-    assert [spec_key.fields_of(p.index)[0].offset for p in params[nparams:]] == [
+    assert [offsets[p.index, "payload"] for p in params[nparams:]] == [
         8 * i for i in range(nconstexpr)
     ]
-    assert spec_key.device_offset == 8 * nconstexpr + nparams + nconstexpr
-    assert spec_key.nwords == (spec_key.device_offset + 8) // 8
+    assert device_offset == 8 * nconstexpr + nparams + nconstexpr
+    assert nwords == (device_offset + 8) // 8
 
 
 def test_package_version_has_one_source():
@@ -413,28 +418,34 @@ _GRID_CPP = Grid(
 
 
 @pytest.mark.parametrize(
-    "differing",
+    "plan_overrides,key_overrides",
     [
-        {"spec_key": KernelSpecKey((), 0, 5)},
-        {"dynamic_options": (LauncherParamDynamicOption("num_warps", 0),)},
-        {"compiler": ("gcc", "14")},
-        {
-            "grid": Grid(
-                "cpp",
-                code=GridCode(
-                    (), ("  if (intj_grid_output(2, &dims[0]) != 0) return -1;",)
-                ),
-            )
-        },
+        ({"key_fields": (), "device_offset": 0, "nwords": 5}, {}),
+        ({"dynamic_options": (LauncherParamDynamicOption("num_warps", 0),)}, {}),
+        ({}, {"compiler": ("gcc", "14")}),
+        (
+            {
+                "grid": Grid(
+                    "cpp",
+                    code=GridCode(
+                        (), ("  if (intj_grid_output(2, &dims[0]) != 0) return -1;",)
+                    ),
+                )
+            },
+            {},
+        ),
     ],
 )
-def test_value_types_compare_hash_and_serialize(differing):
+def test_value_types_compare_hash_and_serialize(plan_overrides, key_overrides):
     """A `RenderKey` carries only immutable fields, so it behaves as a value.
 
     A list field anywhere in it would compare fine and raise on hash().
     """
-    build = functools.partial(_make_render_key, grid=_GRID_CPP)
-    one, same, other = build(), build(), build(**differing)
+    one = _make_render_key(plan_overrides={"grid": _GRID_CPP})
+    same = _make_render_key(plan_overrides={"grid": _GRID_CPP})
+    other = _make_render_key(
+        plan_overrides={"grid": _GRID_CPP, **plan_overrides}, **key_overrides
+    )
     assert one == same and one != other
     assert hash(one) == hash(same) and hash(one) != hash(other)
     assert len({one: 1, same: 2, other: 3}) == 2
@@ -443,22 +454,28 @@ def test_value_types_compare_hash_and_serialize(differing):
 
 
 def test_render_key_digest_tracks_every_field():
+    def variants(obj):
+        for field in dataclasses.fields(obj):
+            value = getattr(obj, field.name)
+            if isinstance(value, bool):
+                changed = not value
+            elif isinstance(value, str):
+                changed = "zz"
+            elif isinstance(value, int):
+                changed = value + 1
+            elif isinstance(value, tuple):
+                changed = value + ("zz",)
+            elif isinstance(value, RenderPlan):
+                changed = dataclasses.replace(value, nwords=value.nwords + 1)
+            else:
+                changed = (1, 2)
+            yield field.name, dataclasses.replace(obj, **{field.name: changed})
+
     key = _make_render_key()
-    for field in dataclasses.fields(key):
-        value = getattr(key, field.name)
-        if isinstance(value, bool):
-            changed = not value
-        elif isinstance(value, str):
-            changed = "zz"
-        elif isinstance(value, int):
-            changed = value + 1
-        elif isinstance(value, tuple):
-            changed = value + ("zz",)
-        else:
-            changed = (1, 2)
-        assert (
-            dataclasses.replace(key, **{field.name: changed}).digest() != key.digest()
-        ), field.name
+    for name, other in variants(key):
+        assert other.digest() != key.digest(), name
+    for name, plan in variants(key.plan):
+        assert dataclasses.replace(key, plan=plan).digest() != key.digest(), name
 
 
 def test_free_threaded_build_changes_module_digest():
@@ -627,7 +644,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
     }
     launch = make_launcher(kernel.k, annotations=annotation)
     module = module_of(launch)
-    key = render_keys[-1]
+    plan = render_keys[-1].plan
     source = pathlib.Path(str(module.__file__)).with_name("k.cpp").read_text()
     pack = source[
         source.index("static INTJ_ALWAYS_INLINE int intj_pack") : source.index(
@@ -636,7 +653,7 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
     ]
     assert "((uint8_t *)key)" not in pack
     assert "intj_key_store16" not in pack and "intj_key_store32" not in pack
-    for word in range(key.spec_key.nwords):
+    for word in range(plan.nwords):
         assert pack.count(f"intj_key_store64(key + {word}, key_word_{word});") == 1
 
     b_i32 = 128  # INTJ_B_I32, +1 when the value is divisible by 16
@@ -648,29 +665,27 @@ def test_rendered_key_puts_every_byte_where_python_says(tmp_path, nparams, rende
     ]
     blob, np_ = launch.__self__.spec_key(0, *args)
 
-    assert (len(blob), np_) == (key.spec_key.nwords * 8, nparams)
-    for param in key.variable_args[:nparams]:
-        (field,) = key.spec_key.fields_of(param.index)
+    assert (len(blob), np_) == (plan.nwords * 8, nparams)
+    for param in plan.variable_args[:nparams]:
+        (field,) = plan.field_map(param.index).values()
         assert (field.kind, field.width) == ("descriptor", 1)
         assert blob[field.offset] == b_i32
     for param, value, width in zip(
-        key.variable_args[nparams:], args[nparams:], (8, 4, 2, 1)
+        plan.variable_args[nparams:], args[nparams:], (8, 4, 2, 1)
     ):
-        (field,) = key.spec_key.fields_of(param.index)
+        (field,) = plan.field_map(param.index).values()
         assert (field.kind, field.width) == ("payload", width)
         assert blob[field.offset : field.offset + width] == value.to_bytes(
             width, "little"
         )
-    assert blob[key.spec_key.device_offset] == 0
-    assert blob[key.spec_key.device_offset + 1 :] == bytes(
-        len(blob) - key.spec_key.device_offset - 1
-    )
+    assert blob[plan.device_offset] == 0
+    assert blob[plan.device_offset + 1 :] == bytes(len(blob) - plan.device_offset - 1)
 
     for i in range(nparams):
         alt = list(args)
         alt[i] = 16
         other, _ = launch.__self__.spec_key(0, *alt)
-        offset = key.spec_key.fields_of(key.variable_args[i].index)[0].offset
+        offset = plan.field_map(plan.variable_args[i].index)["descriptor"].offset
         assert other[offset] == b_i32 + 1
         assert [b for j, b in enumerate(other) if j != offset] == [
             b for j, b in enumerate(blob) if j != offset

@@ -274,10 +274,10 @@ def test_newer_triton_fpsan_knob_is_baked_into_compile_options(
     class Captured(Exception):
         pass
 
-    def capture(option, b, stub):
+    def capture(option, b, compile_options_plan, stub):
         seen.update(
             compile_options.knob_options(
-                option.jit_func, b.compile_options.base, b.compile_options.knobs
+                option.jit_func, compile_options_plan.base, compile_options_plan.knobs
             )
         )
         raise Captured

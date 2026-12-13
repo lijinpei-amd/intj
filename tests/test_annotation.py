@@ -288,10 +288,8 @@ def test_power_of_two_or_zero_selects_the_constexpr_payload_width(
     annotations = {"N": Param(type=tl.int64, param_spec={POWER_OF_TWO_OR_ZERO: mode})}
     (n,) = resolve_annotations(kernel, annotations)
     assert n.annotation.power_of_two_or_zero is (mode is ASSUME)
-    assert [
-        (f.kind, f.width)
-        for f in _spec_key(_launcher_params((n,))[0]).fields_of(n.index)
-    ] == [("payload", width)]
+    fields, _, _ = _spec_key(_launcher_params((n,))[0])
+    assert [(f.owner, f.kind, f.width) for f in fields] == [(n.index, "payload", width)]
     launch = intj.make_launcher(kernel, annotations=annotations, no_gpu=True)
     key, nparams = launch.__self__.spec_key(0, 128)
     assert nparams == 0
@@ -993,7 +991,8 @@ def test_fixed_facts_add_no_key_bytes(tmp_path, ty, fixed, assumed):
 
     def key_fields(spec):
         resolved = resolve_annotations(kernel, {"x": Param(type=ty, param_spec=spec)})
-        return _spec_key(_launcher_params(resolved)[0]).fields_of(0)
+        fields, _, _ = _spec_key(_launcher_params(resolved)[0])
+        return fields
 
     assert key_fields(fixed) == ()
     assert [field.kind for field in key_fields(assumed)] == ["descriptor"]
@@ -1036,7 +1035,7 @@ def test_layout_key_fields_are_grouped_by_descending_alignment(
     from intj.render.plan import _spec_key
 
     type_for_width = {8: "i64", 4: "i32", 2: "i16", 1: "i8"}
-    layout = _spec_key(
+    fields, actual_device_offset, actual_nwords = _spec_key(
         tuple(
             LauncherParamVariableArgument(
                 f"p{index}",
@@ -1055,9 +1054,10 @@ def test_layout_key_fields_are_grouped_by_descending_alignment(
             for index, width in enumerate(widths)
         )
     )
-    assert tuple(field.offset for _, field in layout.fields) == expected_offsets
-    assert layout.device_offset == device_offset
-    assert layout.nwords == nwords
+    assert tuple(field.owner for field in fields) == tuple(range(len(widths)))
+    assert tuple(field.offset for field in fields) == expected_offsets
+    assert actual_device_offset == device_offset
+    assert actual_nwords == nwords
 
 
 def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path):
@@ -1081,26 +1081,21 @@ def test_layout_canonical_key_fields_cover_dynamic_and_fixed_parameters(tmp_path
         },
     )
     variable_args, _, baked_params = _launcher_params(resolved)
-    spec_key = _spec_key(variable_args)
-    fields = [
-        tuple((f.kind, f.width, f.offset) for f in spec_key.fields_of(i))
-        for i in range(len(resolved))
+    fields, device_offset, nwords = _spec_key(variable_args)
+    assert [(f.owner, f.kind, f.width, f.offset) for f in fields] == [
+        (0, "descriptor", 1, 12),
+        (0, "payload", 8, 0),
+        (1, "descriptor", 1, 13),
+        (1, "payload", 4, 8),
+        (2, "payload", 1, 14),
+        (5, "descriptor", 1, 15),
     ]
-    assert fields == [
-        (("payload", 8, 0), ("descriptor", 1, 12)),
-        (("payload", 4, 8), ("descriptor", 1, 13)),
-        (("payload", 1, 14),),
-        (),
-        (),
-        (("descriptor", 1, 15),),
-        (),
-    ]
-    assert (spec_key.device_offset, spec_key.nwords) == (16, 3)
+    assert (device_offset, nwords) == (16, 3)
     assert tuple(p.call_index for p in variable_args) == (0, 1, 2, 3, 4, 5)
     assert [p.index for p in baked_params] == [6]
-    assert hash(variable_args) and hash(spec_key)
+    assert hash(variable_args) and hash(fields)
     assert json.dumps(dataclasses.asdict(variable_args[0]), sort_keys=True)
-    assert json.dumps(dataclasses.asdict(spec_key), sort_keys=True)
+    assert json.dumps([dataclasses.asdict(field) for field in fields], sort_keys=True)
 
 
 class CompilerBackendStub:

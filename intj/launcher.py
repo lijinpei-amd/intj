@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast, overload
 
 from . import _imports, launcher_base
 from .annotation import canonical_value
+from .compile_options import build_compile_options
 from .compiler import KernelCompiler
 from .compiler import override_compile as override_compile
 from .errors import UnsupportedKernel as UnsupportedKernel
@@ -23,6 +24,8 @@ JitFunction = Any
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
+
+    from .compile_options import CompileOptionsPlan
 
 
 def _delayed_keywords(delayed: Callable[[], Mapping[str, Any]]) -> dict[str, Any]:
@@ -91,17 +94,20 @@ class LauncherState:
 
     def _build_body(self) -> tuple[int, MakeLauncherOptions, bytes]:
         option = _resolved(self.c_options)
-        b = build_plan(option)
+        # Both planners read the mappings copied by MakeLauncherOptions.
+        planning_option = dataclasses.replace(option)
+        b = build_plan(planning_option)
+        compile_options = build_compile_options(planning_option)
         stub = _stub()
         module = render_module._build_module(  # pyright: ignore[reportPrivateUsage]
-            option, b, stub
+            option, b, compile_options, stub
         )
         grid_py = (
             (b.grid.fn, tuple(p.value for p in b.baked_params))
             if b.grid.mode == "py"
             else ()
         )
-        state = self._new_compile_state(option, b)
+        state = self._new_compile_state(option, b, compile_options)
         address = module._C_init(
             self, stub._CLauncherState, dtype_index_table(), _Interner(), *grid_py
         )
@@ -109,9 +115,12 @@ class LauncherState:
         return address, option, b.doc
 
     def _new_compile_state(
-        self, option: MakeLauncherOptions, b: RenderPlan
+        self,
+        option: MakeLauncherOptions,
+        b: RenderPlan,
+        compile_options: CompileOptionsPlan,
     ) -> KernelCompiler:
-        return KernelCompiler.for_build(option, b)
+        return KernelCompiler.for_build(option, b, compile_options)
 
     def _compile_miss(
         self,

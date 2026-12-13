@@ -147,9 +147,14 @@ def test_template_backend_branches_compile(
             {"x": Param(type=tl.int32, param_spec={ONE: NEVER, DIV16: NEVER})},
         )
     )
+    key_fields, device_offset, nwords = _spec_key(variable_args)
     key = _make_render_key(
-        variable_args=variable_args,
-        spec_key=_spec_key(variable_args),
+        plan_overrides=dict(
+            variable_args=variable_args,
+            key_fields=key_fields,
+            device_offset=device_offset,
+            nwords=nwords,
+        ),
         driver_path="/intj-test-no-driver.so",
         launch_symbol=backend.launch_symbol,
         error_symbol=backend.error_symbol,

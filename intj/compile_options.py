@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import types
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -9,6 +10,7 @@ from .errors import UnsupportedKernel
 
 if TYPE_CHECKING:
     from .annotation import ResolvedParam
+    from .options import MakeLauncherOptions
     from .render.key import BakedKernelParam, LauncherParamVariableArgument
 
 
@@ -133,6 +135,30 @@ class CompileOptionsPlan:
         return resolve(
             target, jit_func, self.base, overlay, {**self.knobs, **dyn_knobs}
         )
+
+
+def constexpr_parameter_names(jit_func: Any) -> set[str]:
+    return {param.name for param in jit_func.params if param.is_constexpr}
+
+
+def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan:
+    options = sorted((option.options or {}).items())
+    constexprs = constexpr_parameter_names(option.jit_func)
+    dynamic = option.dynamic_options
+    return CompileOptionsPlan(
+        base=types.MappingProxyType(
+            {name: value for name, value in options if name not in constexprs}
+        ),
+        knobs=None
+        if option.no_gpu
+        else types.MappingProxyType(
+            {name: value for name, value in live_knobs().items() if name not in dynamic}
+        ),
+        deferred_names=(
+            *(name for name in dynamic if not name.startswith("knobs.")),
+            *(name for name, _ in options if name in constexprs),
+        ),
+    )
 
 
 def parameter_options(

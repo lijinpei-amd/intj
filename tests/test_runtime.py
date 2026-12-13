@@ -40,9 +40,9 @@ from intj import NEVER, RUNTIME
 from intj.annotation import CanonicalAnnotation, ResolvedParam
 from intj.render import build
 from intj.render import module as render_module
-from intj.render.context import render
-from intj.render.key import RenderKey
-from intj.render.plan import _launcher_params, _spec_key
+from intj.render.emit import emit
+from intj.render.key import Grid, RenderKey
+from intj.render.plan import RenderPlan, _launcher_params, _spec_key
 from intj.scalar_types import NDTYPES
 
 _STUB = r"""
@@ -107,7 +107,7 @@ _VARIABLE_ARGS, _, _ = _launcher_params(
         ResolvedParam("BLOCK", 5, _CONSTEXPR),
     )
 )
-_SPEC_KEY = _spec_key(_VARIABLE_ARGS)
+_KEY_FIELDS, _DEVICE_OFFSET, _NWORDS = _spec_key(_VARIABLE_ARGS)
 
 
 def _cc(language: str) -> str:
@@ -162,8 +162,15 @@ def _key(driver_path: str = "") -> RenderKey:
     return RenderKey(
         module_name="rt_kernel",
         kernel_repr="test_runtime.kernel",
-        variable_args=_VARIABLE_ARGS,
-        spec_key=_SPEC_KEY,
+        plan=RenderPlan(
+            variable_args=_VARIABLE_ARGS,
+            dynamic_options=(),
+            baked_params=(),
+            key_fields=_KEY_FIELDS,
+            device_offset=_DEVICE_OFFSET,
+            nwords=_NWORDS,
+            grid=Grid(),
+        ),
         verify_annotation=False,
         spec_pointer_range=1,
         driver_path=driver_path,
@@ -197,7 +204,7 @@ def rendered_binary(stub, tmp_path_factory):
     out = tmp_path_factory.mktemp("entry")
     src = out / "entry.cpp"
     so = out / f"{key.module_name}{sysconfig.get_config_var('EXT_SUFFIX')}"
-    src.write_text(render(key))
+    src.write_text(emit(key))
     subprocess.run(
         [
             _cc(flags["language"]),
@@ -327,8 +334,8 @@ def test_render_code_edits_move_the_module_digest(tmp_path):
     )
     before = render_module.sources_digest(package)
     assert before == render_module.intj_sources()
-    context = package / "render" / "context.py"
-    context.write_text(context.read_text() + "# a fix\n")
+    emitter = package / "render" / "emit.py"
+    emitter.write_text(emitter.read_text() + "# a fix\n")
     assert render_module.sources_digest(package) != before
 
 
@@ -1286,7 +1293,7 @@ def test_driver_error_outparam_and_escaped_literals(stub, stub_module, tmp_path)
         flags = build.build_flags(key.torch_version, key.triton, key.cxx_abi)
     src = tmp_path / "outparam.cpp"
     so = tmp_path / f"{key.module_name}{sysconfig.get_config_var('EXT_SUFFIX')}"
-    src.write_text(render(key))
+    src.write_text(emit(key))
     subprocess.run(
         [
             _cc(flags["language"]),

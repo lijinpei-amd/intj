@@ -38,7 +38,7 @@ launcher(device, stream, grid, *dynamic_values, *kernel_args)  # Invokes the cal
 +-----------------------------+           +---------------------+
                | second call
 - - - - - - -  |  - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
-               | module: intj/render/context.py + intj/runtime/intj_module_body.h
+               | module: intj/render/emit.py + intj/runtime/intj_module_body.h
                v
 +-----------------------------+
 | intj_bound_entry(self, ...) |
@@ -68,28 +68,30 @@ PyObject *intj_launcher_base_call(...);  // Runs the build shim and dispatches t
 ## Render plan
 
 ```python
-class RenderPlan: ...  # Derived launcher params, spec key, compile options plan, and grid for one build.
+class RenderPlan: ...  # Launcher params, key fields, device byte offset, word count, and grid.
 class Grid: ...  # Grid mode and the data needed to evaluate it.
 class LauncherParamDynamicOption: ...  # One dynamic option parameter of a launcher.
 class LauncherParamVariableArgument: ...  # One variable kernel-argument parameter of a launcher.
 class BakedKernelParam: ...  # One kernel parameter whose value is baked into the launcher.
-class KernelSpecKey: ...  # Placed spec-key fields, device byte offset, and word count.
+class CacheKeyField: ...  # Owner, kind, byte width, and byte offset of one spec-key field.
 class CompileOptionsPlan: ...  # Base options, build-time knobs, and deferred names for resolving compile options.
 
-def build_plan(option: MakeLauncherOptions) -> RenderPlan: ...  # Runs GPU-free checks and derives the plan.
+def build_plan(option: MakeLauncherOptions) -> RenderPlan: ...  # Runs GPU-free checks and lays out the launcher.
+def _check_and_resolve(option: MakeLauncherOptions) -> tuple[ResolvedParam, ...]: ...  # Validates launcher inputs and resolves kernel parameter annotations.
+def build_compile_options(option: MakeLauncherOptions) -> CompileOptionsPlan: ...  # Captures compile options and knobs after validation.
 def _launcher_params(resolved: Sequence[ResolvedParam], dynamic: Sequence[str] = ()) -> tuple[tuple[LauncherParamVariableArgument, ...], tuple[LauncherParamDynamicOption, ...], tuple[BakedKernelParam, ...]]: ...  # Splits resolved kernel params into launcher params and baked params.
-def _spec_key(variable_args: Sequence[LauncherParamVariableArgument], dynamic_options: Sequence[LauncherParamDynamicOption] = ()) -> KernelSpecKey: ...  # Places parameter fields, dynamic values, and the device in the spec key.
+def _spec_key(variable_args: Sequence[LauncherParamVariableArgument], dynamic_options: Sequence[LauncherParamDynamicOption] = ()) -> tuple[tuple[CacheKeyField, ...], int, int]: ...  # Returns the placed fields, device offset, and word count.
 ```
 
 ## Module builder
 
 ```python
-class RenderKey: ...  # Identity of a generated extension and its build inputs.
+class RenderKey: ...  # The render plan and the other inputs that identify a generated extension.
 
-def _build_module(option: MakeLauncherOptions, b: RenderPlan, stub: types.ModuleType) -> types.ModuleType: ...  # Selects the backend and checks the new module's ABI.
+def _build_module(option: MakeLauncherOptions, b: RenderPlan, compile_options: CompileOptionsPlan, stub: types.ModuleType) -> types.ModuleType: ...  # Selects the backend and checks the new module's ABI.
 def load(key: RenderKey, kernel_module: str) -> types.ModuleType: ...  # Loads a new module instance from the cached or newly built binary.
 def build(so_path: Path, key: RenderKey) -> None: ...  # Compiles and installs the rendered source and extension.
-def render(key: RenderKey) -> str: ...  # Emits the module C++ source from RenderKey.
+def emit(key: RenderKey) -> str: ...  # Emits the module C++ source from RenderKey.
 ```
 
 ## Native entry
@@ -121,7 +123,7 @@ class CompilerInput: ...  # Signature, constexpr values, and attributes for Trit
 
 class KernelCompiler:  # Compile options and compiled-kernel cache for one launcher.
     @classmethod
-    def for_build(cls, option: MakeLauncherOptions, b: RenderPlan) -> KernelCompiler: ...  # Creates the per-launcher compile state.
+    def for_build(cls, option: MakeLauncherOptions, b: RenderPlan, compile_options_plan: CompileOptionsPlan) -> KernelCompiler: ...  # Creates the per-launcher compile state.
     def miss(self, keyblob: bytes, nparams: int, device: int,
              *args: Any, ranges: Mapping[int, bool] | None = None) -> Any: ...  # Uses the override or compiles the miss.
     def compile_miss(self, keyblob: bytes, nparams: int, device: int,

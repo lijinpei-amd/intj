@@ -30,7 +30,7 @@ import triton
 
 import intj
 from intj import make_launcher
-from intj.render import context, module
+from intj.render import emit, module
 
 
 @triton.jit
@@ -70,7 +70,7 @@ def test_resolve(monkeypatch):
     monkeypatch.setattr(module, "load", capture)
     for _ in range(3):
         make_launcher(probe_kernel, no_gpu=True)(0, 0, 1, 0, 1)
-    context.render(keys[-1])
+    emit.emit(keys[-1])
     # children with their own sitecustomize (a module, then a package with a
     # relative import), on a PYTHONPATH each replaces
     here = os.path.dirname(os.path.abspath(__file__))
@@ -118,7 +118,7 @@ def test_decorated_failing_spy(monkeypatch):
     monkeypatch.setattr(module, "load", spy)
     with pytest.raises(RuntimeError, match="spy"):
         make_launcher(decorated_kernel, no_gpu=True)(0, 0, 1, 0, 1)
-    context.render(keys[0])  # a render outside the load
+    emit.emit(keys[0])  # a render outside the load
 
 
 def test_failed_load(monkeypatch):
@@ -131,7 +131,7 @@ def test_failed_load(monkeypatch):
     monkeypatch.setattr(module, "load", failing)
     with pytest.raises(RuntimeError, match="no build"):
         make_launcher(failing_kernel, no_gpu=True)(0, 0, 1, 0, 1)
-    context.render(keys[0])  # direct after the failed load
+    emit.emit(keys[0])  # direct after the failed load
 """
 
 

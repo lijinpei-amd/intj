@@ -33,7 +33,7 @@ headers: `python -m intj.tools.cpp_detect`.
 - `plan.py` runs the GPU-free checks in a fixed refusal order and returns a
   `RenderPlan` with numbered parameters, key layout, and grid.
 - `key.py`: `RenderKey`, everything a module depends on, and the values it holds.
-- `context.py`: `render(key)`, the direct C++ source emitter for a module.
+- `emit.py`: `emit(key)`, the direct C++ source emitter for a module.
 - `build.py`: build flags, compiling, and loading the `.so`.
 - `module.py`: assembling the key, loading a module per launcher, and ABI checks.
 
@@ -51,7 +51,7 @@ overlay, then knobs) and canonicalization every compile and module key goes
 through. `UnsupportedKernel` is in `errors.py` (re-exported by `launcher.py`, as is
 `override_compile`).
 
-`context.py` emits the per-kernel C++ wrapper (`intj_pack`, `intj_param_names`,
+`emit.py` emits the per-kernel C++ wrapper (`intj_pack`, `intj_param_names`,
 optional `intj_eval_grid` / `intj_grid_py_map`, and `#define INTJ_*` constants)
 around `intj_runtime.h` and `intj_module_body.h`. `grid.py` lowers `grid_cpp`
 directly to C statements stored in `key.GridCode`.
@@ -65,6 +65,9 @@ Frozen, every field immutable (tuples, never lists), so it compares by value, ha
 and serializes to JSON (what `RenderKey.digest()` hashes). A list field anywhere in it
 compares fine and blows up on `hash()`; `test_value_types_compare_hash_and_serialize`
 guards that.
+
+`RenderKey.plan` holds a `RenderPlan` with the baked Python objects and grid
+callback cleared. The launcher uses the original plan for those values.
 
 The digest covers intj's own Python by content (`intj_sources`), so a renderer
 change needs no version bump. A build goes through triton's compile cache, which
@@ -108,8 +111,8 @@ launcher state defines read-only `c_*` properties and `_c_*` methods.
 `resolve_delayed()` returns a new unbuilt launcher with `delayed` resolved.
 The launcher holds
 one `MakeLauncherOptions`, `delayed` included, and nothing derived from it: the
-build resolves `delayed`, checks (`build_plan` -> `RenderPlan`, a
-return value only), renders, and returns `(entry, resolved options, signature)`.
+build resolves `delayed`, calls `build_plan` and `build_compile_options`, renders,
+and returns `(entry, resolved options, signature)`.
 C prepends the callable's name to the signature and publishes the options and
 signature before swapping the entry in. The module's C state embeds the
 launcher cache, cache lock and other native launch data. `_C_init` binds that

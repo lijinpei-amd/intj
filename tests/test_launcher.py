@@ -33,7 +33,7 @@ from intj.annotation import CanonicalAnnotation
 from intj.launcher import module_of
 from knob_helpers import triton_specialization
 from intj.render import module as render_module
-from intj.render.key import RenderKey
+from intj.render.key import Grid, RenderKey
 
 
 def _tested_intj_env():
@@ -469,8 +469,8 @@ def test_annotated_effective_compile_options_and_identity(
     original_state = launcher.LauncherState._new_compile_state
     original_load = render_module.load
 
-    def capture_state(self, option, b):
-        state = original_state(self, option, b)
+    def capture_state(self, option, b, compile_options_plan):
+        state = original_state(self, option, b, compile_options_plan)
         assert isinstance(state, compiler.KernelCompiler)
         with pytest.raises(CompilationCaptured):
             state.compile_miss(b"\x00" * 8, 1, torch.cuda.current_device(), 7)
@@ -645,10 +645,10 @@ def annotated_baked(x, BLOCK: tl.constexpr, o, bias):
     tl.store(o, x + BLOCK + bias)
 
 
-def _make_render_key(**overrides):
+def _make_render_key(*, plan_overrides=None, **overrides):
     """Returns a valid two-parameter `RenderKey` with `overrides` applied."""
     from intj.annotation import ResolvedParam
-    from intj.render.plan import _launcher_params, _spec_key
+    from intj.render.plan import RenderPlan, _launcher_params, _spec_key
 
     ordinary = CanonicalAnnotation(
         kind="argument",
@@ -670,12 +670,20 @@ def _make_render_key(**overrides):
     variable_args, _, _ = _launcher_params(
         (ResolvedParam("x", 0, ordinary), ResolvedParam("BLOCK", 1, constexpr))
     )
-    spec_key = _spec_key(variable_args)
+    key_fields, device_offset, nwords = _spec_key(variable_args)
+    plan_fields = dict(
+        variable_args=variable_args,
+        dynamic_options=(),
+        baked_params=(),
+        key_fields=key_fields,
+        device_offset=device_offset,
+        nwords=nwords,
+        grid=Grid(),
+    )
     fields = dict(
         module_name="m",
         kernel_repr="a.b",
-        variable_args=variable_args,
-        spec_key=spec_key,
+        plan=RenderPlan(**{**plan_fields, **(plan_overrides or {})}),
         verify_annotation=False,
         spec_pointer_range=1,
         driver_path="/driver.so",

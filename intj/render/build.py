@@ -16,7 +16,7 @@ from typing import Any
 
 from .. import _imports, launcher_base
 from ..errors import UnsupportedKernel
-from . import context
+from . import emit
 from .key import RenderKey
 
 RUNTIME = Path(__file__).parent.parent / "runtime"
@@ -125,7 +125,7 @@ def load(key: RenderKey, kernel_module: str) -> types.ModuleType:
 
 def build(so_path: Path, key: RenderKey) -> None:
     flags = build_flags(key.torch_version, key.triton, key.cxx_abi)
-    src = context.render(key)
+    src = emit.emit(key)
     binary = _compile_so_bytes(src, key.module_name, flags)
     so_path.parent.mkdir(parents=True, exist_ok=True)
     _install(src.encode(), so_path.with_name(f"{key.module_name}.cpp"))

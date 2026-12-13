@@ -4,31 +4,20 @@ import dataclasses
 import functools
 import hashlib
 import json
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..annotation import CanonicalAnnotation
+
+if TYPE_CHECKING:
+    from .plan import RenderPlan
 
 
 @dataclasses.dataclass(frozen=True)
 class CacheKeyField:
+    owner: int
     kind: str
     width: int
     offset: int = -1
-
-
-@dataclasses.dataclass(frozen=True)
-class KernelSpecKey:
-    fields: tuple[tuple[int, CacheKeyField], ...]
-    device_offset: int
-    nwords: int
-
-    def fields_of(self, owner: int) -> tuple[CacheKeyField, ...]:
-        return tuple(
-            sorted((f for i, f in self.fields if i == owner), key=lambda f: f.offset)
-        )
-
-    def field_map(self, owner: int) -> dict[str, CacheKeyField]:
-        return {f.kind: f for i, f in self.fields if i == owner}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -89,8 +78,7 @@ class RenderKey:
 
     module_name: str
     kernel_repr: str
-    variable_args: tuple[LauncherParamVariableArgument, ...]
-    spec_key: KernelSpecKey
+    plan: RenderPlan
     verify_annotation: bool
     spec_pointer_range: int
     driver_path: str
@@ -101,10 +89,7 @@ class RenderKey:
     cxx_abi: int
     python_version: tuple[int, int, int]
     free_threaded: bool
-    baked_params: tuple[BakedKernelParam, ...] = ()
-    dynamic_options: tuple[LauncherParamDynamicOption, ...] = ()
     pointer_types: tuple[tuple[str, int], ...] = ()
-    grid: Grid = Grid()
     return_compiled: bool = False
     ndebug: bool = True
 
